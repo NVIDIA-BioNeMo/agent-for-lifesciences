@@ -340,6 +340,36 @@ _NIM_SUPERSEDES = (
 
 NIM_SKILL_BINDINGS: tuple[SkillBinding, ...] = (
     SkillBinding(
+        skill_id="rfd4-proteina-nim",
+        tools=(
+            BoundTool(
+                name="design_protein_binder",
+                summary="Design protein binders through a connected RFD4-Proteina NIM.",
+                takes="A native target mmCIF and hotspot selection references, or a design-spec reference; use the tool schema.",
+                returns="Stored annotated mmCIF structures, sequences and available metrics.",
+            ),
+            BoundTool(
+                name="design_motif_scaffold",
+                summary="Scaffold a motif through a connected RFD4-Proteina NIM when that deployment supports it.",
+                takes="A design-spec reference with the intended Keep roles; use the tool schema.",
+                returns="Stored annotated mmCIF structures and sequences.",
+            ),
+        ),
+        supersedes=_NIM_SUPERSEDES + (
+            "the scripts/design.py filesystem CLI and its output-directory instructions",
+            "manual endpoint selection, credentials, and container deployment",
+        ),
+        notes=(
+            "These tools are available only when an RFD4-Proteina NIM is connected and enabled in this session; motif scaffolding also depends on the deployment's supported tasks. If a tool is absent, request connection through the NIM panel; do not invent tools or use Python/HTTP as a fallback.",
+            "Preserve the connected destination. Use the current tool schemas and design-spec compiler rather than translating arbitrary condition_spec JSON or CLI flags into tool arguments.",
+            "Do not substitute RFdiffusion or ProteinMPNN for RFD4-Proteina. Do not invent missing structures, chain identities, or residue selections.",
+            "A timeout does not prove inference stopped. Do not automatically resubmit a request whose outcome is unknown.",
+        ),
+        not_covered=(
+            "Reward-guided beam search, arbitrary recycling schedules and other controls outside the available tool schemas.",
+        ),
+    ),
+    SkillBinding(
         skill_id="rfdiffusion-nim",
         tools=(
             BoundTool(
@@ -469,9 +499,10 @@ NIM_SKILL_BINDINGS: tuple[SkillBinding, ...] = (
                 takes=(
                     "`polymers` (each with `molecule_type` and a `sequence` or "
                     "`sequence_ref`), optional `ligands` with `smiles` or `ccd`, "
-                    "optional `constraints`, `msa_ref` from `msa_search`, and the "
-                    "sampling settings documented below. A single protein can be "
-                    "given as just `sequence_ref`."
+                    "optional `pocket` (\"A:22, A:23, ...\") or `constraints`, "
+                    "`msa` (`auto` or `none`) or `msa_ref` "
+                    "from `msa_search`, and the sampling settings documented below. "
+                    "A single protein can be given as just `sequence_ref`."
                 ),
                 returns=(
                     "a stored `mmcif` reference for the highest-confidence "
@@ -508,13 +539,23 @@ NIM_SKILL_BINDINGS: tuple[SkillBinding, ...] = (
             "Set `predict_affinity` on exactly one ligand. More than one is "
             "rejected before the request is sent, so to rank several ligands make "
             "one call per ligand and compare the pIC50 values.",
+            "When the binding-site residues are known, pass all of them as "
+            "`pocket=\"A:22, A:23, ...\"` on every affinity call. It becomes the "
+            "skill's pocket constraint with `force: true` and `max_distance: 6.0`; "
+            "a pocket constraint you write yourself on the affinity ligand gets "
+            "the same defaults. Without a pocket the affinity is for whatever site "
+            "Boltz-2 chose, and the result says so.",
             "pIC50 and the binding probability are model estimates for ranking "
             "and triage, not measured IC50 values. Do not report them as "
             "experimental affinities; confirm a promising hit with `vina_dock` or "
             "an orthogonal method.",
-            "Pass `msa_ref` from `msa_search` rather than an alignment. The tool "
-            "builds the nested `msa.msa_search.a3m` payload, including the "
-            "`alignment`-not-`data` field name the prose warns about.",
+            "Every protein chain gets an alignment by default (`msa='auto'`): "
+            "the tool searches once per sequence, caches the result, and builds "
+            "the nested `msa.msa_search.a3m` payload, including the "
+            "`alignment`-not-`data` field name the prose warns about. You do not "
+            "need `msa_search` first. Pass `msa='none'` for a single-sequence "
+            "fold, or `msa_ref` (top-level or per polymer) to supply your own "
+            "alignment. The result lists which alignment each chain got.",
             "Prefer `boltz2` over `openfold3` when you need affinity as well as a "
             "structure, or when the ligand is a novel molecule given as SMILES; "
             "`openfold3` covers structure-only prediction with CCD ligands. "
@@ -537,12 +578,15 @@ NIM_SKILL_BINDINGS: tuple[SkillBinding, ...] = (
                     "Search sequence databases to build a multiple sequence "
                     "alignment for a single protein."
                 ),
-                takes="`sequence_ref` from `fetch_protein_sequence`.",
+                takes=(
+                    "a raw `sequence`, or `sequence_ref` naming a stored sequence "
+                    "(e.g. from `fetch_protein_sequence`) or FASTA."
+                ),
                 returns=(
                     "a stored `msa` reference. The nested "
                     "`alignments[database][format].alignment` response field the "
                     "prose tells you to save is that reference; pass it to "
-                    "`openfold3` as `msa_ref`."
+                    "`boltz2` or `openfold3` as `msa_ref`."
                 ),
             ),
         ),
@@ -553,6 +597,10 @@ NIM_SKILL_BINDINGS: tuple[SkillBinding, ...] = (
         notes=(
             "The tool selects the databases, e-value and output format, so the "
             "database names and payload fields below are background only.",
+            "Folding does not need this tool: `boltz2` and `openfold3` align "
+            "each protein chain themselves through the same search and cache. "
+            "Use `msa_search` to inspect an alignment's depth, or to choose "
+            "the one a fold uses.",
         ),
         not_covered=(
             "Paired MSA search for complexes (the `/paired/predict` endpoint) — "

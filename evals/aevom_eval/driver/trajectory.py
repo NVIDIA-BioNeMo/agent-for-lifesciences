@@ -44,7 +44,10 @@ class Trajectory:
         self.raw_events: list[dict] = []
         self.tool_calls: list[dict] = []
         self.reasoning: list[str] = []
-        self.content_chunks: list[str] = []
+        # One list of content chunks per turn; a task is one turn unless the
+        # driver follows up after background jobs (run_task._follow_up).
+        self.turns: list[list[str]] = [[]]
+        self.follow_ups = 0
         self.storage_updates: list[dict] = []
         self.rate_limit_events: list[Any] = []
         self.bridge_events: list[dict] = []
@@ -71,7 +74,7 @@ class Trajectory:
         if "reasoning" in event:
             self.reasoning.append(str(event["reasoning"]))
         if "content" in event:
-            self.content_chunks.append(str(event["content"]))
+            self.turns[-1].append(str(event["content"]))
         if "hit_iteration_limit" in event:
             self.hit_iteration_limit = True
         if "rate_limit_status" in event:
@@ -79,7 +82,13 @@ class Trajectory:
         if "storage_update" in event:
             self.storage_updates.append(event["storage_update"])
         if "usage" in event:
-            self.usage = event["usage"]
+            # Summed over turns: a follow-up spends tokens too.
+            if self.usage is None or not isinstance(event["usage"], dict):
+                self.usage = event["usage"]
+            else:
+                self.usage = {key: (self.usage.get(key) or 0) + (value or 0)
+                              if isinstance(value, (int, float)) else value
+                              for key, value in {**self.usage, **event["usage"]}.items()}
 
         start = event.get("tool_call_start")
         if start:
@@ -140,9 +149,21 @@ class Trajectory:
 
     # -- views -------------------------------------------------------------
 
+    def start_turn(self) -> None:
+        if self.turns[-1]:
+            self.turns.append([])
+
     @property
     def final_content(self) -> str:
-        return "".join(self.content_chunks)
+        """The answer: the last turn that said anything.
+
+        Not every turn's text run together, which would let a number from an
+        interim "I've started the job" message satisfy an answer check.
+        """
+        for chunks in reversed(self.turns):
+            if chunks:
+                return "".join(chunks)
+        return ""
 
     @property
     def tool_names(self) -> list[str]:
@@ -161,6 +182,8 @@ class Trajectory:
             "span_id": self.span_id,
             "duration_sec": self.duration_sec,
             "final_content": self.final_content,
+            "follow_ups": self.follow_ups,
+            "turn_contents": ["".join(chunks) for chunks in self.turns],
             "usage": self.usage,
             "reasoning": self.reasoning,
             "tool_calls": self.tool_calls,

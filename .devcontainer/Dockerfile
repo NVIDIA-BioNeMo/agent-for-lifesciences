@@ -81,11 +81,16 @@ RUN arch="$(dpkg --print-architecture)" \
     && glab --version
 
 # Install Python packages globally (for the ubuntu user)
-# arize-phoenix is pinned again by backend/requirements.txt at the end of this
-# file, which additionally caps arize-phoenix-evals<3. Without that cap `import
-# phoenix` raises ModuleNotFoundError: No module named 'phoenix.evals.models'.
-# Left in place here (rather than deleted) so this layer's cache still hits.
-RUN pip3 install --break-system-packages jinja2 streamlit pandas numpy tiktoken arize-phoenix==13.0.3
+# arize-phoenix is installed here for local `phoenix serve` inspection of
+# downloaded training DBs (backend/requirements.txt only installs the client/otel
+# packages). Keep evals<3, graphql-core<3.3, pydantic-ai-slim<2 (2.0 removed
+# MCPServerStreamableHTTP), and anthropic<1.0 aligned with backend/requirements.txt.
+RUN pip3 install --break-system-packages jinja2 streamlit pandas numpy tiktoken \
+    "arize-phoenix==15.7.0" \
+    "arize-phoenix-evals>=2.11.0,<3" \
+    "graphql-core>=3.2.13,<3.3" \
+    "pydantic-ai-slim>=1.87.0,<2" \
+    "anthropic>=0.111.0,<1.0"
 
 # Install NeMo RL and NeMo-Gym training dependencies
 # These are required for running GRPO training with NeMo-Gym integration
@@ -135,9 +140,8 @@ RUN pip3 install --break-system-packages --timeout 300 \
 
 # Backend runtime deps plus the test toolchain, so the backend suite runs
 # natively in the devcontainer (see `make test-fast`) instead of needing a
-# container build. backend/requirements.txt is the single source of truth --
-# it carries the arize-phoenix-evals<3 cap that a bare `arize-phoenix==13.0.3`
-# install silently violates, which breaks `import phoenix`.
+# container build. backend/requirements.txt is the single source of truth for
+# backend runtime dependencies.
 #
 # Installed as root so the console scripts (pytest, ruff) land in /usr/local/bin,
 # which is already on PATH. A --break-system-packages install run as the ubuntu

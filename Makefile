@@ -16,7 +16,7 @@
 # Aevom Makefile
 # Orchestrates Docker builds and common development tasks
 
-.PHONY: help check require-gpu-docker submodules build build-dev build-gpu up up-gpu dev dev-gpu dev-quick dev-gpu-quick down logs clean rebuild version test test-fast test-backend test-rdkit test-vina verify-gpu-conformers test-pyexec test-admet test-plip test-training check-eval eval eval-smoke eval-record eval-clean openshell-images up-openshell dev-openshell openshell-clean test-openshell
+.PHONY: help check require-gpu-docker submodules build build-dev build-gpu up up-gpu dev dev-gpu dev-quick dev-gpu-quick down logs clean rebuild version test test-fast test-backend test-rdkit test-vina verify-gpu-conformers test-pyexec test-admet test-plip test-md test-md-gpu test-gnina test-gnina-gpu test-storage test-training s3-ls check-eval eval eval-smoke eval-record eval-clean openshell-images up-openshell dev-openshell openshell-clean test-openshell demo-gif paralog-fetch paralog-pairs paralog-difficulty paralog-nulls paralog-dock paralog-curve
 
 # Auto-detect Docker Compose command (plugin vs standalone)
 DOCKER_COMPOSE := $(shell docker compose version >/dev/null 2>&1 && echo "docker compose" || echo "docker-compose")
@@ -25,6 +25,14 @@ DOCKER_COMPOSE := $(shell docker compose version >/dev/null 2>&1 && echo "docker
 # Writes to .version file which is read by docker-compose
 VERSION := $(shell git describe --tags --always 2>/dev/null || echo "0.0.0-dev")
 export VERSION
+
+# No provenance attestations on local builds. Buildx attaches one by default and
+# it records the build's timestamps, so every build -- even one where every layer
+# is cached -- gives the image a new ID. pyexec builds FROM aevom-rdkit:latest
+# (and the openshell sandbox FROM aevom-pyexec:latest), so a new rdkit ID was a
+# full pyexec rebuild on every `make up`, and Compose recreated every container
+# because every image looked new.
+export BUILDX_NO_DEFAULT_ATTESTATIONS := 1
 
 # Files that trigger rebuilds (requirements and Dockerfiles)
 BACKEND_DEPS := backend/requirements.txt backend/Dockerfile
@@ -37,6 +45,12 @@ VINA_DEPS := services/vina/requirements.txt services/vina/Dockerfile \
 	$(shell find services/vina/app services/vina/conformer_worker -type f -not -path '*/__pycache__/*' 2>/dev/null)
 ADMET_DEPS := services/admet/requirements.txt services/admet/Dockerfile
 PLIP_DEPS := services/plip/requirements.txt services/plip/Dockerfile
+# The md image bakes in app/, the defaults file and the bench scripts.
+MD_DEPS := services/md/environment.yml services/md/conda-linux-64.lock services/md/Dockerfile \
+	services/md/md_defaults.yaml \
+	$(shell find services/md/app services/md/bench -type f -not -path '*/__pycache__/*' 2>/dev/null)
+GNINA_DEPS := services/gnina/requirements.txt services/gnina/Dockerfile \
+	$(shell find services/gnina/app -type f -not -path '*/__pycache__/*' 2>/dev/null)
 # Sandboxes run the code baked into the image rather than a live-reload mount,
 # so any change under app/ must rebuild it.
 PYEXEC_SANDBOX_DEPS := $(PYEXEC_DEPS) services/pyexec/Dockerfile.openshell \
@@ -65,9 +79,19 @@ endif
 # prediction pay for it.
 WAIT_SERVICES := rdkit $(PYEXEC_SERVICE) vina plip
 
+# Optional Compose-managed NIMs. The helper reads only these flags from .env;
+# environment and make command-line values retain their normal precedence.
+RFD4 ?= $(shell python3 scripts/nim-flag.py RFD4)
+BOLTZ2 ?= $(shell python3 scripts/nim-flag.py BOLTZ2)
+OPENFOLD3 ?= $(shell python3 scripts/nim-flag.py OPENFOLD3)
+MSA_SEARCH ?= $(shell python3 scripts/nim-flag.py MSA_SEARCH)
+export RFD4 BOLTZ2 OPENFOLD3 MSA_SEARCH
+NIM_SELECTED = $(filter 1,$(RFD4) $(BOLTZ2) $(OPENFOLD3) $(MSA_SEARCH))
+NIM_OVERLAY = $(if $(NIM_SELECTED),-f docker-compose.nims.yml $(if $(filter 1,$(RFD4)),--profile rfd4) $(if $(filter 1,$(BOLTZ2)),--profile boltz2) $(if $(filter 1,$(OPENFOLD3)),--profile openfold3) $(if $(filter 1,$(MSA_SEARCH)),--profile msa-search))
+
 # Compose command shortcuts
-PROD_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.yml $(OPENSHELL_OVERLAY)
-PROD_GPU_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.yml -f docker-compose.gpu.yml $(OPENSHELL_OVERLAY)
+PROD_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.yml $(OPENSHELL_OVERLAY) $(NIM_OVERLAY)
+PROD_GPU_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.yml -f docker-compose.gpu.yml $(OPENSHELL_OVERLAY) $(NIM_OVERLAY)
 DEV_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.dev.yml $(OPENSHELL_OVERLAY)
 DEV_GPU_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.dev.yml -f docker-compose.gpu.yml $(OPENSHELL_OVERLAY)
 
@@ -89,6 +113,26 @@ define wait-healthy
 		done; \
 	done
 endef
+
+# End every session's data (ephemeral tables, blob store objects, md jobs) once
+# per stack start. The backend no longer does this itself on start
+# (AEVOM_RESET_EPHEMERAL_ON_START=false in compose), so a dev reload or a
+# second replica keeps running jobs and their artifacts.
+# Takes the base compose file only: the OpenShell overlay pins the backend to a
+# fixed address, which a one-off container would take from the running backend.
+# Usage: $(call reset-ephemeral,docker-compose.dev.yml)
+define reset-ephemeral
+	@echo "Resetting session data (artifacts, jobs, conversations)..."
+	@COMPOSE_IGNORE_ORPHANS=1 $(DOCKER_COMPOSE) -f $(1) run --rm --no-deps backend python -m api.db.reset
+endef
+
+# The dev stack's object store (SeaweedFS, ADR 0002), published on loopback.
+S3_HOST_PORT ?= 18333
+S3_DEV_CREDENTIALS := -e AWS_ACCESS_KEY_ID=aevom-dev -e AWS_SECRET_ACCESS_KEY=aevom-dev-secret-not-for-production -e AWS_DEFAULT_REGION=us-east-1
+
+# Infrastructure every stack starts first: the reset needs postgres and s3.
+INFRA_SERVICES := redis postgres phoenix s3
+INFRA_WAIT := redis postgres s3
 
 # Default target
 help:
@@ -116,8 +160,10 @@ help:
 	@echo ""
 	@echo "  make down          - Stop all containers"
 	@echo "  make logs          - Tail logs from all containers"
+	@echo "  make s3-ls         - List the running stack's object store (large artifacts)"
 	@echo "  make clean         - Remove all containers and volumes"
 	@echo "  make rebuild       - Clean rebuild of all containers"
+	@echo "  make demo-gif      - Record docs/images/aevom-demo.gif from the running stack"
 	@echo ""
 	@echo "Testing:"
 	@echo "  make test-fast     - Run the backend suite natively in the devcontainer (~30s)"
@@ -128,6 +174,9 @@ help:
 	@echo "  make test-pyexec   - Run only the pyexec suite"
 	@echo "  make test-admet    - Run only the admet suite (property catalog)"
 	@echo "  make test-plip     - Run only the plip suite (interaction profiling)"
+	@echo "  make test-md       - Run only the md suite (OpenMM, CPU platform)"
+	@echo "  make test-md-gpu   - Run cuPotential against stock OpenMM on a GPU (md-gpu image)"
+	@echo "  make test-storage  - Run the blob-store suite against a real SeaweedFS"
 	@echo "  make test-training - Run only the NeMo-Gym suite (needs aevom-training image)"
 	@echo ""
 	@echo "  For a single file or test, call pytest directly:"
@@ -224,8 +273,63 @@ test-admet:
 test-plip:
 	@./scripts/run-tests.sh plip
 
+test-md:
+	@./scripts/run-tests.sh md
+
+test-md-gpu: require-gpu-docker
+	@./scripts/run-tests.sh md-gpu
+
+test-gnina:
+	@./scripts/run-tests.sh gnina
+
+test-gnina-gpu: require-gpu-docker
+	@./scripts/run-tests.sh gnina-gpu
+
+test-storage:
+	@./scripts/run-tests.sh storage
+
 test-training:
 	@./scripts/run-tests.sh training
+
+# ---------------------------------------------------------------------------
+# Paralog selectivity benchmark (benchmarks/README.md)
+# ---------------------------------------------------------------------------
+#
+# These exist so the benchmark is not a PYTHONPATH incantation. It needs
+# backend/ on the path, because the difficulty measurement and the docking
+# protocol both come from api.graph.workflows rather than being restated,
+# and benchmarks/ so it imports as `paralog`.
+#
+# The data is not in the repository; `paralog-fetch` is the opt-in. See
+# assets/README.md for why.
+PARALOG = PYTHONPATH=backend:benchmarks python3 -m paralog
+
+paralog-fetch:
+	@python3 scripts/assets/fetch_paralog_sets.py
+	@echo "For the held-out CACHE #7 pair: python3 scripts/assets/fetch_cache7.py"
+
+paralog-pairs:
+	@$(PARALOG) pairs
+
+# The x axis. Fails if a pair stops reproducing the substituted positions the
+# literature attributes its selectivity to.
+paralog-difficulty:
+	@$(PARALOG) difficulty --all
+
+# Nulls and the label-based floor. No containers beyond aevom-pyexec, so this
+# is the one that runs anywhere.
+paralog-nulls:
+	@$(PARALOG) run --run nulls --methods null-random null-mw null-logp ligand-nn
+
+# Docking. Needs the rdkit and vina services; SAMPLE keeps a first pass to
+# minutes rather than GPU-hours.
+SAMPLE ?= 70
+paralog-dock:
+	@$(PARALOG) run --run ladder --all --sample $(SAMPLE) \
+		--methods vina-delta diffmap --replicates 1
+
+paralog-curve:
+	@$(PARALOG) curve --run ladder
 
 # Build production containers in correct order
 # rdkit must be built first as pyexec depends on aevom-rdkit:latest image
@@ -244,7 +348,11 @@ build-dev: check .version
 
 # Start production stack
 up: build $(SANDBOX_IMAGE_STAMP)
-	$(PROD_COMPOSE) up -d
+	$(if $(NIM_SELECTED),@$(MAKE) require-gpu-docker && python3 scripts/nim-start.py init -- $(PROD_COMPOSE),@true)
+	$(PROD_COMPOSE) up -d $(INFRA_SERVICES)
+	$(call wait-healthy,$(INFRA_WAIT))
+	$(call reset-ephemeral,docker-compose.yml)
+	$(if $(NIM_SELECTED),@python3 scripts/nim-start.py start -- $(PROD_COMPOSE),$(PROD_COMPOSE) up -d)
 	@echo ""
 	@echo "Aevom is running at http://localhost:5180"
 	@echo "Phoenix tracing UI at http://localhost:6080"
@@ -253,13 +361,14 @@ up: build $(SANDBOX_IMAGE_STAMP)
 # Start development stack with hot-reload
 # Uses smart incremental builds - only rebuilds services whose dependencies changed
 # Staged startup ensures each layer is healthy before starting the next
-dev: check .version .build-stamps/backend .build-stamps/vite .build-stamps/rdkit .build-stamps/pyexec $(SANDBOX_IMAGE_STAMP) .build-stamps/vina-cpu .build-stamps/admet .build-stamps/plip
+dev: check .version .build-stamps/backend .build-stamps/vite .build-stamps/rdkit .build-stamps/pyexec $(SANDBOX_IMAGE_STAMP) .build-stamps/vina-cpu .build-stamps/admet .build-stamps/plip .build-stamps/md-cpu .build-stamps/gnina-cpu
 	@echo ""
-	@echo "Starting infrastructure (Redis, PostgreSQL, Phoenix)..."
-	@$(DEV_COMPOSE) up -d redis postgres phoenix
-	$(call wait-healthy,redis postgres)
-	@echo "Starting microservices (RDKit, PyExec, Vina, ADMET, PLIP)..."
-	@$(DEV_COMPOSE) up -d rdkit $(PYEXEC_SERVICE) vina admet plip
+	@echo "Starting infrastructure (Redis, PostgreSQL, Phoenix, S3)..."
+	@$(DEV_COMPOSE) up -d $(INFRA_SERVICES)
+	$(call wait-healthy,$(INFRA_WAIT))
+	$(call reset-ephemeral,docker-compose.dev.yml)
+	@echo "Starting microservices (RDKit, PyExec, Vina, ADMET, PLIP, MD, GNINA)..."
+	@$(DEV_COMPOSE) up -d rdkit $(PYEXEC_SERVICE) vina admet plip md gnina
 	$(call wait-healthy,$(WAIT_SERVICES))
 	@echo "Starting backend..."
 	@$(DEV_COMPOSE) up -d backend
@@ -281,9 +390,10 @@ dev: check .version .build-stamps/backend .build-stamps/vite .build-stamps/rdkit
 # Use this for fast iteration when you haven't changed dependencies
 dev-quick: .version
 	@echo "Starting development stack (quick mode - no rebuild)..."
-	@$(DEV_COMPOSE) up -d redis postgres phoenix
-	$(call wait-healthy,redis postgres)
-	@$(DEV_COMPOSE) up -d rdkit $(PYEXEC_SERVICE) vina admet plip
+	@$(DEV_COMPOSE) up -d $(INFRA_SERVICES)
+	$(call wait-healthy,$(INFRA_WAIT))
+	$(call reset-ephemeral,docker-compose.dev.yml)
+	@$(DEV_COMPOSE) up -d rdkit $(PYEXEC_SERVICE) vina admet plip md gnina
 	$(call wait-healthy,$(WAIT_SERVICES))
 	@$(DEV_COMPOSE) up -d backend
 	$(call wait-healthy,backend)
@@ -300,9 +410,10 @@ dev-quick: .version
 # Quick start development stack with GPU (skip build if images exist)
 dev-gpu-quick: require-gpu-docker .version
 	@echo "Starting development stack with Vina GPU (quick mode - no rebuild)..."
-	@$(DEV_GPU_COMPOSE) up -d redis postgres phoenix
-	$(call wait-healthy,redis postgres)
-	@$(DEV_GPU_COMPOSE) up -d rdkit $(PYEXEC_SERVICE) vina admet plip
+	@$(DEV_GPU_COMPOSE) up -d $(INFRA_SERVICES)
+	$(call wait-healthy,$(INFRA_WAIT))
+	$(call reset-ephemeral,docker-compose.dev.yml)
+	@$(DEV_GPU_COMPOSE) up -d rdkit $(PYEXEC_SERVICE) vina admet plip md gnina
 	$(call wait-healthy,$(WAIT_SERVICES))
 	@$(DEV_GPU_COMPOSE) up -d backend
 	$(call wait-healthy,backend)
@@ -353,6 +464,7 @@ test-openshell:
 # Stop all containers. The openshell overlay moves pyexec into the direct-pyexec
 # profile, and compose down skips services whose profile is inactive.
 down:
+	$(DOCKER_COMPOSE) -f docker-compose.yml -f docker-compose.openshell.yml -f docker-compose.nims.yml --profile '*' down 2>/dev/null || true
 	$(DOCKER_COMPOSE) -f docker-compose.dev.yml -f docker-compose.openshell.yml --profile direct-pyexec down 2>/dev/null || true
 	$(DOCKER_COMPOSE) -f docker-compose.yml -f docker-compose.openshell.yml --profile direct-pyexec down 2>/dev/null || true
 
@@ -371,6 +483,11 @@ clean: down openshell-clean
 
 # Force rebuild everything from scratch
 rebuild: clean build
+
+# Re-record the README demo GIF against a running stack. Takes as long as the
+# agent does to answer; see scripts/demo-gif/make-gif.sh for settings.
+demo-gif:
+	@./scripts/demo-gif/make-gif.sh
 
 # The GPU vina image builds for x86_64 and arm64 engines (arm64: DGX Spark,
 # GH200). Docker Desktop on an Apple Silicon Mac also reports aarch64 but has no
@@ -403,7 +520,11 @@ build-gpu: require-gpu-docker check .version
 
 # Start production stack with Vina GPU
 up-gpu: build-gpu $(SANDBOX_IMAGE_STAMP)
-	$(PROD_GPU_COMPOSE) up -d
+	$(if $(NIM_SELECTED),@python3 scripts/nim-start.py init -- $(PROD_GPU_COMPOSE),@true)
+	$(PROD_GPU_COMPOSE) up -d $(INFRA_SERVICES)
+	$(call wait-healthy,$(INFRA_WAIT))
+	$(call reset-ephemeral,docker-compose.yml)
+	$(if $(NIM_SELECTED),@python3 scripts/nim-start.py start -- $(PROD_GPU_COMPOSE),$(PROD_GPU_COMPOSE) up -d)
 	@echo ""
 	@echo "Aevom is running with Vina GPU:"
 	@echo "  App:             http://localhost:5180"
@@ -457,16 +578,37 @@ up-gpu: build-gpu $(SANDBOX_IMAGE_STAMP)
 	DOCKER_BUILDKIT=1 $(DOCKER_COMPOSE) -f docker-compose.dev.yml build plip
 	@touch $@
 
+.build-stamps/md-gpu: $(MD_DEPS) | require-gpu-docker .build-stamps
+	@echo "MD dependencies changed, rebuilding GPU version..."
+	DOCKER_BUILDKIT=1 $(DOCKER_COMPOSE) -f docker-compose.dev.yml -f docker-compose.gpu.yml build md
+	@touch $@
+
+.build-stamps/md-cpu: $(MD_DEPS) | .build-stamps
+	@echo "MD dependencies changed, rebuilding CPU version..."
+	DOCKER_BUILDKIT=1 $(DOCKER_COMPOSE) -f docker-compose.dev.yml build md
+	@touch $@
+
+.build-stamps/gnina-gpu: $(GNINA_DEPS) | require-gpu-docker .build-stamps
+	@echo "GNINA dependencies changed, rebuilding GPU version..."
+	DOCKER_BUILDKIT=1 $(DOCKER_COMPOSE) -f docker-compose.dev.yml -f docker-compose.gpu.yml build gnina
+	@touch $@
+
+.build-stamps/gnina-cpu: $(GNINA_DEPS) | .build-stamps
+	@echo "GNINA dependencies changed, rebuilding CPU version..."
+	DOCKER_BUILDKIT=1 $(DOCKER_COMPOSE) -f docker-compose.dev.yml build gnina
+	@touch $@
+
 # Start development stack with Vina GPU support
 # Uses smart incremental builds - only rebuilds services whose dependencies changed
 # Staged startup ensures each layer is healthy before starting the next
-dev-gpu: require-gpu-docker check .version .build-stamps/backend .build-stamps/vite .build-stamps/rdkit .build-stamps/pyexec $(SANDBOX_IMAGE_STAMP) .build-stamps/vina-gpu .build-stamps/admet .build-stamps/plip
+dev-gpu: require-gpu-docker check .version .build-stamps/backend .build-stamps/vite .build-stamps/rdkit .build-stamps/pyexec $(SANDBOX_IMAGE_STAMP) .build-stamps/vina-gpu .build-stamps/admet .build-stamps/plip .build-stamps/md-gpu .build-stamps/gnina-gpu
 	@echo ""
-	@echo "Starting infrastructure (Redis, PostgreSQL, Phoenix)..."
-	@$(DEV_GPU_COMPOSE) up -d redis postgres phoenix
-	$(call wait-healthy,redis postgres)
-	@echo "Starting microservices (RDKit, PyExec, Vina, ADMET, PLIP)..."
-	@$(DEV_GPU_COMPOSE) up -d rdkit $(PYEXEC_SERVICE) vina admet plip
+	@echo "Starting infrastructure (Redis, PostgreSQL, Phoenix, S3)..."
+	@$(DEV_GPU_COMPOSE) up -d $(INFRA_SERVICES)
+	$(call wait-healthy,$(INFRA_WAIT))
+	$(call reset-ephemeral,docker-compose.dev.yml)
+	@echo "Starting microservices (RDKit, PyExec, Vina, ADMET, PLIP, MD, GNINA)..."
+	@$(DEV_GPU_COMPOSE) up -d rdkit $(PYEXEC_SERVICE) vina admet plip md gnina
 	$(call wait-healthy,$(WAIT_SERVICES))
 	@echo "Starting backend..."
 	@$(DEV_GPU_COMPOSE) up -d backend
@@ -549,3 +691,8 @@ eval-clean:
 	@rm -rf jobs evals/results
 	@$(DOCKER_COMPOSE) -f docker-compose.eval.yml -p aevom-eval-record down -v 2>/dev/null || true
 	@echo "Removed jobs/, evals/results/ and any leftover recording stack."
+
+# List what the running stack holds in its object store, by session prefix.
+s3-ls:
+	@docker run --rm --network host $(S3_DEV_CREDENTIALS) amazon/aws-cli \
+		--endpoint-url http://127.0.0.1:$(S3_HOST_PORT) s3 ls --recursive --human-readable --summarize s3://aevom-artifacts/

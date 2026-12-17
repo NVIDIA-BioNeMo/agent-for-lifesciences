@@ -49,10 +49,7 @@ When working through complex problems:
 
 ## Available Tools
 
-You have access to the following tools for computational chemistry tasks:
-{% for tool in tools %}
-- **{{ tool.function.name }}**: {{ tool.function.description }}
-{% endfor %}
+You have access to computational chemistry tools through the function calling API, with their descriptions and parameters.
 
 Call tools using the function calling API when needed. Always use exact reference IDs from previous tool outputs - never invent or guess IDs.
 {% endif %}

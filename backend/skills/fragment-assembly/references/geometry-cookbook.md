@@ -1,119 +1,67 @@
-# Reading the geometry
+# Reading Fragment Geometry and 3D Diagnostics
 
-What `fragment_exit_vectors` computes, what each number predicts, and how the
-atom-count windows are derived. Read this when a pair's numbers are not obviously
-good or obviously bad.
+What `fragment_exit_vectors`, `fragment_link`, `inspect_pose`, and `pose_drift`
+compute, what each number predicts, and which action follows from each failure.
 
-## Substitutable sites
+## Substitutable sites and exit vectors
 
-A **site** is a heavy atom carrying a hydrogen — the position where a substituent
-could be attached. The fragments arrive valence-complete with no marked
-attachment points, so choosing the site is part of the problem, not given.
+A **site** is a heavy atom carrying a hydrogen (fragments arrive valence-complete
+with no dummy atoms). Each site carries:
 
-Each site has an **outward vector**: the direction a substituent would grow,
-taken from the hydrogen's position when the SDF carries explicit hydrogens and
-from the heavy-neighbour centroid otherwise. Both give the same answer for a
-well-formed fragment.
+- **`env_label`**: exact chemical environment (`aromatic CH`, `aliphatic -CH2-`,
+  `terminal -CH3`, `hydroxyl -OH`, `ring -NH-`) using explicit + implicit H counts.
+- **`anchor_coords` & `exit_direction`**: 3D coordinates of the anchor heavy atom
+  and unit outward vector along the C-H / N-H bond.
+- **`free_depth`**: ray-march distance along `exit_direction` before hitting a
+  protein heavy atom within 3.0 A. Zero free depth means the vector points into
+  the wall.
+- **`cone_anchors`** (1-fragment growth): polar anchors (`backbone` vs `sidechain`,
+  distance, cone angle) and hydrophobic lining residues lying inside a 60-degree
+  forward cone along the exit vector. Use this to choose *what* chemistry to
+  attach along that vector rather than generating blind QED molecules.
+- **`corridor_residues`**: steric walls (`< 2.8 A`), polar H-bond opportunities
+  (`backbone` vs `sidechain`), and hydrophobic lining along the segment from
+  anchor to partner (2-fragment) or along the growth ray (1-fragment).
 
-**Free depth** is how far that vector travels before a protein heavy atom comes
-within 3.0 Å. It is a ray march at 0.25 Å steps, capped at 8 Å. This is the
-number that separates a real growth vector from one that only looks exposed in
-two dimensions: a site pointing straight into the wall has a free depth near
-zero and cannot carry anything, however unhindered the SMILES makes it appear.
+## Two-fragment pair descriptors
 
-A site with zero free depth scores zero. That is deliberate — no weighting of
-the other terms should rescue a direction that is blocked.
+- **`anchor_distance`**: heavy-atom distance between the two anchors; sets the
+  linker span requirement.
+- **`exit_vector_angle` & `alignment_a/b`**: whether the vectors face each other
+  or point obliquely/away.
+- **`tube_clearance`**: closest protein heavy atom along the straight segment
+  (skipping 1.5 A at each end). Below 2.5 A means a straight bridge clashes and
+  the linker must arc or switch exit-vector pair.
+- **Path-length window**: `n_min = ceil(d / 1.5) - 1`, `n_max = floor(d / 1.1) + 2`
+  (atoms on the shortest path). Ring-bearing bridges carry 1.5-1.7x as many
+  total heavy atoms as path atoms, so SAFE masks scale to `mask_max = ceil(1.7 * n_max)`.
+- **Rotatable-bond headroom**: `headroom = 10 - RB(fragments) - 2`. A saturated
+  chain of `n` atoms costs `n + 1` RB; across 6-11.5 A gaps, rigid bridges
+  (aryl, heteroaryl, alkyne, amide, urea, bicyclic) are usually required.
 
-## Pair descriptors
+## One-fragment growth and lead headroom
 
-For two sites on different fragments:
+For 1-fragment tasks, there is no partner distance. `fragment_exit_vectors`
+ranks sites by `free_depth` and alignment to `target_points` (pass your
+`probe_grid` minima!). It also reports **`lead_headroom`** (fragment MW/HA vs.
+typical 350-550 Da / 25-38 HA lead scale) and scales deep-vector masks so
+generation is not artificially capped at tiny tails.
 
-- **anchor distance** — between the two heavy atoms. This is what sizes the
-  linker, and what the library table's span column is measured against.
-- **exit-vector angle** — between the two outward vectors. Near 180° the vectors
-  point away from each other and no bridge is comfortable; small angles with good
-  alignment mean the two sites face one another.
-- **alignment** — how squarely each vector points at its partner, as a cosine.
-  Two sites can be the right distance apart and still be the wrong pair if both
-  vectors point sideways.
-- **tube clearance** — the closest protein approach along the straight segment
-  between the anchors, sampled at 0.25 Å steps with 1.5 Å skipped at each end.
-  The ends are skipped because the anchors are fragment atoms already in van der
-  Waals contact with the protein; including them would report every buried pair
-  as blocked. Low clearance means a straight bridge is inside the wall and the
-  linker has to go around, which costs atoms and usually rotatable bonds.
+**Critical caveat on 1-fragment `fragment_link`:** Pinning a single rigid
+fragment produces `fit ~ 0.01 A, strain ~ 0.0 kcal/mol` by construction. That
+proves **clash-freedom only**, never unrestrained pose stability. Rank placed
+1-fragment poses using `pocket_polar_contacts`, `buried_heavy_fraction`,
+`aevom.inspect_pose(pocket_ref, ligand_sdf_ref=pose_ref)`, and local Vina, then
+measure true drift after `boltz2` with `reference_fragment_refs` or `aevom.pose_drift`.
 
-The pair score combines facing, proximity, clearance and depth. It exists only to
-order pairs so the true attachment pair of a known complex lands near the top;
-nothing downstream reads the number. On 46 PDBBind complexes decomposed the way
-SMDD-Bench builds its tasks, the true pair is in the top 5 in 93% of them and the
-top 10 in 98%. **So the top pair is usually right and occasionally not.** If
-nothing verifies against it, try the next one rather than enumerating harder
-against the first.
+## Failure Diagnosis Table
 
-## Sizing the linker
-
-A bridge of `n` heavy atoms makes `n + 1` bonds, each contributing between about
-1.1 Å (a zig-zag chain projected onto the axis) and 1.5 Å (extended chain or
-rigid rod). With a one-atom cushion on each side:
-
-```
-n_min = ceil(d / 1.5) - 1        n_max = floor(d / 1.1) + 2
-```
-
-The cushions are load-bearing. Real crystal linkers in those 46 complexes span
-0.77 to 1.26 Å per bond, median 1.06 — more coiled than the taut estimate. The
-window above corresponds to roughly 0.8 to 1.35 Å per bond, and every one of the
-46 true linker lengths falls inside it.
-
-**This window counts atoms on the path**, not atoms in the bridge. A
-para-phenylene puts four atoms on the path and carries six.
-
-## Sizing a GenMol mask
-
-`[*{m-n}]` bounds the size of the *generated fragment*, which is not the number
-of atoms it places between the anchors. Every ring-bearing entry in the library
-carries between 1.5 and 1.7 times as many atoms as it puts on the path. So the
-mask ceiling is the path ceiling scaled:
-
-```
-mask_min = n_min                 mask_max = ceil(1.7 * n_max)
-```
-
-Taking the mask straight from the path window forbids exactly the rigid bridges a
-long span needs — the ceiling would exclude a phenylene while asking for a
-phenylene-length span. The tools already apply this scaling; the formula is here
-so a hand-written mask matches.
-
-## Rotatable-bond headroom
-
-Table 6 caps the whole molecule at 10 rotatable bonds. The fragments have already
-spent some, and joining them adds two more bonds before any linker exists:
-
-```
-headroom = 10 - RB(fragments) - 2
-```
-
-A saturated chain of `n` atoms costs `n + 1`. At `n = 6` that is 7 bonds, which
-for most fragment pairs is more than the headroom — so a chain is not merely
-inelegant, it is arithmetically excluded, and the tool says so. That is the
-moment to take a rigid entry from the library table.
-
-## Failure modes and what each one means
-
-| what you see | what it means | what to change |
+| Observable | Root Cause | Correct Next Action |
 | --- | --- | --- |
-| rejected as "too short to span these poses", with an atom count | the bridge cannot reach, by arithmetic over the bond path — no embedding was attempted | lengthen the bridge by at least the atoms it names |
-| embedding fails for every candidate | no molecule of that topology can bridge those poses | the pair, or the length window |
-| embedding succeeds, strain in the hundreds | the bridge is being bent to reach | a longer or more flexible linker, or a different pair |
-| closest protein contact under 2 Å | the linker is inside the wall | a bent bridge, or a pair with better tube clearance |
-| everything verifies but fails Table 6 | geometry is right, chemistry is wrong | what the linker is made of — never its length |
-| the true-looking candidate fails only on rotatable bonds | you picked a chain | a rigid entry of the same span |
-
-## One fragment
-
-There is no pair, so there is no anchor distance and no tube. Sites are ranked by
-free depth alone, unless you pass `target_points` — typically `probe_grid`
-minima — in which case a vector pointing at a hotspot outranks one pointing at
-empty space. The same mask machinery applies with the mask at the end of the
-template rather than between two fragments.
+| `fragment_link`: "too short to span by X A" | Topological path cannot reach both anchors | Lengthen bridge by >= recommended atoms or widen GenMol mask |
+| `fragment_link`: strain > 50 kcal/mol (2-frag) | Bridge is bent/over-constrained to reach | Pick longer/bent bridge or runner-up exit-vector pair |
+| `fragment_link`: closest contact < 2.0 A (names exact residue:atom) | Linker or substituent hits a steric wall | Arc around the named wall residue or switch exit vector |
+| `fragment_link`: `WARNING (chirality)` | Inverted `[C@H]/[C@@H]` or wrong substitution site on chiral fragment | Fix stereochemistry / attachment atom before co-folding |
+| `boltz2` / `pose_drift`: `max_fragment_rmsd >= 2.0 A` | Unrestrained co-fold moved the fragment out of its subpocket | Inspect `inspect_pose(mmcif_ref)` to see what pulled it; add a directional H-bond anchor near the fragment or change linker/exit vector (do NOT micro-tweak halogens) |
+| `pose_drift < 2.0 A`, weak `log10(IC50)` / low `binding_probability` | Pose holds, but molecule is under-sized or has desolvation penalties | Read `inspect_pose` flags (`unsatisfied_buried_polar`, `solvent_exposed_hydrophobic_atoms`, `elevated_strain`) and `pocket_profile` empty subpockets; run Stage-2 growth into an unfilled subpocket |
+| `pose_drift < 2.0 A` & good affinity, `molecule_gates` fails | Right 3D shape, wrong physicochemical properties | Keep exact span/vectors; bioisosteric swap (heterocycle for logP, ring/alkyne for RB, remove alert motif) |

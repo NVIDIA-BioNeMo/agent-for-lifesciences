@@ -1,0 +1,80 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- $molstar := index .Values "molstar-headless" }}
+{{- if $molstar.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: molstar-headless
+  labels:
+    {{- include "aevom.labels" (dict "root" $ "name" "molstar-headless") | nindent 4 }}
+spec:
+  {{- if not $molstar.autoscaling.enabled }}
+  replicas: 1
+  {{- end }}
+  selector:
+    matchLabels:
+      app: molstar-headless
+  template:
+    metadata:
+      labels:
+        app: molstar-headless
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: molstar-headless
+          image: {{ include "aevom.image" (dict "root" $ "component" "molstar-headless") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - containerPort: 8020
+          env:
+            - name: MOLSTAR_PORT
+              value: "8020"
+          # Stateless: one structure and one expression per request, nothing
+          # kept between them, so a replica is interchangeable.
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8020
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8020
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources:
+            {{- toYaml $molstar.resources | nindent 12 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: molstar-headless
+  labels:
+    {{- include "aevom.labels" (dict "root" $ "name" "molstar-headless") | nindent 4 }}
+spec:
+  selector:
+    app: molstar-headless
+  ports:
+    - port: 8020
+      targetPort: 8020
+{{- end }}

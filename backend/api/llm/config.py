@@ -120,6 +120,15 @@ class ModelConfig:
         thinking_budget_tokens: Anthropic only, for ``thinking_mode="enabled"``.
         effort: Anthropic only. ``output_config.effort``; None leaves the API
             default.
+        envelope_role: Role the trailing state envelope is sent with on the
+            chat-completions path. ``user`` is accepted after tool results by
+            every chat template we serve; ``system`` only where the template
+            renders a system message that is not first. The Nemotron 3
+            templates do, and need it: they drop the reasoning of every
+            assistant turn before the last user message, so a ``user``
+            envelope discards it despite ``retains_reasoning``. Anthropic
+            always uses a user text block and OpenAI a developer item,
+            whatever this says.
     """
 
     id: str
@@ -145,22 +154,24 @@ class ModelConfig:
     thinking_mode: Optional[str] = None
     thinking_budget_tokens: int = 8192
     effort: Optional[str] = None
+    envelope_role: str = "user"
 
-    def get_extra_body(self) -> dict[str, Any]:
-        """Get extra_body with reasoning enabled if supported."""
+    def get_extra_body(self, *, enable_thinking: Optional[bool] = None) -> dict[str, Any]:
+        """Get extra_body with reasoning enabled (or suppressed when requested)."""
         body = dict(self.extra_body)
-        
-        # Add thinking mode for models that need an explicit param to enable it.
-        # Models that reason by default (e.g. Nemotron Super) set thinking_param=""
-        # to skip this injection.
+
+        # Add thinking mode for models that need an explicit param to control it.
+        # Models that reason by default (e.g. Nemotron Super, Muse Glimmer) set
+        # thinking_param="" to skip chat_template_kwargs injection altogether.
         if self.supports_reasoning and self.thinking_param:
             existing = body.get("chat_template_kwargs", {})
-            body["chat_template_kwargs"] = {**existing, self.thinking_param: True}
-        
+            desired = True if enable_thinking is None else bool(enable_thinking)
+            body["chat_template_kwargs"] = {**existing, self.thinking_param: desired}
+
         # Add thinking_level for Gemini 3 models
         if self.thinking_level:
-            body["thinking_level"] = self.thinking_level
-        
+            body["thinking_level"] = "low" if enable_thinking is False else self.thinking_level
+
         return body
 
 
@@ -180,6 +191,7 @@ MODELS: dict[str, ModelConfig] = {
         template_name="base",
         thinking_param="",  # Reasons by default; no extra_body param needed
         retains_reasoning=True,
+        envelope_role="system",
     ),
     # Nemotron 3 Nano Omni 30B - the reasoning variant, on build.nvidia.com
     "nemotron-3-nano-omni": ModelConfig(
@@ -196,7 +208,10 @@ MODELS: dict[str, ModelConfig] = {
     ),
     # Nemotron 3.5 Super VL 120B on build.nvidia.com. The compose default: one of
     # the quickest public entries, answering tool calls in about a second.
-    # Reasons by default via reasoning_content.
+    # Reasons by default via reasoning_content. Sends the trailing state
+    # envelope as `system` (like Nemotron 3 / 3.5 Lightning) because its chat
+    # template strips earlier assistant reasoning_content whenever a trailing
+    # `user` message follows.
     "nemotron-3-5-super-vl": ModelConfig(
         id="nemotron-3-5-super-vl",
         name="nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -208,6 +223,7 @@ MODELS: dict[str, ModelConfig] = {
         template_name="base",
         thinking_param="",  # Reasons by default; no extra_body param needed
         retains_reasoning=True,
+        envelope_role="system",
     ),
     # Nemotron 3.5 Lightning 30B on build.nvidia.com. Despite the name, the
     # slowest public entry when it was added: 76-153s per call, with the first
@@ -223,6 +239,7 @@ MODELS: dict[str, ModelConfig] = {
         template_name="base",
         thinking_param="",  # Reasons by default; no extra_body param needed
         retains_reasoning=True,
+        envelope_role="system",
     ),
     # Muse Glimmer 30B on build.nvidia.com. Reasons by default. Do not give it a
     # thinking_param: a request carrying chat_template_kwargs.enable_thinking
@@ -353,6 +370,7 @@ MODELS: dict[str, ModelConfig] = {
         template_name="base",
         thinking_param="",  # Reasons by default; no extra_body param needed
         retains_reasoning=True,
+        envelope_role="system",
     ),
     # Nemotron 3 Super V3 (GA) - via NVIDIA inference API
     # Model returns reasoning via standard reasoning_content field (reasons by default)
@@ -369,6 +387,7 @@ MODELS: dict[str, ModelConfig] = {
         template_name="base",
         thinking_param="",  # Reasons by default; no extra_body param needed
         retains_reasoning=True,
+        envelope_role="system",
     ),
     # Nemotron 3 Ultra on build.nvidia.com. The Helm chart default, and the only
     # Ultra an external user can reach: inference-api.nvidia.com is NVIDIA-internal,
@@ -396,6 +415,7 @@ MODELS: dict[str, ModelConfig] = {
         template_name="base",
         thinking_param="enable_thinking",
         retains_reasoning=True,
+        envelope_role="system",
     ),
     # Nemotron 3 Ultra (GA) - via NVIDIA inference API (internal only)
     # Model returns reasoning via standard reasoning_content field (reasons by default)
@@ -412,6 +432,7 @@ MODELS: dict[str, ModelConfig] = {
         template_name="base",
         thinking_param="",  # Reasons by default; no extra_body param needed
         retains_reasoning=True,
+        envelope_role="system",
     ),
 }
 
@@ -503,6 +524,22 @@ def available_models() -> list[ModelConfig]:
 
 def pretty_name(config: ModelConfig) -> str:
     return config.pretty_name or MODEL_PRETTY_NAMES.get(config.id, config.id)
+
+
+def envelope_role(config: Any) -> str:
+    """The role the trailing state envelope goes out with for this model.
+
+    Anthropic hoists every system message into its one ``system`` field, which
+    would put the envelope back at the front of the prompt; as a user text
+    block it joins the final user turn instead, after any tool results. OpenAI
+    gives instructions that are not the user's a role of their own.
+    """
+    provider = getattr(config, "provider", None)
+    if provider == PROVIDER_ANTHROPIC:
+        return "user"
+    if provider == PROVIDER_OPENAI:
+        return "developer"
+    return getattr(config, "envelope_role", None) or "user"
 
 
 def configured_key_files() -> list[str]:

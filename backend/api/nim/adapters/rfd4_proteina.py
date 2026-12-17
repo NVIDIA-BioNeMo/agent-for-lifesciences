@@ -35,7 +35,9 @@ if TYPE_CHECKING:  # pragma: no cover - types only
 def _build_tools(endpoint: NIMEndpoint) -> "list[BaseTool]":
     """Build the binder design tool against this endpoint."""
     from api.tools.rfd4_proteina import (
+        BINDER_TASK,
         GENERATIVE_PATH,
+        LEGACY_BINDER_TASK,
         MOTIF_TASK,
         WANTED_METRIC_TAGS,
         DesignMotifScaffoldTool,
@@ -49,16 +51,21 @@ def _build_tools(endpoint: NIMEndpoint) -> "list[BaseTool]":
         GENERATIVE_PATH,
     )
 
+    tasks = endpoint.info.tasks
+    binder_task = BINDER_TASK
+    if LEGACY_BINDER_TASK in tasks and BINDER_TASK not in tasks:
+        binder_task = LEGACY_BINDER_TASK
+
     binder = DesignProteinBinderTool(
         endpoint_url=endpoint.path(path),
         api_key=endpoint.api_key,
         metric_tags=endpoint.supports_metric_tags(*WANTED_METRIC_TAGS),
         server_name=endpoint.name,
+        binder_task=binder_task,
     )
     tools: "list[BaseTool]" = [binder]
     # A NIM that reports its tasks is believed; one that reports none is given
     # the benefit of the doubt, as it is for the metric tags.
-    tasks = endpoint.info.tasks
     if not tasks or MOTIF_TASK in tasks:
         tools.append(
             DesignMotifScaffoldTool(

@@ -37,7 +37,9 @@ def format_skill_catalog(catalog: Iterable["SkillMeta"]) -> str:
     on how to load the full instructions. Returns an empty string when no
     skills are available so nothing is added to the prompt.
     """
-    entries = list(catalog)
+    # Sorted so the block, which sits in the cached prompt prefix, does not
+    # change with the order a store happens to return skills in.
+    entries = sorted(catalog, key=lambda meta: meta.id)
     if not entries:
         return ""
 
@@ -70,6 +72,7 @@ def format_skill_catalog(catalog: Iterable["SkillMeta"]) -> str:
         )
         lines.append(
             "Skills marked 'has tools' name the tools to use for that skill's "
-            f"work. {prefer} load_skill first to see how to use them."
+            f"work (calling load_skill unlocks specialized domain tools for this session). "
+            f"{prefer} load_skill first to see how to use them."
         )
     return "\n".join(lines)

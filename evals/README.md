@@ -172,6 +172,26 @@ own `tests` directory. It is only a harness liveness check: it reports under
 `harness_ok`, not `reward`, so a job that forgot `--verifier` cannot satisfy the
 gate by accident. Copy an existing one verbatim; a unit test pins them together.
 
+### Background jobs, and the turns after them
+
+`md_equilibrate` and `md_simulate` return a job id at once, and a finished job
+only reaches the model as a job notice on its *next* turn. A one-turn harness
+can therefore grade the submission and never the work. So the driver does what a
+user does: when a turn ends with background jobs that have since finished, it
+waits for every job to settle and sends one neutral message — "The background
+jobs have finished. Carry on." — and repeats while the model keeps starting
+jobs. A task with no background job is still exactly one turn.
+
+`AEVOM_MAX_FOLLOW_UPS` (default 4) caps the turns and `AEVOM_JOB_WAIT_TIMEOUT`
+(default 3600 s) the total wait. The graded answer is the last turn that said
+anything, not every turn run together, so an interim "I've started the job"
+cannot satisfy an answer check; `turn_contents` in the trajectory keeps the rest.
+
+There is no MD task yet, and the reason is cost rather than harness: the
+cheapest hydration run that reliably finds BRD4's conserved waters is 0.5 ns,
+about 40 minutes per trial on the eval stack's 16-core CPU md image
+(`benchmarks/FINDINGS.md`, 2026-11-08).
+
 ### The NIM tasks, and why the upstream evals are not reused
 
 `msa-alignment-coverage`, `binder-backbone-design` and `de-novo-sequence-design`

@@ -114,12 +114,9 @@ class TestExhaustedWorkflowIsNotFatal:
                 )
                 yield  # pragma: no cover - unreachable, makes this a generator
 
-        for module, name in (
-            ("small_molecule", "build_small_molecule_graph"),
-            ("structure_prediction", "build_structure_prediction_graph"),
-            ("docking", "build_docking_graph"),
-            ("protein_ligand", "build_protein_ligand_graph"),
-        ):
+        from tests.test_planning_call_state import WORKFLOW_BUILDERS
+
+        for module, name in WORKFLOW_BUILDERS:
             imported = __import__(
                 f"api.graph.workflows.{module}", fromlist=[name]
             )
@@ -143,6 +140,8 @@ class TestExhaustedWorkflowIsNotFatal:
 
     @pytest.mark.asyncio
     async def test_every_workflow_degrades_the_same_way(self, workflow_tools):
+        from tests.test_planning_call_state import workflow_call_args
+
         for name, tool in workflow_tools.items():
-            result = await tool.coroutine(query="go")
+            result = await tool.coroutine(**workflow_call_args(name))
             assert "without reaching a conclusion" in result, name

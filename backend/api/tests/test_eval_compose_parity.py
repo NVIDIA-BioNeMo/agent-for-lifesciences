@@ -57,6 +57,11 @@ EVAL_ONLY_ENV = {
 # should not.
 SECRET_BACKED_ENV = {"POSTGRES_PASSWORD"}
 
+# Set on the api from a k8s Secret by the chart (secretKeyRef), so they appear in
+# neither `config` nor `apiEnv`; the eval stack sets them from the dev identity
+# of its own s3 service.
+SECRET_REF_ENV = {"AEVOM_S3_ACCESS_KEY", "AEVOM_S3_SECRET_KEY"}
+
 # ConfigMap keys the eval stack takes from values.yaml instead of production:
 # production's feedback relay and distribution list are NVIDIA-internal, so the
 # eval stack runs with the relay off.
@@ -209,7 +214,7 @@ def test_pyexec_callback_url_matches_production(values):
 def test_no_unexplained_env_in_eval_api(values, configmap, api_env):
     """The eval api service may not invent config beyond EVAL_ONLY_ENV."""
     declared = set(configmap) | set(values["apiEnv"])
-    unexplained = sorted(set(api_env) - declared - EVAL_ONLY_ENV)
+    unexplained = sorted(set(api_env) - declared - EVAL_ONLY_ENV - SECRET_REF_ENV)
     assert not unexplained, (
         f"eval-only env vars not declared in EVAL_ONLY_ENV: {unexplained}. "
         "Either they belong in the chart's values or they need a note."

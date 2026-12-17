@@ -68,6 +68,7 @@ def generate_conformers(
     mol: Chem.Mol,
     num_conformers: int = DEFAULT_CONFORMER_COUNT,
     use_gpu: bool = False,
+    seed: int = 42,
 ) -> list[Chem.Mol]:
     """Generate an ensemble of 3D conformers for a molecule.
 
@@ -79,13 +80,16 @@ def generate_conformers(
         mol: RDKit Mol. Hydrogens are added; the input is not modified.
         num_conformers: Number of conformers to generate.
         use_gpu: Request GPU acceleration (requires the nvMolKit worker + CUDA).
+        seed: Random seed for ETKDGv3 conformer embedding (default 42; <= 0 for non-deterministic).
 
     Returns:
         List of RDKit Mol objects, each carrying exactly one conformer.
         Sorted by MMFF energy (lowest first). May be shorter than
         *num_conformers* if some embeddings failed.
     """
-    conformers, _report = generate_conformers_with_report(mol, num_conformers, use_gpu)
+    conformers, _report = generate_conformers_with_report(
+        mol, num_conformers, use_gpu, seed=seed
+    )
     return conformers
 
 
@@ -93,6 +97,7 @@ def generate_conformers_with_report(
     mol: Chem.Mol,
     num_conformers: int = DEFAULT_CONFORMER_COUNT,
     use_gpu: bool = False,
+    seed: int = 42,
 ) -> tuple[list[Chem.Mol], ConformerReport]:
     """:func:`generate_conformers`, plus a report of the backend that ran."""
     start = time.time()
@@ -102,7 +107,9 @@ def generate_conformers_with_report(
     fallback_reason = None
     if use_gpu:
         try:
-            result = conformer_client.get_client().generate(mol, num_conformers, DEFAULT_MAX_MMFF_ITERS)
+            result = conformer_client.get_client().generate(
+                mol, num_conformers, DEFAULT_MAX_MMFF_ITERS, seed=seed
+            )
         except Exception as exc:
             fallback_reason = f"{type(exc).__name__}: {exc}"
         else:
@@ -126,7 +133,11 @@ def generate_conformers_with_report(
     backend = BACKEND_CPU_FALLBACK if use_gpu else BACKEND_CPU
     cpu_mol = Chem.Mol(mol)
     cpu_mol.RemoveAllConformers()
-    energies = _generate_conformers_cpu(cpu_mol, num_conformers)
+    energies = (
+        _generate_conformers_cpu(cpu_mol, num_conformers)
+        if seed == 42
+        else _generate_conformers_cpu(cpu_mol, num_conformers, seed=seed)
+    )
 
     report = ConformerReport(backend=backend, fallback_reason=fallback_reason, num_embedded=cpu_mol.GetNumConformers())
     if cpu_mol.GetNumConformers() == 0:
@@ -151,6 +162,7 @@ def _log_done(conformers: list[Chem.Mol], start: float, backend: str) -> None:
 def _generate_conformers_cpu(
     mol: Chem.Mol,
     num_conformers: int,
+    seed: int = 42,
 ) -> list[float]:
     """Embed + MMFF-optimize conformers on CPU via RDKit.
 
@@ -159,6 +171,8 @@ def _generate_conformers_cpu(
     params = AllChem.ETKDGv3()
     params.useRandomCoords = True
     params.numThreads = 0  # use all available cores
+    if seed is not None and seed > 0:
+        params.randomSeed = int(seed)
 
     conf_ids = AllChem.EmbedMultipleConfs(
         mol,

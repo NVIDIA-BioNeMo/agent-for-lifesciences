@@ -30,6 +30,17 @@ type)``. That tuple is stable across poses, which is what makes a set of them
 comparable -- and comparability is the whole point, because the question is
 almost never "what does this pose do" but "what do these poses agree on".
 
+Coarsening happens twice, because PLIP's family is still finer than the thing
+that reproduces across poses. ``INTERACTION_CLASSES`` folds the eight families
+into six physical classes, and every interaction carries both. The fine family
+is what a chemist wants to read; the class is what two structures should be
+*compared* on, for the same reason the consensus fold exists. Donor and acceptor
+assignment flips with protonation and with which partner the sampler happened to
+place first, and a ring that stacks in one pose sits over a lysine in the next --
+so ``pistacking`` versus ``pication`` on one residue is sampling noise dressed up
+as a different interaction. Residue-level fingerprints have been built on a
+handful of classes since SIFt for exactly this reason.
+
 **Ligand selection is explicit.** A crystal structure carries glycans, buffer
 components and ions alongside the ligand anyone cares about, and PLIP reports
 every one of them as a binding site. Profiling all of them and letting the caller
@@ -57,6 +68,28 @@ FAMILIES: tuple[str, ...] = (
     "metal",
 )
 
+# The physical class each family belongs to. Two fingerprints are compared on
+# these rather than on the families, because the distinctions this collapses are
+# the ones that do not reproduce between two samples of the same binding mode:
+#
+#   - hbond / waterbridge: the same donor-acceptor pair, with or without a
+#     bridging water the predictor may not have placed.
+#   - pistacking / pication: an aromatic ring against an electron-poor partner.
+#     Whether the partner reads as a cation depends on protonation.
+#
+# Hydrophobic, halogen and metal have no sibling to merge with and keep their
+# own class. Nothing is merged across physics: an H-bond never becomes ionic.
+INTERACTION_CLASSES: dict[str, str] = {
+    "hydrophobic": "hydrophobic",
+    "hbond": "hbond",
+    "waterbridge": "hbond",
+    "saltbridge": "ionic",
+    "pistacking": "aromatic",
+    "pication": "aromatic",
+    "halogen": "halogen",
+    "metal": "metal",
+}
+
 # Human labels, used in rendered output and legends.
 FAMILY_LABELS: dict[str, str] = {
     "hydrophobic": "hydrophobic contact",
@@ -69,12 +102,33 @@ FAMILY_LABELS: dict[str, str] = {
     "metal": "metal coordination",
 }
 
+# Human labels for the classes, for the legend under a comparison table.
+CLASS_LABELS: dict[str, str] = {
+    "hydrophobic": "hydrophobic contact",
+    "hbond": "hydrogen bond",
+    "ionic": "ionic / salt bridge",
+    "aromatic": "aromatic (pi-stacking or pi-cation)",
+    "halogen": "halogen bond",
+    "metal": "metal coordination",
+}
+
 # The columns every family reports first, which is what makes coarsening
 # possible without special-casing each family's row layout.
 _RESIDUE_COLUMNS = ("RESNR", "RESTYPE", "RESCHAIN")
 
+# The two ends of an interaction in space. Seven of the eight families agree on
+# LIGCOO/PROTCOO; metal reports the ion and the atom coordinating it instead.
+#
+# For metal the mapping is a guess the row cannot settle: PLIP's "target" is
+# whichever atom completes the coordination sphere, which may belong to the
+# ligand or to the protein. Taking it as the ligand end is right whenever the
+# metal is a receptor cofactor, which is the usual arrangement.
+_POINT_COLUMNS: dict[str, tuple[str, str]] = {"metal": ("TARGETCOO", "METALCOO")}
+_DEFAULT_POINT_COLUMNS = ("LIGCOO", "PROTCOO")
+
 # Columns dropped from the reported detail: atom indices are meaningless outside
-# the file they came from, and coordinates are what the viewer is for.
+# the file they came from, and the coordinates are lifted into the interaction's
+# own fields rather than left in the detail blob.
 _NOISE_COLUMNS = frozenset(
     {
         "RESNR",
@@ -141,28 +195,55 @@ def biolip_artifacts() -> frozenset[str]:
 
 @dataclass
 class Interaction:
-    """One interaction, coarsened to a residue and a family."""
+    """One interaction, coarsened to a residue and a family.
+
+    The two points are where the interaction *is*, which is the part a design
+    loop needs and a key cannot carry: ``A:84:hbond`` names a contact to make
+    but not a place to put an atom. ``ligand_point`` is that place.
+    """
 
     family: str
     chain: str
     residue_number: int
     residue_name: str
     detail: dict[str, Any] = field(default_factory=dict)
+    ligand_point: Optional[tuple[float, float, float]] = None
+    protein_point: Optional[tuple[float, float, float]] = None
+
+    @property
+    def interaction_class(self) -> str:
+        """The physical class, which is what two structures are compared on."""
+        return INTERACTION_CLASSES.get(self.family, self.family)
 
     @property
     def key(self) -> str:
         """The pose-independent identity used for fingerprints and consensus."""
         return f"{self.chain}:{self.residue_number}:{self.residue_name}:{self.family}"
 
+    @property
+    def class_key(self) -> str:
+        """``key`` in the coarse vocabulary, without the residue name.
+
+        The residue name is dropped because it is a property of the receptor and
+        not of the interaction: two structures of one target agree on it by
+        construction, so carrying it only makes the key fail to match when a
+        predictor renumbers or renames something.
+        """
+        return f"{self.chain}:{self.residue_number}:{self.interaction_class}"
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "family": self.family,
             "label": FAMILY_LABELS.get(self.family, self.family),
+            "interaction_class": self.interaction_class,
             "chain": self.chain,
             "residue_number": self.residue_number,
             "residue_name": self.residue_name,
             "key": self.key,
+            "class_key": self.class_key,
             "detail": self.detail,
+            "ligand_point": list(self.ligand_point) if self.ligand_point else None,
+            "protein_point": list(self.protein_point) if self.protein_point else None,
         }
 
 
@@ -186,6 +267,33 @@ class LigandSite:
         """Sorted, de-duplicated interaction keys for this ligand."""
         return sorted({interaction.key for interaction in self.interactions})
 
+    @property
+    def class_fingerprint(self) -> list[str]:
+        """``fingerprint`` in the coarse vocabulary, for comparing structures."""
+        return sorted({interaction.class_key for interaction in self.interactions})
+
+    def contact_points(self) -> dict[str, list[float]]:
+        """Where each coarse contact sits, keyed as ``class_fingerprint`` is.
+
+        This is the bridge between a fingerprint and a pharmacophore. The keys
+        match ``class_fingerprint`` exactly, so a caller comparing two
+        fingerprints can look up the coordinate of any contact either side
+        holds, including the ones a candidate is missing.
+        """
+        grouped: dict[str, list[tuple[float, float, float]]] = {}
+        for interaction in self.interactions:
+            if interaction.ligand_point is None:
+                continue
+            grouped.setdefault(interaction.class_key, []).append(
+                interaction.ligand_point
+            )
+        points = {}
+        for key, group in grouped.items():
+            centroid = _centroid(group)
+            if centroid is not None:
+                points[key] = list(centroid)
+        return points
+
     def counts(self) -> dict[str, int]:
         """Interaction count per family, families with none omitted."""
         counts: dict[str, int] = {}
@@ -208,6 +316,8 @@ class LigandSite:
             "counts": self.counts(),
             "interactions": [i.to_dict() for i in self.interactions],
             "fingerprint": self.fingerprint,
+            "class_fingerprint": self.class_fingerprint,
+            "contact_points": self.contact_points(),
             "residues": self.residues(),
         }
 
@@ -342,6 +452,51 @@ def _detail(features: tuple[str, ...], row: tuple[Any, ...]) -> dict[str, Any]:
     return detail
 
 
+def _point(value: Any) -> Optional[tuple[float, float, float]]:
+    """Coerce a PLIP coordinate triple, or None if the row does not carry one.
+
+    PLIP hands these over as tuples of numpy scalars, and a family that does not
+    report a given column simply has no entry -- so this has to tolerate both a
+    missing value and one that is the wrong shape rather than assume either.
+    """
+    if value is None:
+        return None
+    if not isinstance(value, (tuple, list)) or len(value) != 3:
+        return None
+    try:
+        return (float(value[0]), float(value[1]), float(value[2]))
+    except (TypeError, ValueError):
+        return None
+
+
+def _points(
+    family: str, features: tuple[str, ...], row: tuple[Any, ...]
+) -> tuple[Optional[tuple[float, float, float]], Optional[tuple[float, float, float]]]:
+    """The ligand-side and protein-side coordinates of one PLIP row."""
+    lookup = dict(zip(features, row))
+    ligand_column, protein_column = _POINT_COLUMNS.get(family, _DEFAULT_POINT_COLUMNS)
+    return _point(lookup.get(ligand_column)), _point(lookup.get(protein_column))
+
+
+def _centroid(
+    points: list[tuple[float, float, float]],
+) -> Optional[tuple[float, float, float]]:
+    """Mean of several points, rounded to PDB precision.
+
+    Several interactions can share one coarse key -- two hydrophobic contacts to
+    the same residue, or an H-bond PLIP reports from both a donor and an
+    acceptor atom -- and the key is what a fingerprint carries. Averaging is the
+    honest summary: it names the region of the residue being engaged, which is
+    what a replacement group has to reach.
+    """
+    if not points:
+        return None
+    count = len(points)
+    return tuple(  # type: ignore[return-value]
+        round(sum(point[axis] for point in points) / count, 3) for axis in range(3)
+    )
+
+
 def _residue(features: tuple[str, ...], row: tuple[Any, ...]) -> Optional[tuple[str, int, str]]:
     """Extract (chain, residue number, residue name) from a PLIP row."""
     lookup = dict(zip(features, row))
@@ -372,6 +527,7 @@ def _collect(site: Any) -> list[Interaction]:
                 logger.warning("Skipping a %s row with no residue columns", family)
                 continue
             chain, number, name = residue
+            ligand_point, protein_point = _points(family, features, row)
             interactions.append(
                 Interaction(
                     family=family,
@@ -379,6 +535,8 @@ def _collect(site: Any) -> list[Interaction]:
                     residue_number=number,
                     residue_name=name,
                     detail=_detail(features, row),
+                    ligand_point=ligand_point,
+                    protein_point=protein_point,
                 )
             )
 

@@ -302,3 +302,21 @@ def cap_response(response: Any) -> CappedResponse:
     return CappedResponse(
         status_code=response.status_code, content=body, truncated=truncated
     )
+
+
+async def bounded_get(client: httpx.AsyncClient, url: str, *, params=None, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
+    """Read a public first-party-selected URL with a hard streamed body cap.
+
+    The caller supplies the timeout and a fixed service URL. Redirects are not
+    followed. A truncated evidence or coordinate document is never returned.
+    """
+    async with client.stream("GET", url, params=params, follow_redirects=False) as response:
+        if response.is_redirect:
+            raise HttpToolError("Unexpected redirect from the public data source")
+        response.raise_for_status()
+        chunks = bytearray()
+        async for chunk in response.aiter_bytes():
+            chunks.extend(chunk)
+            if len(chunks) > max_bytes:
+                raise HttpToolError(f"Public data response exceeds {max_bytes} bytes")
+        return bytes(chunks)

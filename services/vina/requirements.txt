@@ -27,6 +27,7 @@ httpx>=0.26.0
 meeko>=0.5.0
 rdkit>=2023.9.1
 openbabel-wheel>=3.1.1  # OpenBabel Python bindings for receptor PDBQT
+dimorphite-dl>=2.0.0    # pH-dependent ligand protonation state enumeration
 
 # Meeko optional dependencies (required for full functionality)
 scipy>=1.10.0
@@ -34,6 +35,17 @@ gemmi>=0.6.0
 
 # Scientific computing
 numpy>=1.24.0
+
+# Security floors for transitive dependencies
+anyio>=4.14.2
+certifi>=2026.10.18
+idna>=3.15
+pillow>=13.0.0
+
+# FastAPI <=0.165.1 crashes on every request under opentelemetry-api >=1.46.0
+# (moved ProxyLoggerProvider + keyword-only get_logger args). Drop once FastAPI
+# supports opentelemetry-api >=1.46.
+opentelemetry-api>=1.45.2,<1.46
 
 # Note: vina package is installed in Dockerfile stages
 # CPU: pip install vina==1.2.5

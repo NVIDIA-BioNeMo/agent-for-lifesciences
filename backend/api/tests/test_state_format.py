@@ -18,6 +18,7 @@
 from api.state.format import (
     MAX_STORAGE_ARTIFACTS_IN_PROMPT,
     format_active_structure,
+    format_job_notices,
     format_nim_notices,
     format_selections,
     format_storage_state,
@@ -75,6 +76,21 @@ class TestFormatStorageState:
         ]
         out = format_storage_state({"artifacts": artifacts})
         assert "..." in out
+
+    def test_a_multi_record_sdf_says_how_to_name_one_record(self):
+        artifacts = [
+            {
+                "reference": "sdf_ab12cd34",
+                "data_type": "sdf",
+                # Long enough to be truncated: the record note must survive that.
+                "description": "Uploaded " + "x" * 200,
+                "metadata": {"num_records": 240, "manifest_ref": "csv_00112233"},
+            },
+            {"reference": "sdf_00000001", "data_type": "sdf", "description": "one", "metadata": {"num_records": 1}},
+        ]
+        out = format_storage_state({"artifacts": artifacts})
+        assert "[240 records, one is sdf_ab12cd34:N, table csv_00112233]" in out
+        assert out.endswith("sdf_00000001 (sdf): one]")
 
 
 class TestFormatActiveStructure:
@@ -210,6 +226,27 @@ class TestFormatNimNotices:
         )
         assert "[NIM STATE" not in quiet
         assert "[NIM STATE: RFD4 NIM registered but not confirmed" in loud
+
+
+class TestFormatJobNotices:
+    def test_none_means_no_block(self):
+        assert format_job_notices([]) == ""
+
+    def test_a_completed_job_names_its_trajectory_and_a_failed_one_its_reason(self):
+        out = format_job_notices([
+            {"id": "j1", "job_type": "MDeq", "status": "completed", "trajectory_ref": "dcd_1"},
+            {"id": "j2", "job_type": "MDeq", "status": "failed", "error": "NaN\n  at step 40"},
+        ])
+        assert out.startswith("[JOBS FINISHED: MDeq j1 completed (trajectory dcd_1); MDeq j2 failed (NaN at step 40)")
+        assert "\n" not in out and out.endswith("]")
+
+    def test_the_envelope_carries_it_only_when_there_is_one(self):
+        kwargs = {"viewer_state": {"is_empty": True}, "storage_state": {"is_empty": True}, "selections": []}
+        assert "[JOBS FINISHED" not in inject_state_into_prompt("BASE", **kwargs)
+        loud = inject_state_into_prompt(
+            "BASE", **kwargs, job_notices=[{"id": "j1", "job_type": "MDeq", "status": "cancelled"}]
+        )
+        assert "[JOBS FINISHED: MDeq j1 cancelled" in loud
 
 
 class TestInjectStateIntoPrompt:

@@ -68,3 +68,9 @@ class TestIsPdbqtNegatives:
             _atom(element=e) for e in ["C", "N", "O", "C"]
         )
         assert is_pdbqt(content) is False
+
+    def test_headerless_raw_pdb_without_charges_is_not_pdbqt(self):
+        # Clean/headerless PDBs (e.g. from clean_pdb or Bio.PDB) have element
+        # symbols in cols 77-78 but blank partial charges in cols 67-76.
+        content = "\n".join(_atom(charge=None, element=e) for e in ["N", "C", "C", "O"])
+        assert is_pdbqt(content) is False

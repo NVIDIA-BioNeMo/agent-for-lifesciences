@@ -34,8 +34,8 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 from ..storage.mmcif_loop import as_text, atom_site_columns, iter_atom_site_rows
+from .residues import WATER_RESNAMES
 
-_WATER = frozenset({"HOH", "WAT", "DOD", "H2O"})
 _NULL = frozenset({".", "?"})
 
 
@@ -88,7 +88,7 @@ def _clean(value: str) -> str:
 
 
 def _entity_type(group: str, comp: str, label_seq: Optional[int]) -> str:
-    if comp.upper() in _WATER:
+    if comp.upper() in WATER_RESNAMES:
         return "water"
     if group == "HETATM" and label_seq is None:
         return "non-polymer"
@@ -185,7 +185,7 @@ def _parse_pdb(text: str) -> list[StructureAtom]:
                 auth_seq=auth_seq,
                 ins_code=line[26].strip(),
                 comp_id=comp,
-                entity_type="water" if comp.upper() in _WATER else ("polymer" if polymer else "non-polymer"),
+                entity_type="water" if comp.upper() in WATER_RESNAMES else ("polymer" if polymer else "non-polymer"),
             )
         )
     return atoms

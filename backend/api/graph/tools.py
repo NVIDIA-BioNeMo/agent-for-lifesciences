@@ -43,6 +43,33 @@ logger = logging.getLogger(__name__)
 # Tool wrappers read these to pass storage/session/request context to the registry.
 _graph_storage_ctx: ContextVar[Any] = ContextVar("graph_storage", default=None)
 _graph_session_id_ctx: ContextVar[str] = ContextVar("graph_session_id", default="default")
+
+# StructuredTool.metadata key holding a registry tool's parameters as declared.
+DECLARED_PARAMETERS_KEY = "aevom_declared_parameters"
+
+
+def _without_extensions(schema: Any) -> Any:
+    """A copy of a JSON Schema without our ``x-`` keywords, which are for the backend, not the model."""
+    if isinstance(schema, list):
+        return [_without_extensions(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    cleaned: dict[str, Any] = {}
+    for key, value in schema.items():
+        if key == "properties" and isinstance(value, dict):
+            cleaned[key] = {name: _without_extensions(sub) for name, sub in value.items()}
+        elif not key.startswith("x-"):
+            cleaned[key] = _without_extensions(value)
+    return cleaned
+
+
+async def _job_in_session(job_id: Any, session_id: str) -> bool:
+    if not isinstance(job_id, str) or not job_id:
+        return False
+    from api.jobs.store import SqlJobStore
+
+    job = await SqlJobStore().get(job_id)
+    return job is not None and job.get("session_id") == session_id
 _graph_request_id_ctx: ContextVar[str] = ContextVar("graph_request_id", default="default")
 # Optional JobManager (api.jobs.manager) for the current request. None unless
 # the caller wires one up (see main.py's chat endpoint) -- ADR 0001 P0 job
@@ -127,14 +154,53 @@ def _coerce_scalar_str(v: Any) -> Any:
     return v
 
 
+def _resolve_schema_type(
+    prop_def: dict[str, Any], type_map: dict[str, Any]
+) -> tuple[Any, dict[str, Any]]:
+    """Resolve a JSON Schema property definition (including ``anyOf``/``oneOf``) to a Python type."""
+    variants = prop_def.get("anyOf") or prop_def.get("oneOf")
+    if isinstance(variants, list):
+        parts: list[Any] = []
+        for branch in variants:
+            if not isinstance(branch, dict) or branch.get("type") == "null":
+                continue
+            branch_type, _ = _resolve_schema_type(branch, type_map)
+            if branch_type not in parts:
+                parts.append(branch_type)
+        if not parts or Any in parts:
+            return Any, {}
+        if len(parts) == 1:
+            return parts[0], {}
+        return Union[tuple(parts)], {"union_mode": "left_to_right"}
+
+    json_type = prop_def.get("type", "string")
+    if isinstance(json_type, list):
+        # "null" is dropped because optionality comes from `required` below.
+        parts = []
+        for t in json_type:
+            if t == "null":
+                continue
+            mapped = type_map.get(t, Any)
+            if mapped not in parts:
+                parts.append(mapped)
+        if not parts or Any in parts:
+            return Any, {}
+        if len(parts) == 1:
+            return parts[0], {}
+        # '["CA"]' is a valid string too; the schema's order decides.
+        return Union[tuple(parts)], {"union_mode": "left_to_right"}
+
+    return type_map.get(json_type, Any), {}
+
+
 def _json_schema_to_pydantic(
     name: str, properties: dict, required: list[str]
 ) -> type[BaseModel]:
     """Dynamically create a Pydantic model from a JSON Schema ``properties`` block.
 
     This bridges our hand-crafted OpenAI-format schemas to LangChain's
-    Pydantic-based tool signature system. A list of types, such as
-    ``["array", "string"]``, becomes a union tried in the order listed.
+    Pydantic-based tool signature system. A list of types (``["array", "string"]``)
+    or ``anyOf`` / ``oneOf`` branches becomes a union tried in the order listed.
     """
     field_defs: dict[str, Any] = {}
     type_map = {
@@ -147,21 +213,7 @@ def _json_schema_to_pydantic(
     }
 
     for prop_name, prop_def in properties.items():
-        json_type = prop_def.get("type", "string")
-        extra: dict[str, Any] = {}
-        if isinstance(json_type, list):
-            # "null" is dropped because optionality comes from `required` below.
-            parts = [type_map.get(t, Any) for t in json_type if t != "null"]
-            if not parts or Any in parts:
-                py_type = Any
-            elif len(parts) == 1:
-                py_type = parts[0]
-            else:
-                py_type = Union[tuple(parts)]
-                # '["CA"]' is a valid string too; the schema's order decides.
-                extra["union_mode"] = "left_to_right"
-        else:
-            py_type = type_map.get(json_type, Any)
+        py_type, extra = _resolve_schema_type(prop_def, type_map)
         description = prop_def.get("description", "")
         default_val = prop_def.get("default")
         is_required = prop_name in required
@@ -181,6 +233,57 @@ def _json_schema_to_pydantic(
 
     model = create_model(f"{name}_Args", **field_defs)
     return model
+
+
+def _record_validation_error_span(
+    tool_name: str, tool_input: Any, exc: Exception
+) -> None:
+    """Emit an ERROR ``tool.<name>`` span when Pydantic rejects arguments before ``ToolRegistry.execute``."""
+    try:
+        from api.telemetry import (
+            active_tracer,
+            resolve_parent_context,
+            set_io,
+            set_span_kind,
+            should_skip_tool_spans,
+        )
+        from opentelemetry.trace import Status, StatusCode
+
+        if should_skip_tool_spans():
+            return
+        span = active_tracer().start_span(
+            f"tool.{tool_name}", context=resolve_parent_context()
+        )
+        span.set_attribute("tool.name", tool_name)
+        span.set_attribute("tool.validation_error", True)
+        set_span_kind(span, "TOOL")
+        try:
+            span.set_attribute(
+                "tool.raw.arguments",
+                tool_input if isinstance(tool_input, str) else json.dumps(tool_input, default=str),
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        err_msg = str(exc)
+        set_io(span, input_value=tool_input, output_value=err_msg[:2000])
+        span.set_attribute("tool.error", err_msg[:2000])
+        span.set_status(Status(StatusCode.ERROR, err_msg[:500]))
+        span.end()
+    except Exception:  # noqa: BLE001
+        logger.debug("Could not record validation error span for %s", tool_name, exc_info=True)
+
+
+class _TelemetryStructuredTool(StructuredTool):
+    """StructuredTool that records an ERROR span when ``args_schema`` validation rejects a call."""
+
+    def _parse_input(
+        self, tool_input: str | dict[str, Any], tool_call_id: Optional[str]
+    ) -> str | dict[str, Any]:
+        try:
+            return super()._parse_input(tool_input, tool_call_id)
+        except Exception as exc:
+            _record_validation_error_span(self.name, tool_input, exc)
+            raise
 
 
 def _record_invocation_event(tool_name: str, event: Any) -> None:
@@ -271,6 +374,7 @@ def _make_tool_wrapper(tool_name: str, schema: dict) -> StructuredTool:
                     structure_type="small_molecule",
                     format="sdf",
                     metadata=result.metadata,
+                    structure_data=result.data if isinstance(result.data, str) else "",
                 )
 
             elif result.content_type == ContentType.PDB_3D:
@@ -289,6 +393,8 @@ def _make_tool_wrapper(tool_name: str, schema: dict) -> StructuredTool:
                 }
                 if result.metadata.get("roles"):
                     pdb_event["roles"] = result.metadata["roles"]
+                if pdb_ref_input:
+                    pdb_event["pdb_ref"] = pdb_ref_input
                 viz_queue.put_nowait({"tool_event": pdb_event})
                 await add_visualization_to_state(
                     request_id,
@@ -297,6 +403,7 @@ def _make_tool_wrapper(tool_name: str, schema: dict) -> StructuredTool:
                     format=structure_format,
                     metadata=result.metadata,
                     pdb_ref=pdb_ref_input,
+                    structure_data=result.data if isinstance(result.data, str) else "",
                 )
 
             elif result.content_type == ContentType.STRUCTURE_QUERY:
@@ -383,38 +490,116 @@ def _make_tool_wrapper(tool_name: str, schema: dict) -> StructuredTool:
                         structure_type="small_molecule",
                         format="sdf",
                         metadata={"label": label},
+                        structure_data=viz.get("sdf", ""),
                     )
                 elif viz_type == "visualize_pdb":
                     label = viz.get("label", "molecule")
                     structure_format = viz.get("format") or "pdb"
-                    viz_queue.put_nowait({
-                        "tool_event": {
-                            "type": "visualize_pdb",
-                            "pdb": viz.get("pdb", ""),
-                            "label": label,
-                            "format": structure_format,
-                        }
-                    })
+                    pdb_event = {
+                        "type": "visualize_pdb",
+                        "pdb": viz.get("pdb", ""),
+                        "label": label,
+                        "format": structure_format,
+                    }
+                    # Same passthrough the PDB_3D branch above does. Without it
+                    # an overlay of two ligands in one pocket renders in one
+                    # colour, which is the one thing it exists not to do.
+                    if viz.get("roles"):
+                        pdb_event["roles"] = viz["roles"]
+                    if viz.get("pdb_ref"):
+                        pdb_event["pdb_ref"] = viz["pdb_ref"]
+                    viz_queue.put_nowait({"tool_event": pdb_event})
                     await add_visualization_to_state(
                         request_id,
                         label=label,
                         structure_type="complex",
                         format=structure_format,
-                        metadata={"label": label},
+                        metadata={
+                            "label": label,
+                            **({"roles": viz["roles"]} if viz.get("roles") else {}),
+                        },
+                        # Recorded so the next query knows this structure is
+                        # already shown and does not reload it, resetting the
+                        # user's camera for nothing.
+                        pdb_ref=viz.get("pdb_ref", ""),
+                        structure_data=viz.get("pdb", ""),
+                    )
+                elif viz_type == "visualize_trajectory":
+                    # Points the viewer at a job, so only at one of this session's.
+                    if await _job_in_session(viz.get("job_id"), session_id):
+                        viz_queue.put_nowait({"tool_event": {
+                            "type": "visualize_trajectory",
+                            "job_id": viz["job_id"],
+                            "mode": "live" if viz.get("mode") == "live" else "play",
+                        }})
+                    else:
+                        logger.warning("Dropped visualize_trajectory for job %s: not in session %s",
+                                       viz.get("job_id"), session_id)
+                elif viz_type == "visualize_pharmacophore":
+                    # Loads the receptor first, so structure_query keeps
+                    # addressing it by its ref while the features sit on top.
+                    receptor = viz.get("receptor") or {}
+                    label = viz.get("label", "pharmacophore")
+                    viz_queue.put_nowait({"tool_event": dict(viz)})
+                    await add_visualization_to_state(
+                        request_id,
+                        label=label,
+                        structure_type="complex",
+                        format=receptor.get("format") or "pdb",
+                        metadata={
+                            "label": label,
+                            "pharmacophore_ref": viz.get("model_ref"),
+                            "features": len(viz.get("features") or []),
+                            "ligands": [lig.get("ref") for lig in viz.get("ligands") or []],
+                        },
+                        pdb_ref=receptor.get("ref", ""),
+                    )
+                elif viz_type == "visualize_density":
+                    receptor = viz.get("receptor") or {}
+                    label = viz.get("label", "density")
+                    viz_queue.put_nowait({"tool_event": dict(viz)})
+                    await add_visualization_to_state(
+                        request_id,
+                        label=label,
+                        structure_type="complex",
+                        format=receptor.get("format") or "pdb",
+                        structure_data=receptor.get("data", ""),
+                        metadata={
+                            "label": label,
+                            "maps": [m.get("ref") or m.get("label") for m in viz.get("maps") or []],
+                            "overlays": [s.get("ref") for s in viz.get("overlay_structures") or []],
+                        },
+                        pdb_ref=receptor.get("ref", ""),
                     )
                 elif viz_type == "show_selection":
                     # Selects residues of what is already loaded; adds no
                     # structure, so there is no viewer state to record.
                     viz_queue.put_nowait({"tool_event": dict(viz)})
+                elif viz_type == "download_artifact":
+                    # The browser fetches the file itself, from the owned
+                    # session's download route; nothing is shown in the viewer.
+                    download_event = {
+                        "type": "download_artifact",
+                        "reference": viz.get("reference", ""),
+                        "filename": viz.get("filename", ""),
+                        "session_id": session_id,
+                    }
+                    if viz.get("stem"):
+                        download_event["stem"] = viz["stem"]
+                    viz_queue.put_nowait({"tool_event": download_event})
 
         return result.to_tool_response()
 
-    return StructuredTool.from_function(
+    return _TelemetryStructuredTool.from_function(
         coroutine=_execute,
         name=tool_name,
         description=func_schema.get("description", ""),
         args_schema=args_model,
         return_direct=False,
+        # args_model only parses arguments: it keeps top-level types and drops
+        # array items, enums, limits and nested properties. The model is shown
+        # the schema as declared (see ChatAevomLLM.bind_tools).
+        metadata={DECLARED_PARAMETERS_KEY: _without_extensions(func_schema.get("parameters") or {})},
     )
 
 

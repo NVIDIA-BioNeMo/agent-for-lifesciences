@@ -50,7 +50,9 @@ from typing import Any, Optional
 from api.storage import (
     ArtifactNotFoundError,
     InvalidReferenceError,
+    MultiRecordError,
     format_storage_message,
+    retrieve_molecule,
 )
 
 from .base import ContainerTool, DataIOCategory, ToolResult
@@ -250,6 +252,37 @@ class FragmentLinkTool(ContainerTool):
                                 "reported either way."
                             ),
                         },
+                        "novelty_reference_ref": {
+                            "type": "string",
+                            "description": (
+                                "The molecule the answer must NOT resemble, for a "
+                                "scaffold hop. Pass the reference ligand and "
+                                "every survivor is also measured for similarity "
+                                "and scaffold overlap against it. Without this "
+                                "the panel checks only properties, and a product "
+                                "that inherits the pinned fragments can be far "
+                                "too close to the molecule it came from."
+                            ),
+                            "x-aevom-reference": {"data_type": "sdf"},
+                        },
+                        "similarity_max": {
+                            "type": "number",
+                            "description": (
+                                "Morgan Tanimoto ceiling against "
+                                "novelty_reference_ref. Pass the bound the task "
+                                "states; a scaffold-hop brief usually names one."
+                            ),
+                        },
+                        "scaffold_mcs_ratio_max": {
+                            "type": "number",
+                            "description": (
+                                "Ceiling on the Bemis-Murcko scaffold MCS "
+                                "fraction against novelty_reference_ref. The "
+                                "other half of a scaffold-hop novelty bound: two "
+                                "molecules can be fingerprint-distant and share "
+                                "a scaffold."
+                            ),
+                        },
                     },
                     "required": ["fragment_sdf_refs"],
                 },
@@ -262,7 +295,9 @@ class FragmentLinkTool(ContainerTool):
 
     async def _fetch(self, reference: str, kind: str) -> str:
         try:
-            content = await self._storage.retrieve(reference)
+            content = await retrieve_molecule(self._storage, reference)
+        except MultiRecordError as exc:
+            raise ValueError(str(exc)) from exc
         except InvalidReferenceError:
             raise ValueError(
                 f"Invalid {kind} reference: '{reference}'. Expected something like "
@@ -368,20 +403,20 @@ class FragmentLinkTool(ContainerTool):
         ][:MAX_CANDIDATES]
 
         if not candidates:
-            return ToolResult.error(
-                "No candidates to verify. Either pass candidate_smiles, or give a "
-                "pocket and two fragments the library can bridge, or set "
-                "generate=true. "
-                + (
-                    "The geometry step found no library bridge for this span: "
-                    + "; ".join(
-                        warning
-                        for pair in (geometry.get("pairs") or [])[:1]
-                        for warning in pair.get("warnings") or []
-                    )
-                    if geometry
-                    else ""
+            detail_warnings = "; ".join(
+                warning
+                for pair in ((geometry or {}).get("pairs") or [])[:1]
+                for warning in pair.get("warnings") or []
+            )
+            if arguments.get("generate"):
+                return ToolResult.error(
+                    "No candidates were generated or supplied to verify. "
+                    + ("; ".join(notes) if notes else "Check fragment_exit_vectors templates and pass candidate_smiles or candidate_csv_ref.")
                 )
+            return ToolResult.error(
+                "No candidates to verify. Either pass candidate_smiles / candidate_csv_ref, "
+                "give a pocket and two fragments the library can bridge, or set generate=true. "
+                + (f"Geometry notes: {detail_warnings}" if detail_warnings else "")
             )
 
         results, error = await self._verify(
@@ -391,8 +426,31 @@ class FragmentLinkTool(ContainerTool):
             return ToolResult.error(error)
 
         survivors = [result for result in results if result.get("verified")]
-        gates = await self._gates([result["smiles"] for result in survivors], rb_max)
+        novelty_reference = ""
+        novelty_ref = (arguments.get("novelty_reference_ref") or "").strip()
+        if novelty_ref:
+            try:
+                novelty_reference = await self._fetch(novelty_ref, "novelty reference")
+            except ValueError as exc:
+                return ToolResult.error(str(exc))
+
+        gates = await self._gates(
+            [result["smiles"] for result in survivors],
+            rb_max,
+            novelty_reference=novelty_reference,
+            similarity_max=arguments.get("similarity_max"),
+            scaffold_mcs_ratio_max=arguments.get("scaffold_mcs_ratio_max"),
+        )
         survivors = self._apply_gates(survivors, gates)
+        if novelty_reference and not (
+            arguments.get("similarity_max") or arguments.get("scaffold_mcs_ratio_max")
+        ):
+            notes.append(
+                "A novelty reference was given with no ceiling, so similarity is "
+                "measured and reported but nothing is gated on it. Pass "
+                "similarity_max and scaffold_mcs_ratio_max to have survivors "
+                "refused for being too close to the molecule they came from."
+            )
 
         if arguments.get("rescore_with_vina") and pocket_pdb:
             await self._rescore(survivors, pocket_pdb)
@@ -404,6 +462,35 @@ class FragmentLinkTool(ContainerTool):
         )
         await self._record(survivors, provenance)
 
+        import json as _json
+
+        compact_results = [
+            {k: v for k, v in r.items() if k != "pose_sdf"} for r in results
+        ]
+        results_json_ref = await self._storage.store(
+            data_type="json",
+            content=_json.dumps(
+                {
+                    "fragment_refs": list(fragment_refs),
+                    "pocket_ref": pocket_ref or None,
+                    "num_candidates": len(candidates),
+                    "num_verified": len(survivors),
+                    "pose_refs": stored,
+                    "geometry": (geometry or {}).get("pairs"),
+                    "results": compact_results,
+                },
+                indent=2,
+            ).encode("utf-8"),
+            metadata={
+                "source": "fragment_link",
+                "fragment_refs": list(fragment_refs),
+                "pocket_ref": pocket_ref or None,
+            },
+            description=f"Fragment link verification results ({len(survivors)}/{len(candidates)} verified)",
+        )
+
+        outputs = dict(stored)
+        outputs["results_json"] = results_json_ref
         metadata = {
             "source": "fragment_link",
             "fragment_refs": list(fragment_refs),
@@ -412,11 +499,20 @@ class FragmentLinkTool(ContainerTool):
             "num_verified": len(survivors),
             "results": results,
             "pose_refs": stored,
-            "outputs": stored,
-            "all_references": list(stored.values()),
+            "results_json_ref": results_json_ref,
+            "outputs": outputs,
+            "all_references": list(outputs.values()),
             "geometry": (geometry or {}).get("pairs"),
         }
-        message = self._format_message(results, survivors, stored, notes, geometry)
+        message = self._format_message(
+            results,
+            survivors,
+            stored,
+            notes,
+            geometry,
+            results_json_ref=results_json_ref,
+            num_fragments=len(fragment_refs),
+        )
 
         if stored:
             return ToolResult.data_reference(
@@ -452,7 +548,7 @@ class FragmentLinkTool(ContainerTool):
         return response, None
 
     async def _generate(self, geometry: dict, arguments: dict) -> tuple[list[str], str]:
-        """Fill the best pair's mask with GenMol, reporting rather than raising."""
+        """Fill the best pair's or growth vector's mask with GenMol, reporting rather than raising."""
         pairs = geometry.get("pairs") or []
         template = next(
             (
@@ -462,10 +558,26 @@ class FragmentLinkTool(ContainerTool):
             ),
             None,
         )
+        source_label = "the best pair's mask"
+
+        if not template:
+            vectors = ((geometry.get("growth") or {}).get("vectors")) or []
+            chosen_vec = next(
+                (
+                    vec
+                    for vec in vectors
+                    if (vec.get("templates") or {}).get("safe")
+                ),
+                None,
+            )
+            if chosen_vec:
+                template = (chosen_vec.get("templates") or {}).get("safe")
+                source_label = f"growth vector {chosen_vec.get('site_id', 'F0')}"
+
         if not template:
             return [], (
                 "GenMol was not called: the geometry step could not build a SAFE "
-                "template for any pair."
+                "template for any pair or growth vector."
             )
 
         count = min(int(arguments.get("num_generate") or DEFAULT_GENERATE), MAX_GENERATE)
@@ -473,7 +585,7 @@ class FragmentLinkTool(ContainerTool):
         if error:
             return [], f"GenMol did not contribute: {error}"
         return [smiles for smiles, _score in ranked], (
-            f"GenMol returned {len(ranked)} molecule(s) for the best pair's mask."
+            f"GenMol returned {len(ranked)} molecule(s) for {source_label}."
         )
 
     async def _verify(
@@ -512,15 +624,37 @@ class FragmentLinkTool(ContainerTool):
             results.extend(response.get("results") or [])
         return results, None
 
-    async def _gates(self, smiles: list[str], rb_max: int) -> dict[str, dict]:
-        """Table 6 verdicts, keyed by the SMILES they were asked about."""
+    async def _gates(
+        self,
+        smiles: list[str],
+        rb_max: int,
+        novelty_reference: str = "",
+        similarity_max: float | None = None,
+        scaffold_mcs_ratio_max: float | None = None,
+    ) -> dict[str, dict]:
+        """Table 6 verdicts, keyed by the SMILES they were asked about.
+
+        A novelty reference turns the panel around. Fragment assembly wants a
+        molecule that satisfies a property panel; a scaffold hop wants one that
+        is also *unlike* the molecule it came from, and this tool's products
+        inherit whatever was pinned -- so the bound they are at risk of breaking
+        is a similarity ceiling, which the default panel does not check at all.
+        """
         if not smiles:
             return {}
+        thresholds: dict[str, Any] = {"rotatable_bonds": rb_max}
+        if similarity_max is not None:
+            thresholds["similarity_max"] = similarity_max
+        if scaffold_mcs_ratio_max is not None:
+            thresholds["scaffold_mcs_ratio_max"] = scaffold_mcs_ratio_max
+        payload: dict[str, Any] = {"smiles": smiles, "thresholds": thresholds}
+        if novelty_reference:
+            payload["reference_smiles"] = novelty_reference
         try:
             response = await self._call_service(
                 endpoint="/molecule-gates",
                 method="POST",
-                json_data={"smiles": smiles, "thresholds": {"rotatable_bonds": rb_max}},
+                json_data=payload,
                 timeout=GEOMETRY_TIMEOUT,
             )
         except Exception as exc:  # noqa: BLE001 - a missing panel is not fatal
@@ -707,41 +841,87 @@ class FragmentLinkTool(ContainerTool):
         stored: dict[str, str],
         notes: list[str],
         geometry: Optional[dict],
+        *,
+        results_json_ref: Optional[str] = None,
+        num_fragments: int = 2,
     ) -> str:
+        is_single = num_fragments == 1
         lines: list[str] = list(notes)
-        lines.append(
-            f"{len(survivors)} of {len(results)} candidate(s) hold both fragment "
-            "poses."
-        )
+        if is_single:
+            lines.append(
+                f"{len(survivors)} of {len(results)} candidate(s) fit the pocket without "
+                "clashes (pinned 1-fragment placement -- clash-free only; unrestrained "
+                "Boltz-2 pose drift is NOT yet verified)."
+            )
+        else:
+            lines.append(
+                f"{len(survivors)} of {len(results)} candidate(s) hold both fragment "
+                "poses."
+            )
 
         if geometry and geometry.get("pairs"):
             best = geometry["pairs"][0]
+            env_a = f" ({best['env_a']})" if best.get("env_a") else ""
+            env_b = f" ({best['env_b']})" if best.get("env_b") else ""
             lines.append(
-                f"Best exit-vector pair: atom {best['atom_a']} to atom "
-                f"{best['atom_b']}, {best['anchor_distance']} A apart, wanting "
+                f"Best exit-vector pair: atom {best['atom_a']}{env_a} to atom "
+                f"{best['atom_b']}{env_b}, {best['anchor_distance']} A apart, wanting "
                 f"{best['linker_atoms_min']}-{best['linker_atoms_max']} atoms on the "
                 f"path. Rotatable-bond headroom: {geometry.get('rb_headroom')}."
             )
+            corridor = best.get("corridor_residues") or {}
+            polar = corridor.get("polar_opportunities") or []
+            if polar:
+                lines.append(
+                    "Corridor polar H-bond partners: "
+                    + ", ".join(
+                        f"{p['residue']}({p['chain']}):{p['atom']} ({p['clearance_A']:.1f} A)"
+                        for p in polar[:4]
+                    )
+                )
 
         if survivors:
             lines.append("\nSurvivors, best first:")
             for survivor in survivors:
-                parts = [
-                    f"fit {survivor['max_fragment_rmsd']:.2f} A"
-                    if survivor.get("max_fragment_rmsd") is not None
-                    else "fit unknown"
-                ]
-                if survivor.get("strain") is not None:
-                    parts.append(f"strain {survivor['strain']:.1f} kcal/mol")
-                if survivor.get("min_protein_distance") is not None:
+                parts: list[str] = []
+                if not is_single:
                     parts.append(
-                        f"closest protein contact {survivor['min_protein_distance']:.2f} A"
+                        f"fit {survivor['max_fragment_rmsd']:.2f} A"
+                        if survivor.get("max_fragment_rmsd") is not None
+                        else "fit unknown"
                     )
+                    if survivor.get("strain") is not None:
+                        parts.append(f"strain {survivor['strain']:.1f} kcal/mol")
+                if survivor.get("min_protein_distance") is not None:
+                    contact_str = f"closest protein contact {survivor['min_protein_distance']:.2f} A"
+                    c = survivor.get("closest_protein_contact")
+                    if c:
+                        role = "linker" if c.get("is_linker_atom") else "fragment"
+                        contact_str += (
+                            f" ({role} {c['candidate_element']}{c['candidate_atom_idx']} <-> "
+                            f"{c['residue']}({c['chain']}):{c['protein_atom']})"
+                        )
+                    parts.append(contact_str)
+                polar_c = survivor.get("pocket_polar_contacts") or []
+                if polar_c:
+                    top_p = ", ".join(
+                        f"{p['residue']}({p['chain']}):{p['protein_atom']} {p['distance_A']:.1f}A"
+                        for p in polar_c[:3]
+                    )
+                    parts.append(f"{len(polar_c)} polar contact(s) [{top_p}]")
+                if survivor.get("buried_heavy_fraction") is not None:
+                    parts.append(f"{int(round(survivor['buried_heavy_fraction'] * 100))}% buried")
                 if survivor.get("vina_affinity") is not None:
                     parts.append(f"Vina {survivor['vina_affinity']:.2f} kcal/mol")
-                if survivor.get("num_linker_atoms") is not None:
-                    parts.append(f"{survivor['num_linker_atoms']} linker atoms")
+                if survivor.get("num_heavy_atoms") is not None:
+                    added = survivor.get("num_linker_atoms")
+                    label_sz = f"{survivor['num_heavy_atoms']} HA" + (
+                        f" (+{added} added)" if added is not None else ""
+                    )
+                    parts.append(label_sz)
                 lines.append(f"- {survivor['smiles']}: " + ", ".join(parts))
+                if survivor.get("chirality_warning"):
+                    lines.append(f"  WARNING (chirality): {survivor['chirality_warning']}")
                 if survivor.get("gates_passed") is False:
                     lines.append(
                         "  Fails the property panel: "
@@ -782,10 +962,26 @@ class FragmentLinkTool(ContainerTool):
                     + ", ".join(f"{ref} ({smiles})" for smiles, ref in list(stored.items())[1:])
                 )
 
-        lines.append(
-            "\nThe fit to the given poses is near zero by construction -- the "
-            "fragment atoms were pinned there -- so read the strain and the "
-            "protein contact, not the fit. Survivors are in the candidate ledger; "
-            "confirm the best one with a co-fold before submitting it."
-        )
+        if results_json_ref:
+            lines.append(
+                f"\nStructured verification results and clash/contact details stored as "
+                f"'{results_json_ref}' (load in python_execute with "
+                f"aevom.load_json('{results_json_ref}') or aevom.load('{results_json_ref}'))."
+            )
+
+        if is_single:
+            lines.append(
+                "\n1-fragment pinned placement proves clash-freedom only, NOT unrestrained "
+                "pose stability. Inspect the top placed pose with aevom.inspect_pose(pocket_ref, "
+                "ligand_sdf_ref=pose_ref) for polar anchors and empty subpockets, then verify "
+                "unrestrained drift (<2.0 A) via boltz2(reference_fragment_refs=..., pocket_pdb_ref=...) "
+                "or aevom.pose_drift()."
+            )
+        else:
+            lines.append(
+                "\nThe fit to the given poses is near zero by construction -- the "
+                "fragment atoms were pinned there -- so read the strain, polar contacts, and "
+                "protein contact, not the fit. Confirm unrestrained pose drift (<2.0 A) and "
+                "affinity via boltz2(reference_fragment_refs=..., pocket_pdb_ref=...)."
+            )
         return "\n".join(lines)

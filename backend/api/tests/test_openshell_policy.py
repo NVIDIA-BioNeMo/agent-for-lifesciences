@@ -37,7 +37,7 @@ from api.sandbox.openshell_policy import (
 
 ENV = {"OPENSHELL_BACKEND_HOST": "192.168.249.250", "OPENSHELL_BACKEND_PORT": "8000"}
 
-AEVOM_CLIENT = Path(__file__).resolve().parents[3] / "services" / "pyexec" / "app" / "aevom_client.py"
+PYEXEC_APP_DIR = Path(__file__).resolve().parents[3] / "services" / "pyexec" / "app"
 _CALLBACK_URL = re.compile(r'f"\{self\._backend_url\}(/api/sandbox/[^"]*)"')
 
 
@@ -52,6 +52,14 @@ def client_callback_routes(source: str) -> set[tuple[str, str]]:
         call = source[match.end() : source.find("urlopen(", match.end())]
         method = "POST" if 'method="POST"' in call else "GET"
         routes.add((method, re.sub(r"\{[^}]*\}", "x", match.group(1))))
+    return routes
+
+
+def all_pyexec_callback_routes() -> set[tuple[str, str]]:
+    """Collect every ``/api/sandbox/*`` callback route across ``services/pyexec/app/``."""
+    routes: set[tuple[str, str]] = set()
+    for path in sorted(PYEXEC_APP_DIR.rglob("*.py")):
+        routes |= client_callback_routes(path.read_text())
     return routes
 
 
@@ -84,12 +92,16 @@ class TestCheckedInPolicy:
         endpoint = document["network_policies"]["aevom_backend"]["endpoints"][0]
         assert (endpoint["host"], endpoint["port"]) == ("192.168.249.250", 8000)
 
-    @pytest.mark.skipif(not AEVOM_CLIENT.exists(), reason="services/pyexec is not in this checkout")
+    @pytest.mark.skipif(not PYEXEC_APP_DIR.exists(), reason="services/pyexec is not in this checkout")
     def test_every_callback_route_the_client_uses_is_allowed(self, document):
         endpoint = document["network_policies"]["aevom_backend"]["endpoints"][0]
         rules = [(r["allow"]["method"], r["allow"]["path"]) for r in endpoint["rules"]]
-        routes = client_callback_routes(AEVOM_CLIENT.read_text())
+        routes = all_pyexec_callback_routes()
         assert ("POST", "/api/sandbox/selection") in routes
+        assert ("POST", "/api/sandbox/pubchem/search") in routes
+        assert ("POST", "/api/sandbox/pubchem/properties") in routes
+        assert ("POST", "/api/sandbox/pubchem/sdf") in routes
+        assert ("POST", "/api/sandbox/rcsb/ccd") in routes
         denied = sorted(
             (method, path)
             for method, path in routes
@@ -106,14 +118,15 @@ class TestCheckedInPolicy:
         )
         assert client_callback_routes(source) == {("GET", "/api/sandbox/data/x"), ("POST", "/api/sandbox/store")}
 
-    def test_external_egress_is_limited_to_pubchem_and_rcsb_search(self, document):
+    def test_zero_external_internet_egress(self, document):
+        assert set(document["network_policies"].keys()) == {"aevom_backend"}
         hosts = {
             e["host"]
             for name, rule in document["network_policies"].items()
             if name != "aevom_backend"
             for e in rule["endpoints"]
         }
-        assert hosts == {"pubchem.ncbi.nlm.nih.gov", "search.rcsb.org"}
+        assert hosts == set()
 
     def test_the_application_code_is_read_only(self, document):
         fs = document["filesystem_policy"]

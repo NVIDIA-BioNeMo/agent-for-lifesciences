@@ -16,8 +16,8 @@
 FROM node:20-slim AS build
 
 WORKDIR /app
-COPY package.json ./
-RUN npm install
+COPY package.json package-lock.json ./
+RUN npm ci
 COPY tsconfig.json ./
 COPY src/ ./src/
 COPY tests/ ./tests/

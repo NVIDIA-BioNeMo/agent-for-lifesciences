@@ -210,7 +210,7 @@ import hook, but sklearn also resolves submodules lazily on attribute access, so
 is caught in `_guarded_getattr`. The same pair of guards covers datamol's `dm`,
 reached through `safe.converter`.
 
-The aevom client itself uses `urllib.request` internally (not exposed to user code) to make authenticated callbacks to the backend. User code cannot open sockets, but the whitelisted `pubchempy` and the aevom PubChem and RCSB helpers do reach the public internet. With `PYEXEC_MODE=openshell`, which deployments (`make up`, `make dev`, the Helm chart) use by default, the sandbox's network policy allows only the backend's sandbox routes, PubChem PUG-REST and RCSB search. In direct mode, the backend's own default and what training uses, nothing below RestrictedPython limits where the process can connect. See [openshell_sandbox.md](openshell_sandbox.md).
+The aevom client itself uses `urllib.request` internally (not exposed to user code) to make authenticated callbacks to the backend, including backend-proxied PubChem and RCSB CCD lookups (`/api/sandbox/pubchem/*`, `/api/sandbox/rcsb/ccd`). User code cannot open sockets or import `pubchempy`. With `PYEXEC_MODE=openshell`, which deployments (`make up`, `make dev`, the Helm chart) use by default, the sandbox's network policy enforces zero public internet egress and allows only the backend's authenticated `/api/sandbox/*` routes. In direct mode, the backend's own default and what training uses, nothing below RestrictedPython limits where the process can connect. See [openshell_sandbox.md](openshell_sandbox.md).
 
 ### Execution and response budgets
 

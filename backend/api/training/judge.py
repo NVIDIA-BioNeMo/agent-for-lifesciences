@@ -155,6 +155,48 @@ Please evaluate the assistant's reasoning quality using the six-category rubric 
 - "Edit Tests Hypothesis" requires both a new molecule AND a re-dock; a trivial copy of the winner does NOT count.
 """
 
+DEFAULT_PROMETHEUS_SYSTEM_PROMPT = (
+    "You are a fair judge assistant tasked with providing clear, objective "
+    "feedback based on specific criteria, ensuring each assessment reflects "
+    "the absolute standards set for performance."
+)
+
+DEFAULT_PROMETHEUS_PROMPT_TEMPLATE = """###Task Description:
+An instruction (might include an Input inside it), a response to evaluate, a reference answer that gets a score of 5, and a score rubric representing an evaluation criteria are given.
+1. Write a detailed feedback that assesses the quality of the response strictly based on the given score rubric, not evaluating in general.
+2. After writing a feedback, write a score that is an integer between 1 and 5. You should refer to the score rubric.
+3. The output format should look as follows: "Feedback: (write a feedback for criteria) [RESULT] (an integer number between 1 and 5)"
+4. Please do not generate any other opening, closing, and explanations.
+
+###The instruction to evaluate:
+Diagnose why one of two similar molecules binds better to a protein target, ground the hypothesis in a quantitative metric computed for both molecules, edit the loser molecule with RDKit to test the hypothesis (without copying the winner), and re-dock the edited molecule.
+
+###Response to evaluate:
+Tool Calls Summary:
+{tool_calls_summary}
+
+Reasoning & Execution Trace:
+{reasoning_trace}
+
+Assistant's Final Response:
+{final_response}
+
+###Reference Answer (Score 5):
+- Ground-truth sabotage defect: {sabotage_type}
+- Winner Vina score: {winner_vina} kcal/mol; Loser Vina score: {loser_vina} kcal/mol (difference: {delta_vina} kcal/mol)
+- Ground-truth chemical modification to diagnose and reverse: {modification_desc}
+- A Score 5 trajectory docks or inspects both molecules, computes a paired quantitative metric in python_execute that distinguishes winner from loser, states an explicit metric-grounded hypothesis matching {sabotage_type}, constructs a non-trivial edited molecule in RDKit addressing the defect, re-docks it, and reports scientifically accurate conclusions.
+
+###Score Rubrics:
+[Scientific reasoning, quantitative metric grounding, and hypothesis-driven molecule editing]
+Score 1: Reasoning is incoherent, chemically inaccurate, or fails to use tools meaningfully to compare the molecules.
+Score 2: Uses tools and identifies a binding difference, but computes no differentiating paired metric or misidentifies the chemical mechanism completely.
+Score 3: Computes relevant molecular metrics and states a plausible hypothesis, but misses the core defect ({sabotage_type}) or fails to construct and re-dock a valid edited molecule.
+Score 4: Computes a differentiating paired metric, states a metric-grounded hypothesis aligned with {sabotage_type}, and constructs plus re-docks an edited molecule, with only minor gaps in reasoning.
+Score 5: Logically consistent, scientifically accurate analysis that computes a clear paired differentiating metric, states a metric-grounded hypothesis identifying {sabotage_type}, constructs a non-trivial targeted RDKit edit, re-docks it, and interprets the outcome rigorously.
+
+###Feedback:"""
+
 
 # =============================================================================
 # Judge Prompts Container
@@ -166,6 +208,8 @@ class JudgePrompts:
     
     system_prompt: str = DEFAULT_JUDGE_SYSTEM_PROMPT
     prompt_template: str = DEFAULT_JUDGE_PROMPT_TEMPLATE
+    prometheus_system_prompt: str = DEFAULT_PROMETHEUS_SYSTEM_PROMPT
+    prometheus_prompt_template: str = DEFAULT_PROMETHEUS_PROMPT_TEMPLATE
     
     # Additional configurable patterns
     sound_verdict_pattern: str = r"\[\[SOUND\]\]"
@@ -174,7 +218,7 @@ class JudgePrompts:
 
     # Prometheus-2 absolute-grading output ends in "[RESULT] N" (N in 1-5).
     # Used by the ``prometheus`` score_format (and the ``auto`` fallback) to
-    # parse models that ignore the 6-category Aevom rubric. See
+    # parse models that emit the Prometheus ABS format. See
     # https://github.com/prometheus-eval/prometheus-eval (ABS output format).
     prometheus_score_pattern: str = r"\[RESULT\]\s*([1-5])"
     
@@ -195,6 +239,12 @@ class JudgePrompts:
         return cls(
             system_prompt=config.get("system_prompt", DEFAULT_JUDGE_SYSTEM_PROMPT),
             prompt_template=config.get("prompt_template", DEFAULT_JUDGE_PROMPT_TEMPLATE),
+            prometheus_system_prompt=config.get(
+                "prometheus_system_prompt", DEFAULT_PROMETHEUS_SYSTEM_PROMPT
+            ),
+            prometheus_prompt_template=config.get(
+                "prometheus_prompt_template", DEFAULT_PROMETHEUS_PROMPT_TEMPLATE
+            ),
             sound_verdict_pattern=config.get("sound_verdict_pattern", r"\[\[SOUND\]\]"),
             flawed_verdict_pattern=config.get("flawed_verdict_pattern", r"\[\[FLAWED\]\]"),
             score_patterns=config.get("score_patterns"),
@@ -216,6 +266,7 @@ class JudgeResult:
     is_sound: bool = False
     total_score: int = 0
     max_score: int = 16
+    parse_ok: bool = False
 
     # Component scores (advanced-mode rubric: 5 x 0-3 + 1 x 0-1 = /16)
     logical_consistency: int = 0
@@ -267,6 +318,10 @@ class LLMJudge:
         reward_scale: float = 0.3,
         endpoints: Optional[list[JudgeEndpoint]] = None,
         score_format: str = "auto",
+        max_tokens: int = 4096,
+        prometheus_max_tokens: int = 1024,
+        prometheus_repetition_penalty: float = 1.1,
+        max_prompt_chars: int = 44000,
     ):
         """Initialize the judge.
 
@@ -308,6 +363,10 @@ class LLMJudge:
         self.prompts = prompts
         self.timeout = timeout
         self.reward_scale = reward_scale
+        self.max_tokens = int(max_tokens)
+        self.prometheus_max_tokens = int(prometheus_max_tokens)
+        self.prometheus_repetition_penalty = float(prometheus_repetition_penalty)
+        self.max_prompt_chars = int(max_prompt_chars)
 
         # Env var wins so the local-judge sbatch can force a format without
         # editing the shared judge.yaml; "auto" still parses Prometheus via
@@ -425,6 +484,12 @@ class LLMJudge:
         timeout = config.get("timeout", 60.0)
         reward_scale = config.get("reward_scale", 0.3)
         score_format = config.get("score_format", "auto")
+        max_tokens = int(config.get("max_tokens", 4096))
+        prometheus_max_tokens = int(config.get("prometheus_max_tokens", 1024))
+        prometheus_repetition_penalty = float(
+            config.get("prometheus_repetition_penalty", 1.1)
+        )
+        max_prompt_chars = int(config.get("max_prompt_chars", 44000))
 
         fallback_api_key = (
             config.get("api_key")
@@ -433,14 +498,22 @@ class LLMJudge:
         )
 
         if model_url:
+            served_name = (
+                os.environ.get("AEVOM_JUDGE_SERVED_NAME", "").strip()
+                or config.get("model_name", "judge")
+            )
             return cls(
                 prompts=prompts,
                 model_url=model_url,
-                model_name=config.get("model_name", "judge"),
+                model_name=served_name,
                 api_key=fallback_api_key,
                 timeout=timeout,
                 reward_scale=reward_scale,
                 score_format=score_format,
+                max_tokens=max_tokens,
+                prometheus_max_tokens=prometheus_max_tokens,
+                prometheus_repetition_penalty=prometheus_repetition_penalty,
+                max_prompt_chars=max_prompt_chars,
             )
 
         judge_models = config.get("judge_models") or []
@@ -459,6 +532,10 @@ class LLMJudge:
                     timeout=timeout,
                     reward_scale=reward_scale,
                     score_format=score_format,
+                    max_tokens=max_tokens,
+                    prometheus_max_tokens=prometheus_max_tokens,
+                    prometheus_repetition_penalty=prometheus_repetition_penalty,
+                    max_prompt_chars=max_prompt_chars,
                 )
             logger.warning(
                 "LLMJudge: judge_models present but ALL disabled; "
@@ -473,6 +550,10 @@ class LLMJudge:
             timeout=timeout,
             reward_scale=reward_scale,
             score_format=score_format,
+            max_tokens=max_tokens,
+            prometheus_max_tokens=prometheus_max_tokens,
+            prometheus_repetition_penalty=prometheus_repetition_penalty,
+            max_prompt_chars=max_prompt_chars,
         )
 
     @staticmethod
@@ -515,11 +596,27 @@ class LLMJudge:
             )
         return endpoints
     
+    @staticmethod
+    def _call_tool_name(call: dict) -> str:
+        """Read tool name from either production ('name') or training ('tool_name') records."""
+        return str(call.get("tool_name") or call.get("name") or "unknown")
+
+    def _uses_prometheus_prompt(self, model_name: Optional[str] = None) -> bool:
+        """Whether to format the prompt in Prometheus-2's native ABS rubric."""
+        if self.score_format == "prometheus":
+            return True
+        if self.score_format == "auto":
+            candidate = model_name if model_name is not None else (
+                "" if self.endpoints else self.model_name
+            )
+            return "prometheus" in (candidate or "").lower()
+        return False
+
     def _format_tool_calls(self, trajectory: list[dict]) -> str:
         """Format tool calls for judge prompt."""
         lines = []
         for i, call in enumerate(trajectory, 1):
-            name = call.get("name", "unknown")
+            name = self._call_tool_name(call)
             success = "✓" if call.get("success", True) else "✗"
             output_preview = str(call.get("output", ""))[:100]
             if len(str(call.get("output", ""))) > 100:
@@ -529,33 +626,25 @@ class LLMJudge:
         return "\n".join(lines) if lines else "(No tool calls)"
     
     def _extract_response_text(self, response: Any) -> str:
-        """Extract text from response object."""
+        """Extract text from response object (dict + Pydantic safe)."""
         if isinstance(response, str):
             return response
-        
-        if hasattr(response, "output"):
-            text_parts = []
-            for item in response.output:
-                if isinstance(item, dict):
-                    if item.get("type") == "message":
-                        content = item.get("content", [])
-                        for c in content:
-                            if isinstance(c, dict) and c.get("type") == "output_text":
-                                text_parts.append(c.get("text", ""))
-                    elif item.get("type") == "text":
-                        text_parts.append(item.get("text", ""))
-            return "\n".join(text_parts)
-        
+        from api.training.rewards import extract_final_response_text
+
+        extracted = extract_final_response_text(response, fallback_to_reasoning=True)
+        if extracted:
+            return extracted
         if isinstance(response, dict):
-            return str(response.get("output", response.get("text", "")))
-        
-        return str(response)
+            return str(response.get("text", ""))
+        return ""
     
     def _format_reasoning_trace(
         self,
         trajectory: list[dict],
         response: Any,
         reasoning_traces: Optional[list[dict]] = None,
+        *,
+        include_final_response: bool = False,
     ) -> str:
         """Format full reasoning trace for judge.
 
@@ -564,6 +653,11 @@ class LLMJudge:
             response: The model's final response.
             reasoning_traces: Optional list of ``{"turn": N, "reasoning": "..."}``
                 dicts containing the model's thinking between tool calls.
+            include_final_response: Whether to append the final response block.
+                Defaults to False because both the Aevom and Prometheus prompt
+                templates already render ``{final_response}`` in its own
+                dedicated section (previously duplicating it caused >16k-token
+                HTTP 400 overflows on Prometheus-2).
         """
         trace_parts = []
         reasoning_by_turn: dict[int, str] = {}
@@ -572,7 +666,7 @@ class LLMJudge:
                 reasoning_by_turn[rt.get("turn", 0)] = rt.get("reasoning", "")
 
         for i, call in enumerate(trajectory, 1):
-            name = call.get("name", "unknown")
+            name = self._call_tool_name(call)
             args = call.get("arguments", {})
             output = call.get("output", "")
             turn = call.get("turn", i)
@@ -586,61 +680,151 @@ class LLMJudge:
             trace_parts.append(f"--- Turn {turn}: {name} ---")
 
             if name in ("python_exec", "python_execute"):
-                code = args.get("code", "")
+                code = str(args.get("code", ""))[:2000]
                 trace_parts.append(f"Code:\n```python\n{code}\n```")
 
             if args:
-                arg_str = ", ".join(f"{k}={v}" for k, v in args.items() if k != "code")
+                arg_str = ", ".join(
+                    f"{k}={str(v)[:200]}" for k, v in args.items() if k != "code"
+                )
                 if arg_str:
                     trace_parts.append(f"Arguments: {arg_str}")
 
-            trace_parts.append(f"Output: {output[:500]}")
+            trace_parts.append(f"Output: {str(output)[:500]}")
             trace_parts.append("")
 
-        final_text = self._extract_response_text(response)
-        trace_parts.append("--- Final Response ---")
-        trace_parts.append(final_text)
+        if include_final_response:
+            final_text = self._extract_response_text(response)
+            trace_parts.append("--- Final Response ---")
+            trace_parts.append(final_text)
 
         return "\n".join(trace_parts)
-    
+
+    @staticmethod
+    def _truncate_middle(text: str, max_chars: int, label: str = "content") -> str:
+        """Trim ``text`` from the middle to fit ``max_chars`` while keeping head and tail."""
+        if max_chars <= 0:
+            return ""
+        if len(text) <= max_chars:
+            return text
+        marker = f"\n... [{label} truncated to fit judge context budget] ...\n"
+        if max_chars <= len(marker) + 40:
+            return text[:max_chars]
+        keep = max_chars - len(marker)
+        head = int(keep * 0.6)
+        tail = keep - head
+        return text[:head] + marker + text[-tail:]
+
     def _build_prompt(
         self,
         trajectory: list[dict],
         response: Any,
         ground_truth: dict,
         reasoning_traces: Optional[list[dict]] = None,
+        *,
+        use_prometheus: Optional[bool] = None,
     ) -> str:
-        """Build the judge prompt."""
-        return self.prompts.prompt_template.format(
-            sabotage_type=ground_truth.get("sabotage_type", "unknown"),
-            winner_vina=ground_truth.get("winner_vina", "N/A"),
-            loser_vina=ground_truth.get("loser_vina", "N/A"),
-            delta_vina=ground_truth.get("delta_vina", "N/A"),
-            modification_desc=ground_truth.get("modification_desc", "N/A"),
-            tool_calls_summary=self._format_tool_calls(trajectory),
-            final_response=self._extract_response_text(response),
-            reasoning_trace=self._format_reasoning_trace(
-                trajectory, response, reasoning_traces=reasoning_traces,
+        """Build the judge prompt (6-category Aevom rubric or Prometheus ABS)."""
+        winner_vina = ground_truth.get(
+            "winner_vina",
+            ground_truth.get(
+                "winner_vina_score",
+                (ground_truth.get("winner_metrics") or {}).get("vina_score", "N/A"),
             ),
         )
+        loser_vina = ground_truth.get(
+            "loser_vina",
+            ground_truth.get(
+                "loser_vina_score",
+                (ground_truth.get("loser_metrics") or {}).get("vina_score", "N/A"),
+            ),
+        )
+        delta_vina = ground_truth.get("delta_vina")
+        if delta_vina is None:
+            try:
+                delta_vina = round(float(loser_vina) - float(winner_vina), 2)
+            except (TypeError, ValueError):
+                delta_vina = "N/A"
+        modification_desc = (
+            ground_truth.get("modification_desc")
+            or ground_truth.get("modification")
+            or "N/A"
+        )
+
+        template = (
+            self.prompts.prometheus_prompt_template
+            if (self._uses_prometheus_prompt() if use_prometheus is None else use_prometheus)
+            else self.prompts.prompt_template
+        )
+        tool_calls_summary = self._format_tool_calls(trajectory)
+        final_response = self._extract_response_text(response)
+        reasoning_trace = self._format_reasoning_trace(
+            trajectory,
+            response,
+            reasoning_traces=reasoning_traces,
+            include_final_response=False,
+        )
+
+        def _render(tc_s: str, fr_s: str, rt_s: str) -> str:
+            return template.format(
+                sabotage_type=ground_truth.get("sabotage_type", "unknown"),
+                winner_vina=winner_vina,
+                loser_vina=loser_vina,
+                delta_vina=delta_vina,
+                modification_desc=modification_desc,
+                tool_calls_summary=tc_s,
+                final_response=fr_s,
+                reasoning_trace=rt_s,
+            )
+
+        rendered = _render(tool_calls_summary, final_response, reasoning_trace)
+        budget = getattr(self, "max_prompt_chars", 44000)
+        if budget > 0 and len(rendered) > budget:
+            # First trim reasoning_trace (the largest variable section), then
+            # final_response, then tool_calls_summary, preserving instructions,
+            # ground truth, and rubric intact so the server never returns 400.
+            overhead = len(_render("", "", ""))
+            avail = max(512, budget - overhead)
+            tc_cap = min(len(tool_calls_summary), max(512, int(avail * 0.15)))
+            fr_cap = min(len(final_response), max(1024, int(avail * 0.35)))
+            rt_cap = max(512, avail - tc_cap - fr_cap)
+            tool_calls_summary = self._truncate_middle(
+                tool_calls_summary, tc_cap, "tool summary"
+            )
+            final_response = self._truncate_middle(
+                final_response, fr_cap, "final response"
+            )
+            reasoning_trace = self._truncate_middle(
+                reasoning_trace, rt_cap, "reasoning trace"
+            )
+            rendered = _render(tool_calls_summary, final_response, reasoning_trace)
+            if len(rendered) > budget:
+                rendered = self._truncate_middle(rendered, budget, "judge prompt")
+        return rendered
     
-    def _parse_response(self, response_text: str) -> JudgeResult:
+    def _parse_response(
+        self,
+        response_text: str,
+        *,
+        chosen_model: Optional[str] = None,
+    ) -> JudgeResult:
         """Dispatch to the configured score-format parser.
 
         - ``prometheus``: parse the absolute-grading ``[RESULT] N`` token.
         - ``aevom``: parse the 6-category rubric (legacy default).
-        - ``auto``: try aevom first; if it yields total_score 0 AND a
-          ``[RESULT]`` token is present, fall back to prometheus. This makes
-          local Prometheus-2 judges work even if ``AEVOM_JUDGE_FORMAT`` did
-          not propagate, while never misfiring on aevom-format pool models
-          (which lack ``[RESULT]``).
+        - ``auto``: use prometheus directly when ``chosen_model`` is a
+          Prometheus model; otherwise try aevom first and fall back to
+          prometheus when aevom yields no parsed markers and a ``[RESULT]``
+          token is present.
         """
         fmt = self.score_format
         if fmt == "prometheus":
             return self._parse_prometheus(response_text)
         if fmt == "auto":
+            if chosen_model and "prometheus" in chosen_model.lower():
+                return self._parse_prometheus(response_text)
             result = self._parse_aevom(response_text)
-            if result.total_score == 0 and re.search(
+            if not result.parse_ok and re.search(
                 self.prompts.prometheus_score_pattern, response_text
             ):
                 return self._parse_prometheus(response_text)
@@ -652,11 +836,11 @@ class LLMJudge:
         """Parse a Prometheus-2 absolute-grading response.
 
         Prometheus-2 emits ``Feedback: ... [RESULT] N`` where N is an integer
-        1-5 on a Likert scale (it ignores our 6-category template). We take the
-        LAST ``[RESULT] N`` (reasoning models may rehearse earlier values),
-        scale linearly as ``(N/5) * reward_scale`` (so N=5 -> full reward_scale,
+        1-5 on a Likert scale. We take the LAST ``[RESULT] N`` (reasoning
+        models may rehearse earlier values), scale linearly as
+        ``(N/5) * reward_scale`` (so N=5 -> full reward_scale,
         N=1 -> 0.2*reward_scale), and treat N>=4 as SOUND. When no ``[RESULT]``
-        token is found the score is 0 and the reward is 0.
+        token is found, ``parse_ok`` is False and reward is 0.
         """
         result = JudgeResult(raw_response=response_text, max_score=5)
 
@@ -672,6 +856,7 @@ class LLMJudge:
         else:
             result.reasoning = response_text.strip()
 
+        result.parse_ok = bool(matches and 1 <= score <= 5)
         result.total_score = score
         # Likert SOUND threshold: 4-5 of 5. Mirrors the aevom "high score"
         # intent; only used for the judge.verdict telemetry attribute.
@@ -701,6 +886,7 @@ class LLMJudge:
         ``internal_docs/docs/training_scaling_curve.md``.
         """
         result = JudgeResult(raw_response=response_text)
+        any_score_matched = False
 
         # Extract scores: last occurrence of each label wins.
         for name, pattern in self.prompts.score_patterns.items():
@@ -709,6 +895,7 @@ class LLMJudge:
                 try:
                     score = int(matches[-1].group(1))
                     setattr(result, name, score)
+                    any_score_matched = True
                 except (ValueError, AttributeError):
                     pass
 
@@ -726,6 +913,7 @@ class LLMJudge:
         # If only one type appears, it wins.
         sound_matches = list(re.finditer(self.prompts.sound_verdict_pattern, response_text))
         flawed_matches = list(re.finditer(self.prompts.flawed_verdict_pattern, response_text))
+        result.parse_ok = bool(any_score_matched or sound_matches or flawed_matches)
         if sound_matches and flawed_matches:
             result.is_sound = sound_matches[-1].start() > flawed_matches[-1].start()
         elif sound_matches:
@@ -808,25 +996,43 @@ class LLMJudge:
                 ground_truth.get("sabotage_type", "unknown"),
             )
 
-            prompt = self._build_prompt(
+            aevom_prompt = self._build_prompt(
                 trajectory, response, ground_truth,
                 reasoning_traces=reasoning_traces,
+                use_prometheus=False,
+            )
+            prometheus_prompt = self._build_prompt(
+                trajectory, response, ground_truth,
+                reasoning_traces=reasoning_traces,
+                use_prometheus=True,
+            )
+            prompt = (
+                prometheus_prompt
+                if self._uses_prometheus_prompt()
+                else aevom_prompt
             )
             set_io(judge_span, input_value=prompt)
 
             try:
-                result = await self._call_judge(prompt)
+                result = await self._call_judge(
+                    prompt,
+                    prometheus_prompt=prometheus_prompt,
+                    aevom_prompt=aevom_prompt,
+                )
             except Exception as e:
                 logger.error(f"Judge evaluation failed: {e}")
+                judge_span.set_attribute("judge.parse_ok", False)
                 judge_span.set_status(Status(StatusCode.ERROR, str(e)))
                 judge_span.record_exception(e)
                 return {
                     "is_sound": False,
+                    "parse_ok": False,
                     "reward": 0.0,
                     "error": str(e),
                     "span_id": judge_span_id,
                 }
 
+            judge_span.set_attribute("judge.parse_ok", result.parse_ok)
             judge_span.set_attribute("judge.verdict", "SOUND" if result.is_sound else "FLAWED")
             judge_span.set_attribute("judge.total_score", result.total_score)
             judge_span.set_attribute("judge.max_score", result.max_score)
@@ -850,6 +1056,7 @@ class LLMJudge:
 
             return {
                 "is_sound": result.is_sound,
+                "parse_ok": result.parse_ok,
                 "reward": result.reward,
                 "total_score": result.total_score,
                 "max_score": result.max_score,
@@ -871,6 +1078,9 @@ class LLMJudge:
         prompt: str,
         max_retries: int = 3,
         base_delay: float = 2.0,
+        *,
+        prometheus_prompt: Optional[str] = None,
+        aevom_prompt: Optional[str] = None,
     ) -> JudgeResult:
         """Call the judge LLM with retry on transient failures.
 
@@ -892,20 +1102,8 @@ class LLMJudge:
 
         with tracer.start_as_current_span("llm.complete") as llm_span:
             llm_span.set_attribute("llm.temperature", 0.0)
-            llm_span.set_attribute("llm.max_tokens", 4096)
             llm_span.set_attribute("llm.role", "judge")
-            llm_span.set_attribute("llm.input.system_prompt", self.prompts.system_prompt)
-            llm_span.set_attribute("llm.input.user_prompt", prompt)
-            # OpenInference: render the judge LLM call natively. Additive --
-            # the llm.input.* / llm.raw.* attrs are preserved.
             set_span_kind(llm_span, "LLM")
-            set_input_messages(
-                llm_span,
-                [
-                    {"role": "system", "content": self.prompts.system_prompt},
-                    {"role": "user", "content": prompt},
-                ],
-            )
 
             in_pool_mode = bool(self.endpoints)
             if not in_pool_mode:
@@ -927,26 +1125,46 @@ class LLMJudge:
                     chosen_api_key = self.api_key
                     chosen_name = self.model_name
 
+                use_prom = self._uses_prometheus_prompt(chosen_model)
+                active_sys_prompt = (
+                    self.prompts.prometheus_system_prompt
+                    if use_prom
+                    else self.prompts.system_prompt
+                )
+                if use_prom and prometheus_prompt is not None:
+                    active_user_prompt = prometheus_prompt
+                elif not use_prom and aevom_prompt is not None:
+                    active_user_prompt = aevom_prompt
+                else:
+                    active_user_prompt = prompt
+                active_max_tokens = (
+                    self.prometheus_max_tokens if use_prom else self.max_tokens
+                )
+
+                llm_span.set_attribute("llm.max_tokens", active_max_tokens)
+                set_input_messages(
+                    llm_span,
+                    [
+                        {"role": "system", "content": active_sys_prompt},
+                        {"role": "user", "content": active_user_prompt},
+                    ],
+                )
+
                 headers = {"Content-Type": "application/json"}
                 if chosen_api_key:
                     headers["Authorization"] = f"Bearer {chosen_api_key}"
 
-                payload = {
+                payload: dict[str, Any] = {
                     "model": chosen_model,
                     "messages": [
-                        {"role": "system", "content": self.prompts.system_prompt},
-                        {"role": "user", "content": prompt},
+                        {"role": "system", "content": active_sys_prompt},
+                        {"role": "user", "content": active_user_prompt},
                     ],
                     "temperature": 0.0,
-                    # 1024 was insufficient: even nemotron-3-super-v3 occasionally
-                    # hit finish_reason="length" before emitting the formal answer
-                    # in `content`, and nemotron-3-ultra-preview (added 2026-05-28)
-                    # routinely emits ~3000 reasoning tokens on judge prompts. At
-                    # 4096 the smoke test showed all pool members finish cleanly
-                    # with finish_reason="stop". See v0528a postmortem in
-                    # internal_docs/docs/training_scaling_curve.md.
-                    "max_tokens": 4096,
+                    "max_tokens": active_max_tokens,
                 }
+                if use_prom and self.prometheus_repetition_penalty != 1.0:
+                    payload["repetition_penalty"] = self.prometheus_repetition_penalty
 
                 try:
                     async with httpx.AsyncClient(timeout=self.timeout) as client:
@@ -1017,7 +1235,7 @@ class LLMJudge:
                             llm_span.set_attribute("llm.retries", attempt)
                         llm_span.set_status(Status(StatusCode.OK))
 
-                        return self._parse_response(response_text)
+                        return self._parse_response(response_text, chosen_model=chosen_model)
 
                 except httpx.TimeoutException as e:
                     last_exc = e
@@ -1105,6 +1323,7 @@ class MockJudge:
         """Return mock evaluation under the advanced-mode 6-category rubric."""
         return {
             "is_sound": self.is_sound,
+            "parse_ok": True,
             "reward": self.default_score / 16 * 0.3,
             "total_score": self.default_score,
             "max_score": 16,

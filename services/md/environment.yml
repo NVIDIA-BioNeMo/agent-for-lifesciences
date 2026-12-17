@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# MD service environment. The exact solve for linux-64 is in
+# conda-linux-64.lock; regenerate it with bench/README.md when a pin changes.
+name: base
+channels:
+  - conda-forge
+dependencies:
+  # Python, OpenMM and CUDA are the series the cuPotential plugin (nv-openmm-plugin
+  # 0.3.5, installed in the Dockerfile's gpu-final stage) is built against: it
+  # requires python 3.12, openmm >=8.4,<8.5 and CUDA 13.4.
+  - python=3.12
+  - openmm=8.4.0
+  # OpenMM compiles its kernels at runtime with this NVRTC, so the pin, not the
+  # build host, decides which drivers work: CUDA 13.4 needs driver R615, or an
+  # older one through the forward-compatibility libraries gpu-final carries.
+  - cuda-version=13.4
+  - pdbfixer=1.12
+  # 0.16 needs openmm >=8.5.1. 0.15.1 builds the same Sage 2.3.0 systems.
+  - openmmforcefields=0.15.1
+  - openff-toolkit=0.18.0
+  - openff-nagl=0.5.5
+  # openmmforcefields 0.15 needs ambertools <25. Only charge_method am1bcc uses
+  # it (sqm), and 24.8 is about 2x slower there than 26.
+  - ambertools=24.8
+  - rdkit=2026.03.1
+  - mdtraj=1.11.1
+  # Service and its tests; installed here so nothing is pip-installed at
+  # container start.
+  - fastapi=0.162.0
+  - uvicorn=0.54.0
+  - pyyaml=6.0.3
+  - pytest=9.2.0
+  - httpx=0.28.1

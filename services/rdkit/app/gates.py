@@ -196,13 +196,15 @@ class Gate:
     bound: str
     passed: bool
     detail: str = ""
+    hits: list[str] = field(default_factory=list)
+    missing: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         # The verdict was decided on the exact value; this is the printout.
         value = self.value
         if isinstance(value, float) and not value.is_integer():
             value = round(value, 4)
-        return {
+        out: dict[str, Any] = {
             "name": self.name,
             "label": self.label,
             "value": value,
@@ -210,6 +212,47 @@ class Gate:
             "passed": self.passed,
             "detail": self.detail,
         }
+        if self.hits:
+            out["hits"] = list(self.hits)
+        if self.missing:
+            out["missing"] = list(self.missing)
+        return out
+
+
+def _compile_smarts_rules(
+    rules: Optional[list[Any]],
+    kind: str,
+) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """Compile caller-supplied SMARTS rules once per batch.
+
+    Accepts bare SMARTS strings or ``{"name": str, "smarts": str}`` objects.
+    Returns ``(compiled_rules, error)``.
+    """
+    if not rules:
+        return [], None
+    if not isinstance(rules, list):
+        return [], f"Invalid {kind}: expected a list of SMARTS strings or {{'name', 'smarts'}} objects"
+
+    compiled: list[dict[str, Any]] = []
+    for idx, item in enumerate(rules):
+        if isinstance(item, str):
+            smarts = item.strip()
+            name = smarts
+        elif isinstance(item, dict):
+            smarts = str(item.get("smarts") or "").strip()
+            name = str(item.get("name") or "").strip() or smarts
+        else:
+            return [], (
+                f"Invalid {kind}[{idx}]: expected a SMARTS string or "
+                "{'name', 'smarts'} object"
+            )
+        if not smarts:
+            return [], f"Invalid {kind}[{idx}]: empty SMARTS pattern"
+        query = Chem.MolFromSmarts(smarts)
+        if query is None:
+            return [], f"Invalid {kind} SMARTS '{smarts}': could not be parsed"
+        compiled.append({"name": name, "smarts": smarts, "mol": query})
+    return compiled, None
 
 
 @dataclass
@@ -273,17 +316,21 @@ def _build_reference(smiles: str) -> tuple[Optional[Reference], Optional[str]]:
     point -- re-typing the parent is how a run ends up measuring every
     similarity against a molecule that is not the parent.
     """
-    smiles = (smiles or "").strip()
-    if not smiles:
+    text = smiles or ""
+    if not text.strip():
         return None, None
 
-    if "V2000" in smiles or "V3000" in smiles or "$$$$" in smiles:
-        block = smiles.split("$$$$")[0]
+    if "V2000" in text or "V3000" in text or "$$$$" in text:
+        # Not stripped: a molfile's first line is its title, and references
+        # written by RDKit leave it blank. Trimming it shifts the counts line
+        # into the title's place and the block stops parsing.
+        block = text.split("$$$$")[0]
         mol = Chem.MolFromMolBlock(block)
         if mol is None:
             return None, "Could not read the reference molfile."
         smiles = Chem.MolToSmiles(mol)
     else:
+        smiles = text.strip()
         mol = Chem.MolFromSmiles(smiles)
     if mol is None:
         return None, f"Invalid reference_smiles: '{smiles}'"
@@ -310,17 +357,22 @@ def _mcs_ratio(query: Any, reference: Any) -> Optional[float]:
     Normalizing by the larger of the two keeps the measure symmetric and makes a
     small scaffold buried inside a large one score low, which is the behaviour
     scaffold-hop novelty checks want: a fragment of the original is not a hop.
+
+    The MCS itself is taken at RDKit's defaults, deliberately. ``ringMatchesRingOnly``
+    was set here once, and it is the wrong direction for a novelty ceiling:
+    refusing to match a ring atom against a chain atom finds a *smaller* common
+    substructure, which reports two scaffolds as more different than a plain MCS
+    does. A molecule then clears a ``scaffold_mcs_ratio_max`` it does not really
+    clear. One did -- a scaffold-hop candidate measured 0.625 here against a
+    0.65 ceiling and 0.667 by the plain MCS, and the gate it was checked against
+    at scoring time used the plain one. Being permissive on a novelty bound is
+    how a molecule passes a check and fails the task.
     """
     if query is None or reference is None:
         return None
 
     try:
-        result = rdFMCS.FindMCS(
-            [query, reference],
-            timeout=MCS_TIMEOUT_SECONDS,
-            ringMatchesRingOnly=True,
-            matchValences=False,
-        )
+        result = rdFMCS.FindMCS([query, reference], timeout=MCS_TIMEOUT_SECONDS)
     except Exception:
         logger.exception("MCS search failed")
         return None
@@ -601,8 +653,10 @@ def evaluate_molecule(
     smiles: str,
     thresholds: dict[str, Any],
     reference: Optional[Reference],
+    forbidden_rules: Optional[list[dict[str, Any]]] = None,
+    required_rules: Optional[list[dict[str, Any]]] = None,
 ) -> Optional[dict[str, Any]]:
-    """Score one molecule against the thresholds.
+    """Score one molecule against the thresholds and optional SMARTS rules.
 
     Returns None when the SMILES cannot be parsed, so the caller can list it as
     invalid rather than fabricating a verdict.
@@ -636,6 +690,55 @@ def evaluate_molecule(
         )
 
     gates = _evaluate_gates(properties, alerts, similarity, thresholds)
+
+    if forbidden_rules:
+        hits = [
+            rule["name"]
+            for rule in forbidden_rules
+            if mol.HasSubstructMatch(rule["mol"])
+        ]
+        detail = (
+            ", ".join(hits[:5]) + (f" (and {len(hits) - 5} more)" if len(hits) > 5 else "")
+            if hits
+            else ""
+        )
+        gates.append(
+            Gate(
+                name="forbidden_smarts",
+                label="forbidden substructures",
+                value=len(hits),
+                bound="= 0",
+                passed=len(hits) == 0,
+                detail=detail,
+                hits=hits,
+            )
+        )
+
+    if required_rules:
+        missing = [
+            rule["name"]
+            for rule in required_rules
+            if not mol.HasSubstructMatch(rule["mol"])
+        ]
+        present = len(required_rules) - len(missing)
+        detail = (
+            "missing: " + ", ".join(missing[:5])
+            + (f" (and {len(missing) - 5} more)" if len(missing) > 5 else "")
+            if missing
+            else ""
+        )
+        gates.append(
+            Gate(
+                name="required_smarts",
+                label="required substructures",
+                value=present,
+                bound=f"= {len(required_rules)}",
+                passed=len(missing) == 0,
+                detail=detail,
+                missing=missing,
+            )
+        )
+
     failures = [gate for gate in gates if not gate.passed]
 
     return {
@@ -668,12 +771,16 @@ class GateReport:
     unknown_thresholds: list[str] = field(default_factory=list)
     reference_smiles: str = ""
     reference_scaffold: str = ""
+    forbidden_smarts: list[dict[str, str]] = field(default_factory=list)
+    required_smarts: list[dict[str, str]] = field(default_factory=list)
 
 
 def evaluate(
     smiles_list: list[str],
     thresholds: Optional[dict[str, Any]] = None,
     reference_smiles: str = "",
+    forbidden_smarts: Optional[list[Any]] = None,
+    required_smarts: Optional[list[Any]] = None,
 ) -> tuple[Optional[GateReport], Optional[str]]:
     """Score a batch of molecules against the drug-likeness panel.
 
@@ -683,10 +790,15 @@ def evaluate(
             list and expects one row per input.
         thresholds: Overrides for DEFAULT_THRESHOLDS. None values disable a gate.
         reference_smiles: Molecule that similarity gates measure against.
+        forbidden_smarts: Substructures (SMARTS or ``{"name", "smarts"}``) that
+            must NOT match.
+        required_smarts: Substructures (SMARTS or ``{"name", "smarts"}``) that
+            MUST all match.
 
     Returns:
         ``(report, error)``. The error is set only for whole-request failures --
-        an empty batch, too many molecules, an unparseable reference.
+        an empty batch, too many molecules, an unparseable reference, or
+        malformed SMARTS.
     """
     if not smiles_list:
         return None, "No SMILES provided"
@@ -694,6 +806,13 @@ def evaluate(
         return None, f"{len(smiles_list)} molecules exceeds the {MAX_MOLECULES} per-request limit"
 
     resolved, unknown = resolve_thresholds(thresholds)
+
+    compiled_forbidden, ferr = _compile_smarts_rules(forbidden_smarts, "forbidden_smarts")
+    if ferr:
+        return None, ferr
+    compiled_required, rerr = _compile_smarts_rules(required_smarts, "required_smarts")
+    if rerr:
+        return None, rerr
 
     reference, error = _build_reference(reference_smiles)
     if error:
@@ -717,13 +836,25 @@ def evaluate(
         unknown_thresholds=unknown,
         reference_smiles=reference.smiles if reference else "",
         reference_scaffold=reference.scaffold_smiles if reference else "",
+        forbidden_smarts=[
+            {"name": r["name"], "smarts": r["smarts"]} for r in compiled_forbidden
+        ],
+        required_smarts=[
+            {"name": r["name"], "smarts": r["smarts"]} for r in compiled_required
+        ],
     )
 
     for entry in smiles_list:
         entry = (entry or "").strip()
         if not entry:
             continue
-        result = evaluate_molecule(entry, resolved, reference)
+        result = evaluate_molecule(
+            entry,
+            resolved,
+            reference,
+            forbidden_rules=compiled_forbidden,
+            required_rules=compiled_required,
+        )
         if result is None:
             report.invalid_smiles.append(entry)
         else:

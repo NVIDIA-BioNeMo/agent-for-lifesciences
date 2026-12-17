@@ -42,6 +42,8 @@ from langchain_core.messages import (
 )
 from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResult
 
+from api.llm.anthropic_client import ANTHROPIC_STREAM_ERROR_STATUS
+from api.llm.client import StreamError
 from api.llm.config import PROVIDER_ANTHROPIC
 
 logger = logging.getLogger(__name__)
@@ -63,7 +65,8 @@ _RETRYABLE_STATUS_CODES = {429, 503, 504}
 # why this set is wider than the one above. NVIDIA reports a full inference
 # worker this way: `{"code": 500, "type": "internal_server_error",
 # "message": "ResourceExhausted: Worker local total request limit reached"}`.
-_RETRYABLE_STREAM_ERROR_CODES = {429, 500, 502, 503, 504}
+# 529 is Anthropic's overloaded signal.
+_RETRYABLE_STREAM_ERROR_CODES = {429, 500, 502, 503, 504, 529}
 
 
 def _unexplained_404(error: APIStatusError) -> bool:
@@ -83,11 +86,6 @@ def _unexplained_404(error: APIStatusError) -> bool:
 # stream reaches us as an APIStatusError carrying the stream's own 200, so
 # those are classified by the error type in the body instead.
 _ANTHROPIC_RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504, 529}
-_ANTHROPIC_RETRYABLE_ERROR_TYPES = {
-    "overloaded_error": 529,
-    "rate_limit_error": 429,
-    "api_error": 500,
-}
 
 
 def _anthropic_retryable_code(error: anthropic.APIError) -> Optional[int]:
@@ -97,12 +95,18 @@ def _anthropic_retryable_code(error: anthropic.APIError) -> Optional[int]:
     body = getattr(error, "body", None)
     if isinstance(body, dict):
         inner = body.get("error") if isinstance(body.get("error"), dict) else body
-        return _ANTHROPIC_RETRYABLE_ERROR_TYPES.get(inner.get("type"))
+        return ANTHROPIC_STREAM_ERROR_STATUS.get(inner.get("type"))
     return None
 
 
 def _retryable_code(error: Exception) -> Optional[int]:
     """Return the status code to retry on, or None if the error is terminal."""
+    if isinstance(error, StreamError):
+        return (
+            error.status_code
+            if error.status_code in _RETRYABLE_STREAM_ERROR_CODES
+            else None
+        )
     if isinstance(error, anthropic.APIError):
         return _anthropic_retryable_code(error)
     if isinstance(error, APIStatusError):
@@ -218,12 +222,17 @@ def _langchain_to_openai_messages(
             model's own reasoning is sent back to it; without one, reasoning
             is dropped, which is the pre-existing behaviour.
     """
+    from api.context.assembler import is_envelope_message
+    from api.llm.config import envelope_role
+
     retains_reasoning = bool(getattr(config, "retains_reasoning", False))
     is_anthropic = getattr(config, "provider", None) == PROVIDER_ANTHROPIC
 
     result: list[dict] = []
     for msg in messages:
-        if isinstance(msg, SystemMessage):
+        if is_envelope_message(msg):
+            result.append({"role": envelope_role(config), "content": msg.content})
+        elif isinstance(msg, SystemMessage):
             result.append({"role": "system", "content": msg.content})
         elif isinstance(msg, HumanMessage):
             result.append({"role": "user", "content": msg.content})
@@ -317,7 +326,7 @@ class ChatAevomLLM(BaseChatModel):
                 if attempt > 0:
                     push_retry_status(None)
                 return result
-            except (APIError, anthropic.APIError, EmptyStreamError) as e:
+            except (APIError, anthropic.APIError, StreamError, EmptyStreamError) as e:
                 if isinstance(e, EmptyStreamError):
                     reason = "empty response"
                     busy_message = f"{model_id} returned an empty response, retrying..."
@@ -423,6 +432,7 @@ class ChatAevomLLM(BaseChatModel):
 
         chunks = itertools.chain([first_chunk], streaming_resp)
 
+        emitted_finish_reason = False
         for chunk in chunks:
             lc_chunk = AIMessageChunk(content=chunk.content or "")
 
@@ -434,7 +444,13 @@ class ChatAevomLLM(BaseChatModel):
                     "provider_specific_fields", {}
                 )["thought_signatures"] = chunk.thought_signatures
 
+            if getattr(chunk, "finish_reason", None):
+                lc_chunk.response_metadata["finish_reason"] = chunk.finish_reason
+                emitted_finish_reason = True
+
             yield ChatGenerationChunk(message=lc_chunk)
+
+        stream_finish_reason = getattr(streaming_resp, "finish_reason", None)
 
         # After stream ends, attach accumulated tool calls if any
         accumulated = streaming_resp.get_accumulated_tool_calls()
@@ -452,15 +468,28 @@ class ChatAevomLLM(BaseChatModel):
                     "id": tc["id"],
                 })
 
+            final_meta = (
+                {"finish_reason": stream_finish_reason}
+                if stream_finish_reason and not emitted_finish_reason
+                else {}
+            )
             final_chunk = AIMessageChunk(
                 content="",
                 tool_calls=tool_calls_lc,
+                response_metadata=final_meta,
             )
             psf = streaming_resp.get_provider_specific_fields()
             if psf:
                 final_chunk.additional_kwargs["provider_specific_fields"] = psf
 
             yield ChatGenerationChunk(message=final_chunk)
+        elif stream_finish_reason and not emitted_finish_reason:
+            yield ChatGenerationChunk(
+                message=AIMessageChunk(
+                    content="",
+                    response_metadata={"finish_reason": stream_finish_reason},
+                )
+            )
 
     # ------------------------------------------------------------------
     # Tool binding — converts LangChain tool objects to OpenAI schemas
@@ -485,12 +514,21 @@ class ChatAevomLLM(BaseChatModel):
             if isinstance(t, dict):
                 schemas.append(t)
             elif hasattr(t, "tool_call_schema"):
+                from api.graph.tools import DECLARED_PARAMETERS_KEY
+
+                declared = (getattr(t, "metadata", None) or {}).get(DECLARED_PARAMETERS_KEY)
+                if declared:
+                    parameters = declared
+                elif t.args_schema:
+                    parameters = t.args_schema.model_json_schema()
+                else:
+                    parameters = {}
                 schema = {
                     "type": "function",
                     "function": {
                         "name": t.name,
                         "description": t.description or "",
-                        "parameters": t.args_schema.model_json_schema() if t.args_schema else {},
+                        "parameters": parameters,
                     },
                 }
                 schemas.append(schema)
@@ -536,10 +574,15 @@ class ChatAevomLLM(BaseChatModel):
                 if tc_psf:
                     tc_entry["provider_specific_fields"] = tc_psf
 
+        response_metadata: dict[str, Any] = {}
+        if getattr(response, "finish_reason", None):
+            response_metadata["finish_reason"] = response.finish_reason
+
         ai_message = AIMessage(
             content=response.content or "",
             tool_calls=tool_calls_lc,
             additional_kwargs=additional_kwargs,
+            response_metadata=response_metadata,
         )
 
         generation = ChatGeneration(message=ai_message)

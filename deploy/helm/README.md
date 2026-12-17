@@ -212,7 +212,17 @@ an idle session stays bound to its owner. After that it is unreachable.
 | `<workload>.autoscaling.minReplicas` / `maxReplicas` / `targetCPUUtilizationPercentage` / `behavior` | see values.yaml | |
 | `api.service.port` | `8000` | |
 | `api.podDisruptionBudget.enabled` | `true` | |
-| `vina.env` | see values.yaml | `VINA_GPU`, `CONFORMER_COUNT`, `ROT_BOND_THRESHOLD`, `UNIDOCK_SEARCH_MODE`. |
+| `vina.env` | see values.yaml | `AEVOM_DOCKING_ENGINE` (`unidock` or `vina`), `CONFORMER_COUNT`, `ROT_BOND_THRESHOLD`, `UNIDOCK_SEARCH_MODE`. `unidock` needs an image built from the Dockerfile's `gpu-final` target and a GPU; asking for it elsewhere logs the reason and falls back to CPU Vina rather than failing per request. `VINA_GPU` is a deprecated alias that still works and logs a warning: it names Vina-GPU 2.1, which was replaced by Uni-Dock in Feb 2026, so `VINA_GPU=true` has since meant `AEVOM_DOCKING_ENGINE=unidock`. |
+| `vina.gpu.enabled` | `false` | Runs vina on a GPU node: uses the `vina-gpu` image, requests one `nvidia.com/gpu` per pod, and sets `runtimeClassName`, `nodeSelector` and `tolerations` from `vina.gpu`. Pair it with `vina.env.AEVOM_DOCKING_ENGINE=unidock`; it does not choose the engine. Needs the NVIDIA device plugin or GPU Operator on the cluster. |
+| `vina.gpu.runtimeClassName` / `nodeSelector` / `tolerations` | `nvidia`, `nvidia.com/gpu.present: "true"`, tolerate `nvidia.com/gpu:NoSchedule` | Match what the GPU Operator labels and what a tainted GPU node needs. |
+| `md.enabled` | `false` | The OpenMM md service (`md_equilibrate`, `md_simulate`). Needs `config.MD_SERVICE_URL: http://md:8000`, or the render fails; with `md.enabled: false` the api is given an empty `MD_SERVICE_URL`, so the MD tools disappear whatever `config` says. One replica with `Recreate`, never autoscaled: the service owns a local job queue. |
+| `md.gpu.enabled` / `runtimeClassName` / `nodeSelector` / `tolerations` | `false`, then as `vina.gpu` | Same shape as `vina.gpu`: the `md-gpu` image (OpenMM 8.4 with cuPotential, CUDA 13.4: NVIDIA driver R615, or R535 to R610 through the image's forward-compatibility libraries on data center and professional GPUs), one `nvidia.com/gpu`, and the GPU node. Off, the `md` CPU image, which refuses long explicit-solvent runs. |
+| `md.workDir.sizeLimit` | `100Gi` | The md work dir is an `emptyDir` on the node: Longhorn has no CSI plugin on the GPU node. It survives container restarts (resume from the local checkpoint); a replaced pod resumes from the last stored chunk. |
+| `md.resources` / `md.env` | see values.yaml | CPU for system preparation and ligand charges; extra env for the service (`MD_MAX_KEPT_JOBS`, `MD_CPU_BENCHMARK_S`, and `MD_ENGINE`: `auto`, `cupotential` or `openmm`, the default for jobs that do not set `platform.engine`; `openmm` turns cuPotential off). |
+| `s3.enabled` | `false` | An object store for large artifacts (MD trajectories and checkpoints). Needs `config.AEVOM_BLOB_BACKEND: s3` and `config.AEVOM_S3_ENDPOINT` / `AEVOM_S3_BUCKET` / `AEVOM_S3_REGION`, or the render fails. Off, artifacts stay in Postgres under its size cap. |
+| `s3.mode` | `bundled` | `bundled`: SeaweedFS in the release (`http://s3:8333`) on a Longhorn volume. `external`: no server; `config.AEVOM_S3_ENDPOINT` names another S3 endpoint, which the md pods must reach for presigned uploads. |
+| `s3.existingSecret` | `""` | A Secret with `accessKey` and `secretKey` (and `s3.json`, the SeaweedFS identity file, when bundled). Empty and bundled: the chart generates `aevom-s3` once and keeps it. Required for `external`. Only the api and the reset job get the credentials. |
+| `s3.persistence.size` / `storageClass` | `80Gi` / the cluster default | The bundled store's volume, and so the deployment's artifact capacity: keep `config.AEVOM_BLOB_TOTAL_MAX_BYTES` below it. Kept on uninstall. |
 | `postgres.image` / `redis.image` / `phoenix.image` | pinned upstream tags | Third-party images, unaffected by `image.registry`. |
 
 **Python sandbox**
@@ -325,11 +335,11 @@ nothing about where they live.
 
 ```bash
 git clone <repo> && cd aevom
-make build                                    # builds all four locally
+make build                                    # builds them all locally
 
 REGISTRY=your-registry.example.com/aevom
 TAG=v0.1.0
-for image in api rdkit pyexec vina; do
+for image in api rdkit pyexec vina molstar-headless; do
     docker tag aevom-$image:latest $REGISTRY/$image:$TAG
     docker push $REGISTRY/$image:$TAG
 done
@@ -338,10 +348,32 @@ helm install aevom deploy/helm/aevom --namespace aevom --create-namespace \
   --set image.registry=$REGISTRY --set image.tag=$TAG
 ```
 
-The names matter: the chart appends `/api`, `/rdkit`, `/pyexec` and `/vina` to
-`image.registry`, and `make build` produces exactly those with an `aevom-`
-prefix. `molstar-headless`, which `make build` also produces, is eval harness
-infrastructure and is not deployed — production has a real browser.
+The names matter: the chart appends `/api`, `/rdkit`, `/pyexec`, `/vina` and
+`/molstar-headless` to `image.registry`, and `make build` produces exactly
+those with an `aevom-` prefix. `molstar-headless` is deployed in production as
+well as in the eval harness: `structure_query` resolves its `pdb_ref` and runs
+the MolQL there, because the browser can only query the one structure the
+viewer holds and would otherwise answer about that one instead.
+
+With `vina.gpu.enabled`, the chart pulls `/vina-gpu` instead of `/vina`.
+`make build-gpu` builds it as `aevom-vina-gpu`:
+
+```bash
+docker tag aevom-vina-gpu:latest $REGISTRY/vina-gpu:$TAG
+docker push $REGISTRY/vina-gpu:$TAG
+```
+
+With `md.enabled`, the chart pulls `/md`, or `/md-gpu` with `md.gpu.enabled`.
+`make build` builds `aevom-md` and `make build-gpu` builds `aevom-md-gpu`:
+
+```bash
+docker tag aevom-md-gpu:latest $REGISTRY/md-gpu:$TAG
+docker push $REGISTRY/md-gpu:$TAG
+```
+
+The `md-gpu` image is large (CUDA, OpenMM, AmberTools). Its first pull onto a
+GPU node can outlast `helm upgrade --wait --timeout 10m`; pre-pull it there once
+(a pod on the node that runs the image and exits) before the first deploy.
 
 `pyexec.mode` defaults to `openshell`, so also push the sandbox image, which
 `make openshell-images` builds:
@@ -363,3 +395,22 @@ Kubernetes at all.
 
 When public images are published, `image.registry` gains a default and this
 section becomes a note for people who want to build from a fork.
+
+## Object store credentials
+
+Production names `s3.existingSecret: aevom-s3`, so the credentials never pass
+through a release. Create it once, before the first deploy with `s3.enabled`:
+
+```bash
+ACCESS=aevom; SECRET=$(openssl rand -hex 24)
+kubectl -n aevom create secret generic aevom-s3 \
+  --from-literal=accessKey="$ACCESS" --from-literal=secretKey="$SECRET" \
+  --from-literal=s3.json="{\"identities\":[{\"name\":\"aevom\",\"credentials\":[{\"accessKey\":\"$ACCESS\",\"secretKey\":\"$SECRET\"}],\"actions\":[\"Admin\",\"Read\",\"Write\",\"List\",\"Tagging\"]}]}"
+```
+
+Session objects live under `sessions/<session>/`. Each deploy's reset job
+empties that prefix, the api's sweeper deletes anything older than
+`AEVOM_BLOB_MAX_AGE_HOURS` (72 by default), and each session is held to its own
+byte quota. With `s3.mode: external`, also set a lifecycle rule on the bucket
+that expires `sessions/` objects after a few days, as a backstop that does not
+depend on the api running.

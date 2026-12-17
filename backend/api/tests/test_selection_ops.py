@@ -184,6 +184,27 @@ class TestSelectResidues:
     def test_water_is_never_selected_by_number(self, structure):
         assert select_residues(structure, "A", parse_residue_spec([301])).atoms == []
 
+    def test_water_selected_on_dedicated_water_chain_or_explicit_hoh(self, structure):
+        from api.selections.structure import parse_structure_atoms
+
+        pdb_with_water_chain = (
+            "ATOM      1  CA  ALA A  10       0.000   0.000   0.000  1.00 20.00           C\n"
+            "HETATM    2  O   HOH S 161       3.000   1.000   0.000  1.00 20.00           O\n"
+            "HETATM    3  O   HOH S 205       6.000   1.000   0.000  1.00 20.00           O\n"
+            "END\n"
+        )
+        atoms = parse_structure_atoms(pdb_with_water_chain)
+        found = select_residues(atoms, "S", parse_residue_spec([161]))
+        assert found.residue_count == 1
+        assert [a.auth_seq for a in found.atoms] == [161]
+        assert found.atoms[0].entity_type == "water"
+
+        # Mixed chain A water works via explicit HOH prefix or include_waters=True.
+        by_prefix = select_residues(structure, "A", parse_residue_spec(["HOH301"]))
+        assert len(by_prefix.atoms) == 1 and by_prefix.atoms[0].entity_type == "water"
+        by_flag = select_residues(structure, "A", parse_residue_spec([301]), include_waters=True)
+        assert len(by_flag.atoms) == 1 and by_flag.atoms[0].entity_type == "water"
+
     def test_unknown_numbering_is_refused(self, structure):
         with pytest.raises(SelectionError):
             select_residues(structure, "A", parse_residue_spec([1]), numbering="pdb")

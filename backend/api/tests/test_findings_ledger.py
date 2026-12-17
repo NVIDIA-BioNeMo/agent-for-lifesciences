@@ -235,3 +235,39 @@ class TestSessionLog:
 
     def test_rendering_is_deterministic(self, findings):
         assert format_session_log(findings) == format_session_log(findings)
+
+
+class TestMultiConditionStatsAndNoDoubleCollapse:
+    def test_multi_condition_correlation_table_picks_strongest_paired_row(self):
+        stdout = (
+            "Correlation across 7 receptor water combinations (n = 150):\n"
+            "apo: Pearson r = 0.0718, p = 0.3844, Spearman rho = 0.0457\n"
+            "single_hoh7: Pearson r = 0.0921, p = 0.2610, Spearman rho = 0.0612\n"
+            "all_5_waters: Pearson r = 0.1705, p = 0.0377, Spearman rho = 0.1489\n"
+        )
+        finding = extract_finding(
+            "python_execute", {"code": "correlate_all()"}, ToolResult.text(stdout)
+        )
+        assert finding["scalars"]["pearson_r"] == pytest.approx(0.1705)
+        assert finding["scalars"]["spearman_rho"] == pytest.approx(0.1489)
+        assert finding["scalars"]["p_value"] == pytest.approx(0.0377)
+        assert finding["scalars"]["n_compounds"] == 150.0
+
+    def test_dock_library_summary_omits_misleading_40_slices_label(self):
+        dock_text = "\n".join(
+            f"cmp{i:04d}  -8.50  1  sdf_12345678:{i}" for i in range(1, 41)
+        ) + "\nPoses stored as sdf_12345678. Scores in csv_abcdef12."
+        result = ToolResult.text(
+            dock_text,
+            metadata={
+                "poses_ref": "sdf_12345678",
+                "scores_ref": "csv_abcdef12",
+                "n_compounds": 149,
+                "top_affinity_kcal_mol": -10.02,
+            },
+        )
+        finding = extract_finding("dock_library", {}, result)
+        assert "149 compounds" in finding["summary"]
+        assert "[sdf_12345678, csv_abcdef12]" in finding["summary"]
+        assert "40 slices" not in finding["summary"]
+

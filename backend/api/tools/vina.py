@@ -22,12 +22,14 @@ containerized service to predict binding poses and affinities.
 import logging
 import os
 import tempfile
-from typing import Any
+from typing import Any, Optional
 
 from api.storage import (
     ArtifactNotFoundError,
     InvalidReferenceError,
+    MultiRecordError,
     format_storage_message,
+    retrieve_molecule,
 )
 from api.storage.envelope import ArtifactProvenance
 
@@ -108,90 +110,121 @@ class VinaDockTool(ContainerTool):
             "function": {
                 "name": "vina_dock",
                 "description": (
-                    "Dock a small molecule ligand to a protein receptor using "
-                    "Autodock Vina physics-based docking. Returns binding affinity "
-                    "in kcal/mol (more negative = stronger binding).\n\n"
-                    "REQUIRED INPUTS:\n"
-                    "- receptor_pdb_ref: Reference to protein structure (from openfold3 or other source)\n"
-                    "- ligand_sdf_ref: Reference to ligand structure (from aevom.download_pubchem_sdf or generate_3d)\n"
-                    "- Bounding box: center coordinates (x,y,z) and size in Angstroms\n\n"
-                    "BOUNDING BOX:\n"
-                    "The search box defines where Vina looks for binding poses. Center it on:\n"
-                    "- The known binding site (if ligand position is known from OpenFold3 complex)\n"
-                    "- A specific residue or active site\n"
-                    "- Use python_execute to calculate center from atom coordinates if needed\n\n"
-                    "OUTPUT: Binding affinity score in kcal/mol and docked pose reference.\n\n"
-                    "INTERPRETING AFFINITIES:\n"
-                    "- > -6 kcal/mol: Weak binding\n"
-                    "- -6 to -9 kcal/mol: Moderate binding (typical drug range)\n"
-                    "- < -9 kcal/mol: Strong binding\n"
-                    "- Typical drug affinities: -6 to -12 kcal/mol"
+                    "Dock a small-molecule ligand to a protein receptor (AutoDock Vina / "
+                    "Vinardo / AD4, GPU Uni-Dock or hydrated AD4). Returns binding affinity "
+                    "in kcal/mol (more negative = stronger: > -6 weak, -6 to -9 moderate, "
+                    "< -9 strong) and docked pose reference."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "receptor_pdb_ref": {
                             "type": "string",
-                            "description": (
-                                "Reference to receptor PDB structure (e.g., 'pdb_abc123'). "
-                                "This should be the protein-only structure, typically from openfold3 "
-                                "or a prepared receptor file."
-                            ),
+                            "description": "Receptor PDB reference (e.g. 'pdb_abc123').",
                             "x-aevom-reference": {"data_type": "pdb"},
                         },
                         "ligand_sdf_ref": {
                             "type": "string",
-                            "description": (
-                                "Reference to ligand SDF structure (e.g., 'sdf_xyz789'). "
-                                "Get this from aevom.download_pubchem_sdf() or generate_3d_coordinates."
-                            ),
+                            "description": "Ligand SDF reference (e.g. 'sdf_xyz789').",
                             "x-aevom-reference": {"data_type": "sdf"},
                         },
-                        "center_x": {
-                            "type": "number",
-                            "description": (
-                                "X coordinate of search box center (Angstroms). "
-                                "This should be at the binding site location."
-                            ),
-                        },
-                        "center_y": {
-                            "type": "number",
-                            "description": "Y coordinate of search box center (Angstroms).",
-                        },
-                        "center_z": {
-                            "type": "number",
-                            "description": "Z coordinate of search box center (Angstroms).",
-                        },
-                        "size_x": {
-                            "type": "number",
-                            "description": (
-                                "Search box size in X dimension (Angstroms). "
-                                "Default: 20. Larger boxes = more search area but slower."
-                            ),
-                        },
-                        "size_y": {
-                            "type": "number",
-                            "description": "Search box size in Y dimension (Angstroms). Default: 20.",
-                        },
-                        "size_z": {
-                            "type": "number",
-                            "description": "Search box size in Z dimension (Angstroms). Default: 20.",
-                        },
+                        "center_x": {"type": "number", "description": "Box center X (A)."},
+                        "center_y": {"type": "number", "description": "Box center Y (A)."},
+                        "center_z": {"type": "number", "description": "Box center Z (A)."},
+                        "size_x": {"type": "number", "description": "Box size X (A, default 20)."},
+                        "size_y": {"type": "number", "description": "Box size Y (A, default 20)."},
+                        "size_z": {"type": "number", "description": "Box size Z (A, default 20)."},
                         "exhaustiveness": {
                             "type": "integer",
-                            "description": (
-                                "Search thoroughness from 1 to 64. Default: 16. "
-                                "Higher = more accurate but slower. "
-                                "Use 8-16 for quick screening, 32-64 for production."
-                            ),
+                            "description": "Search effort 1-64 (default 16; 32-64 for production).",
+                        },
+                        "remove_water": {
+                            "type": "boolean",
+                            "description": "Strip receptor waters (default true; pass false only for curated structural waters).",
+                        },
+                        "remove_heteroatoms": {
+                            "type": "boolean",
+                            "description": "Strip cofactors/ions (default true; false to retain metals/heme).",
+                        },
+                        "scoring": {
+                            "type": "string",
+                            "enum": ["vina", "vinardo", "ad4"],
+                            "default": "vina",
+                            "description": "Scoring function ('vina', 'vinardo', or 'ad4'; implied 'ad4' when hydrate=true).",
+                        },
+                        "hydrate": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "AD4 hydrated docking with displaceable W pseudo-atoms (implies scoring='ad4').",
+                        },
+                        "flex_residues": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "maxItems": 8,
+                            "description": "Flexible side chains (e.g. ['A:242']; keep to 1-4 pocket residues).",
+                        },
+                        "ph": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "maximum": 14.0,
+                            "default": 7.4,
+                            "description": "pH for ligand protonation prep.",
+                        },
+                        "ionize": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": "Apply dimorphite_dl pH protonation prep (default true).",
+                        },
+                        "enumerate_states": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": "Dock multiple microstates within pH +/- 0.5.",
+                        },
+                        "max_states": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 16,
+                            "default": 4,
+                            "description": "Max microstates when enumerate_states=true.",
+                        },
+                        "seed": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "default": 42,
+                            "description": "Random seed (default 42; 0 = random).",
+                        },
+                        "search_mode": {
+                            "type": "string",
+                            "enum": ["fast", "balance", "detail"],
+                            "description": "Uni-Dock GPU thoroughness preset.",
+                        },
+                        "pose_constraints": {
+                            "type": "array",
+                            "maxItems": 8,
+                            "description": "Post-docking contact constraints to promote/annotate poses matching pharmacophore residues.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "residue_number": {"type": "integer", "description": "Receptor residue number."},
+                                    "atom_names": {"type": "array", "items": {"type": "string"}, "description": "Receptor atom names (e.g. ['ND2','OD1'])."},
+                                    "chain": {"type": "string", "description": "Chain ID."},
+                                    "residue_name": {"type": "string", "description": "Expected residue name (e.g. 'ASN')."},
+                                    "max_distance": {"type": "number", "minimum": 0.1, "maximum": 15.0, "default": 3.5, "description": "Max contact distance (A)."},
+                                    "ligand_elements": {"type": "array", "items": {"type": "string"}, "description": "Allowed ligand heavy elements (default N, O)."},
+                                    "label": {"type": "string", "description": "Constraint label."},
+                                },
+                                "required": ["residue_number"],
+                            },
+                        },
+                        "constraint_mode": {
+                            "type": "string",
+                            "enum": ["report", "rank"],
+                            "default": "rank",
+                            "description": "'rank' promotes satisfying poses; 'report' annotates only.",
                         },
                         "description": {
                             "type": "string",
-                            "description": (
-                                "Short description of the docking result for reference tracking "
-                                "(e.g., 'Aspirin docked to COX-2 active site'). "
-                                "This helps identify the stored complex later."
-                            ),
+                            "description": "Short label for the stored complex.",
                         },
                     },
                     "required": [
@@ -222,7 +255,51 @@ class VinaDockTool(ContainerTool):
         size_y = arguments.get("size_y", 20.0)
         size_z = arguments.get("size_z", 20.0)
         exhaustiveness = arguments.get("exhaustiveness", 16)
+        # Defaulted here rather than left to the service so the value the tool
+        # used is the value recorded in the artifact's provenance below.
+        remove_water = arguments.get("remove_water", True)
+        remove_heteroatoms = arguments.get("remove_heteroatoms", True)
+        scoring = arguments.get("scoring", "vina")
+        hydrate = bool(arguments.get("hydrate", False))
+        flex_residues = arguments.get("flex_residues") or []
+        ph = float(arguments.get("ph", 7.4))
+        ionize = bool(arguments.get("ionize", True))
+        enumerate_states = bool(arguments.get("enumerate_states", False))
+        max_states = int(arguments.get("max_states", 4))
+        seed = int(arguments.get("seed", 42))
+        search_mode = arguments.get("search_mode")
+        pose_constraints = arguments.get("pose_constraints") or []
+        constraint_mode = arguments.get("constraint_mode", "rank")
         description = arguments.get("description")
+
+        if scoring not in ("vina", "vinardo", "ad4"):
+            return ToolResult.invalid_arguments(
+                f"scoring must be 'vina', 'vinardo', or 'ad4', not '{scoring}'."
+            )
+        if search_mode is not None and search_mode not in ("fast", "balance", "detail"):
+            return ToolResult.invalid_arguments(
+                f"search_mode must be 'fast', 'balance', or 'detail', not '{search_mode}'."
+            )
+        if flex_residues and not (
+            isinstance(flex_residues, list) and all(isinstance(r, str) and r.strip() for r in flex_residues)
+        ):
+            return ToolResult.invalid_arguments(
+                "flex_residues must be a list of residue strings such as ['A:242'] or ['A/TYR242']."
+            )
+
+        if pose_constraints:
+            if not isinstance(pose_constraints, list) or not all(
+                isinstance(c, dict) and c.get("residue_number") is not None
+                for c in pose_constraints
+            ):
+                return ToolResult.invalid_arguments(
+                    "pose_constraints must be a list of objects each naming a "
+                    "'residue_number'."
+                )
+            if constraint_mode not in ("report", "rank"):
+                return ToolResult.invalid_arguments(
+                    f"constraint_mode must be 'report' or 'rank', not '{constraint_mode}'."
+                )
 
         if not receptor_pdb_ref:
             return ToolResult.error("receptor_pdb_ref is required")
@@ -274,8 +351,10 @@ class VinaDockTool(ContainerTool):
                 )
 
             try:
-                ligand_sdf = await self._storage.retrieve(ligand_sdf_ref)
+                ligand_sdf = await retrieve_molecule(self._storage, ligand_sdf_ref)
                 ligand_sdf_content = ligand_sdf.decode("utf-8")
+            except MultiRecordError as exc:
+                return ToolResult.error(str(exc))
             except InvalidReferenceError:
                 return ToolResult.error(
                     f"Invalid ligand reference: '{ligand_sdf_ref}'. "
@@ -299,23 +378,40 @@ class VinaDockTool(ContainerTool):
                 f"exhaustiveness={exhaustiveness}"
             )
             try:
+                request_body = {
+                    "receptor_pdb": receptor_pdb_content,
+                    "ligand_sdf": ligand_sdf_content,
+                    "center_x": float(center_x),
+                    "center_y": float(center_y),
+                    "center_z": float(center_z),
+                    "size_x": float(size_x),
+                    "size_y": float(size_y),
+                    "size_z": float(size_z),
+                    "exhaustiveness": int(exhaustiveness),
+                    "num_modes": 9,
+                    "num_conformers": num_conformers,
+                    "rot_bond_threshold": rot_bond_threshold,
+                    "remove_water": bool(remove_water),
+                    "remove_heteroatoms": bool(remove_heteroatoms),
+                    "ph": ph,
+                    "ionize": ionize,
+                    "enumerate_states": enumerate_states,
+                    "max_states": max_states,
+                    "seed": seed,
+                    "scoring": "ad4" if hydrate else scoring,
+                    "hydrate": hydrate,
+                }
+                if flex_residues:
+                    request_body["flex_residues"] = flex_residues
+                if search_mode:
+                    request_body["search_mode"] = search_mode
+                if pose_constraints:
+                    request_body["pose_constraints"] = pose_constraints
+                    request_body["constraint_mode"] = constraint_mode
                 dock_response = await self._call_service(
                     endpoint="/dock-auto",
                     method="POST",
-                    json_data={
-                        "receptor_pdb": receptor_pdb_content,
-                        "ligand_sdf": ligand_sdf_content,
-                        "center_x": float(center_x),
-                        "center_y": float(center_y),
-                        "center_z": float(center_z),
-                        "size_x": float(size_x),
-                        "size_y": float(size_y),
-                        "size_z": float(size_z),
-                        "exhaustiveness": int(exhaustiveness),
-                        "num_modes": 9,
-                        "num_conformers": num_conformers,
-                        "rot_bond_threshold": rot_bond_threshold,
-                    },
+                    json_data=request_body,
                     timeout=600.0,
                 )
 
@@ -334,12 +430,26 @@ class VinaDockTool(ContainerTool):
 
             best_affinity = dock_response.get("best_affinity")
             gpu_used = dock_response.get("gpu_accelerated", False)
+            engine = dock_response.get("engine", "vina")
+            scoring_used = dock_response.get("scoring_function", "ad4" if hydrate else scoring)
+            seed_used = dock_response.get("seed", seed if seed > 0 else None)
+            search_mode_used = dock_response.get("search_mode")
+            effective_exhaustiveness = dock_response.get("effective_exhaustiveness")
+            hydrated_used = bool(dock_response.get("hydrated", hydrate))
+            flex_used = dock_response.get("flex_residues") or list(flex_residues)
+            docked_smiles = dock_response.get("docked_smiles") or poses[0].get("docked_smiles")
+            formal_charge = dock_response.get("formal_charge")
+            if formal_charge is None:
+                formal_charge = poses[0].get("formal_charge")
             exec_time = dock_response.get("execution_time_ms", 0)
             docking_mode = dock_response.get("docking_mode", "flexible")
             conformers_generated = dock_response.get("conformers_generated", 0)
             rotatable_bonds = dock_response.get("rotatable_bonds")
 
             best_pose_pdbqt = poses[0].get("pdbqt", "")
+            best_pose_flex_pdbqt = poses[0].get("flex_pdbqt")
+            best_pose_waters = poses[0].get("retained_waters") or []
+            best_pose_displaced_waters = int(poses[0].get("displaced_waters_count") or 0)
             if not best_pose_pdbqt:
                 return ToolResult.error("Best pose has no coordinate data")
 
@@ -354,25 +464,119 @@ class VinaDockTool(ContainerTool):
                 receptor_pdb=receptor_pdb_content,
                 ligand_residue=ligand_residue,
                 ligand_chain_id="Z",
+                flex_pdbqt=best_pose_flex_pdbqt,
+                retained_waters=best_pose_waters,
             )
+            # Z unless the receptor already had a chain Z.
+            ligand_chain = _ligand_chain(complex_pdb, ligand_residue.resname) or "Z"
 
-            # 6. Store the docked complex
+            # 6. Store the pose as a whole molecule (for MD), plus a multi-pose SDF
+            # when >1 pose is returned so downstream tools (e.g. gnina_rescore,
+            # pose_validate) can inspect or rescore every mode rather than only Pose 1.
+            pose_sdf_ref = None
+            all_poses_sdf_ref = None
+            best_pose_sdf = poses[0].get("sdf")
+            if best_pose_sdf:
+                pose_sdf_ref = await self._storage.store(
+                    data_type="sdf",
+                    content=best_pose_sdf.encode("utf-8"),
+                    metadata={
+                        "source": "vina_dock",
+                        "role": "docked_pose",
+                        "affinity_kcal_mol": best_affinity,
+                        "engine": engine,
+                        "receptor_ref": receptor_pdb_ref,
+                        "ligand_ref": ligand_sdf_ref,
+                        "provenance": ArtifactProvenance(
+                            source_tool=self.name, input_refs=[receptor_pdb_ref, ligand_sdf_ref],
+                        ).to_dict(),
+                    },
+                    description=f"{description or 'Docked ligand'}: best pose, all hydrogens and bond orders",
+                )
+            pose_sdf_blocks: list[str] = []
+            for rank_idx, p_entry in enumerate(poses, start=1):
+                p_sdf = p_entry.get("sdf")
+                if not p_sdf:
+                    continue
+                p_aff = p_entry.get("affinity")
+                # Preserve leading blank CTAB title line (RDKit MolBlocks start with '\n     RDKit ...');
+                # calling .strip() shifts the 3-line SDF header and makes OpenBabel/GNINA drop every pose.
+                block = p_sdf.rstrip("\r\n")
+                extra_tags = f"> <pose_rank>\n{rank_idx}\n"
+                if p_aff is not None:
+                    extra_tags += f"\n> <affinity_kcal_mol>\n{float(p_aff):.4f}\n"
+                if block.endswith("$$$$"):
+                    block = block[:-4].rstrip("\r\n") + "\n" + extra_tags + "\n$$$$"
+                else:
+                    block = block + "\n" + extra_tags + "\n$$$$"
+                pose_sdf_blocks.append(block)
+            if len(pose_sdf_blocks) > 1:
+                all_poses_sdf_text = "\n".join(pose_sdf_blocks) + "\n"
+                all_poses_sdf_ref = await self._storage.store(
+                    data_type="sdf",
+                    content=all_poses_sdf_text.encode("utf-8"),
+                    metadata={
+                        "source": "vina_dock",
+                        "role": "docked_poses_all",
+                        "num_poses": len(pose_sdf_blocks),
+                        "best_affinity_kcal_mol": best_affinity,
+                        "engine": engine,
+                        "receptor_ref": receptor_pdb_ref,
+                        "ligand_ref": ligand_sdf_ref,
+                        "provenance": ArtifactProvenance(
+                            source_tool=self.name, input_refs=[receptor_pdb_ref, ligand_sdf_ref],
+                        ).to_dict(),
+                    },
+                    description=f"{description or 'Docked ligand'}: all {len(pose_sdf_blocks)} poses",
+                )
             pose_metadata = {
                 "source": "vina_dock",
                 "affinity_kcal_mol": best_affinity,
                 "num_poses": len(poses),
                 "gpu_accelerated": gpu_used,
+                # Recorded per pose because two scores are only comparable if
+                # the same engine produced them, and that is not recoverable
+                # from the number afterwards.
+                "engine": engine,
+                "scoring_function": scoring_used,
+                "seed": seed_used,
+                "search_mode": search_mode_used,
+                "effective_exhaustiveness": effective_exhaustiveness,
+                "hydrated": hydrated_used,
+                "flex_residues": flex_used,
+                "docked_smiles": docked_smiles,
+                "formal_charge": formal_charge,
+                "retained_waters": best_pose_waters,
+                "displaced_waters_count": best_pose_displaced_waters,
                 "execution_time_ms": exec_time,
                 "receptor_ref": receptor_pdb_ref,
                 "ligand_ref": ligand_sdf_ref,
-                "ligand_chain": "Z",
+                "ligand_chain": ligand_chain,
+                "pose_sdf_ref": pose_sdf_ref,
+                "all_poses_sdf_ref": all_poses_sdf_ref,
                 "center": [center_x, center_y, center_z],
                 "size": [size_x, size_y, size_z],
                 "exhaustiveness": exhaustiveness,
+                "remove_water": bool(remove_water),
+                "remove_heteroatoms": bool(remove_heteroatoms),
                 "is_complex": True,
                 "docking_mode": docking_mode,
                 "conformers_generated": conformers_generated,
                 "rotatable_bonds": rotatable_bonds,
+                # Whether the returned pose actually makes the contacts that were
+                # asked for, and how far each one came out. Without this a
+                # constrained run is indistinguishable from an unconstrained one
+                # after the fact, so a pose chosen in spite of the constraints
+                # would read as a pose chosen because of them.
+                **(
+                    {
+                        "constraint_mode": constraint_mode,
+                        "satisfies_constraints": poses[0].get("satisfies_constraints"),
+                        "constraint_distances": poses[0].get("constraint_distances"),
+                    }
+                    if pose_constraints
+                    else {}
+                ),
                 # Scientific artifact envelope (ADR 0001): units and lineage,
                 # lifted into dedicated DataArtifact columns by the storage
                 # repository. Additive -- metadata_json keeps every field
@@ -385,9 +589,39 @@ class VinaDockTool(ContainerTool):
                         "center": [center_x, center_y, center_z],
                         "size": [size_x, size_y, size_z],
                         "exhaustiveness": exhaustiveness,
+                        "remove_water": bool(remove_water),
+                        "remove_heteroatoms": bool(remove_heteroatoms),
+                        "scoring": scoring_used,
+                        "hydrate": hydrated_used,
+                        "flex_residues": flex_used,
+                        "seed": seed_used,
+                        "ph": ph,
                     },
                 ).to_dict(),
             }
+
+            # 6b. Run PoseBusters geometry & steric validation on the best pose
+            # (annotates and warns prominently on clashes; never discards the pose).
+            pose_validation_note = ""
+            if best_pose_sdf:
+                from .pose_validation import (
+                    format_pose_validation_note,
+                    validate_docked_poses,
+                )
+
+                val = await validate_docked_poses(
+                    receptor_pdb_content,
+                    [
+                        {
+                            "name": ligand_residue.resname or "ligand",
+                            "sdf": best_pose_sdf,
+                            "template_smiles": docked_smiles,
+                        }
+                    ],
+                )
+                if val and val.get("results"):
+                    pose_metadata["pose_validation"] = val["results"][0]
+                    pose_validation_note = format_pose_validation_note(val, batch=False)
 
             pose_ref = await self._storage.store(
                 data_type="pdb",
@@ -415,17 +649,86 @@ class VinaDockTool(ContainerTool):
                 f"- Best binding affinity: {best_affinity:.2f} kcal/mol\n"
                 f"- Number of poses found: {len(poses)}\n"
                 f"- Execution time: {exec_time}ms\n"
-                f"- Complex structure: Receptor + Ligand (chain Z)\n"
-                f"- Ligand residue name in complex: {lig_resname} (chain Z, residue 1)\n"
+                f"- Complex structure: Receptor + Ligand (chain {ligand_chain})\n"
+                f"- Ligand residue name in complex: {lig_resname} (chain {ligand_chain}, residue 1)\n"
                 f"- Docking mode: {docking_mode}\n"
             )
+            if pose_sdf_ref:
+                message += (
+                    f"- Docked pose as a whole molecule (all hydrogens, bond orders): {pose_sdf_ref}. For MD, "
+                    f"use md_equilibrate(structure_ref='{receptor_pdb_ref}', ligand_refs=['{pose_sdf_ref}']); "
+                    "the complex PDB is for viewing only.\n"
+                )
+            if all_poses_sdf_ref:
+                message += (
+                    f"- All {len(pose_sdf_blocks)} docked poses (multi-record SDF for gnina_rescore / "
+                    f"pose_validate): {all_poses_sdf_ref}\n"
+                )
 
             if docking_mode == "rigid_ensemble":
                 message += f"- Conformers generated: {conformers_generated}\n"
             if rotatable_bonds is not None:
                 message += f"- Rotatable bonds: {rotatable_bonds}\n"
-            if gpu_used:
-                message += "- GPU acceleration: Yes\n"
+            # Stated either way. Silence here is how a campaign runs entirely
+            # on CPU Vina without anyone noticing that the GPU image was never
+            # brought up.
+            if engine == "unidock":
+                message += (
+                    f"- Engine: Uni-Dock (GPU, scoring={scoring_used}"
+                    + (f", search_mode={search_mode_used}" if search_mode_used else "")
+                    + ")\n"
+                    if gpu_used
+                    else f"- Engine: Uni-Dock (CPU, scoring={scoring_used})\n"
+                )
+            else:
+                message += f"- Engine: AutoDock Vina (CPU, scoring={scoring_used})\n"
+            if hydrated_used:
+                water_counts = f"{len(best_pose_waters)} water site(s) retained"
+                if best_pose_displaced_waters > 0:
+                    water_counts += f", {best_pose_displaced_waters} displaced"
+                message += f"- Hydrated docking (AD4 W.map): enabled ({water_counts})\n"
+                for idx, w in enumerate(best_pose_waters[:5], start=1):
+                    w_e = w.get("w_energy_kcal_mol")
+                    strength = w.get("strength")
+                    e_part = f", W.map={w_e:.2f} kcal/mol ({strength})" if w_e is not None else ""
+                    message += (
+                        f"  - Retained water W{idx} (chain W, HOH {idx}): "
+                        f"({w['x']:.2f}, {w['y']:.2f}, {w['z']:.2f}){e_part}\n"
+                    )
+            if flex_used:
+                message += f"- Flexible side chains: {', '.join(flex_used)}\n"
+            if docked_smiles:
+                charge_str = f" (charge {formal_charge:+d})" if formal_charge is not None else ""
+                message += f"- Docked protonation/tautomer state: `{docked_smiles}`{charge_str}\n"
+            if seed_used is not None:
+                message += f"- Random seed: {seed_used}\n"
+            if pose_validation_note:
+                message += pose_validation_note
+
+            if pose_constraints:
+                satisfied = poses[0].get("satisfies_constraints")
+                distances = poses[0].get("constraint_distances") or {}
+                shown = ", ".join(
+                    f"{name} {value:.2f} A" if isinstance(value, (int, float))
+                    else f"{name} not made"
+                    for name, value in list(distances.items())[:6]
+                )
+                if satisfied:
+                    message += (
+                        f"- Pose constraints: satisfied by the returned pose"
+                        + (f" ({shown})\n" if shown else "\n")
+                    )
+                else:
+                    # Said plainly, because a run where nothing qualified still
+                    # returns a pose and that pose is the plain best-scoring one.
+                    ranked = sum(1 for p in poses if p.get("satisfies_constraints"))
+                    message += (
+                        f"- Pose constraints: NOT satisfied by the returned pose"
+                        + (f" ({shown})" if shown else "")
+                        + f"; {ranked} of {len(poses)} poses made the contacts. "
+                        "The pose above is the best-scoring one, not a constrained "
+                        "one -- treat it as unconstrained.\n"
+                    )
 
             if best_affinity > -6:
                 message += "\nInterpretation: Weak binding (> -6 kcal/mol)"
@@ -472,6 +775,7 @@ class VinaDockTool(ContainerTool):
         skip_keywords = {"ROOT", "ENDROOT", "BRANCH", "ENDBRANCH", "TORSDOF"}
         serial = 0
 
+        in_flex = False
         for line in pdbqt_content.split("\n"):
             stripped = line.strip()
             if not stripped:
@@ -482,13 +786,23 @@ class VinaDockTool(ContainerTool):
                 continue
 
             keyword = parts[0]
-            if keyword in skip_keywords:
+            if keyword == "BEGIN_RES":
+                in_flex = True
+                continue
+            if keyword == "END_RES":
+                in_flex = False
+                continue
+            if in_flex or keyword in skip_keywords:
                 continue
 
             if keyword in ("ATOM", "HETATM"):
                 vina_type = ""
                 if len(line) > 77:
                     vina_type = line[77:].split()[0] if line[77:].strip() else ""
+                # Hydrated docking spherical water pseudo-atoms ('W') belong in
+                # water HOH records, never as tungsten ('W') atoms on the ligand.
+                if vina_type.strip().upper() == "W":
+                    continue
 
                 element = self._vina_type_to_element(vina_type)
 
@@ -591,23 +905,25 @@ class VinaDockTool(ContainerTool):
         receptor_pdb: str,
         ligand_residue,
         ligand_chain_id: str = "Z",
+        *,
+        flex_pdbqt: Optional[str] = None,
+        retained_waters: Optional[list[dict[str, Any]]] = None,
     ) -> str:
         """Combine receptor and docked ligand into a single complex PDB.
 
         Accepts a pre-built Biopython ``Residue`` for the ligand (from
         ``_parse_pdbqt_ligand``) and the receptor as a PDB string.
+        When ``flex_pdbqt`` is provided, splices the moved side-chain atom
+        coordinates back into the matching receptor residues in-place.
+        When ``retained_waters`` is provided (from AD4 hydrated docking),
+        writes each retained ``W`` pseudo-atom as an ``HOH`` oxygen on an
+        unused water chain.
         ``PDBIO.save()`` handles TER records, serial renumbering, and
         column alignment automatically.
-
-        Args:
-            receptor_pdb: PDB content of the receptor (protein).
-            ligand_residue: Biopython ``Residue`` object for the ligand.
-            ligand_chain_id: Chain ID to assign to the ligand (default ``Z``).
-
-        Returns:
-            Combined PDB content with receptor and ligand.
         """
+        import numpy
         from Bio.PDB import PDBParser, PDBIO
+        from Bio.PDB.Atom import Atom
         from Bio.PDB.Chain import Chain
         from Bio.PDB.Residue import Residue
 
@@ -623,6 +939,32 @@ class VinaDockTool(ContainerTool):
             os.unlink(receptor_path)
 
         receptor_model = receptor_struct[0]
+
+        # Splice moved flexible side-chain coordinates back onto their receptor residues.
+        if flex_pdbqt and flex_pdbqt.strip():
+            moved_coords: dict[tuple[str, int, str], numpy.ndarray] = {}
+            for line in flex_pdbqt.splitlines():
+                if not line.startswith(("ATOM", "HETATM")) or len(line) < 54:
+                    continue
+                try:
+                    chain_id = line[21:22].strip()
+                    resnum = int(line[22:26].strip())
+                    atom_name = line[12:16].strip().upper()
+                    coord = numpy.array(
+                        [float(line[30:38]), float(line[38:46]), float(line[46:54])],
+                        dtype="f",
+                    )
+                    moved_coords[(chain_id, resnum, atom_name)] = coord
+                except (ValueError, IndexError):
+                    continue
+            if moved_coords:
+                for chain in receptor_model:
+                    for residue in chain:
+                        resnum = residue.id[1]
+                        for atom in residue:
+                            key = (chain.id.strip(), resnum, atom.get_name().strip().upper())
+                            if key in moved_coords:
+                                atom.set_coord(moved_coords[key])
 
         receptor_chain_ids = {chain.id for chain in receptor_model}
         if ligand_chain_id in receptor_chain_ids:
@@ -642,6 +984,36 @@ class VinaDockTool(ContainerTool):
 
         receptor_model.add(new_chain)
 
+        if retained_waters:
+            used_chains = {chain.id for chain in receptor_model}
+            water_chain_id = "W"
+            if water_chain_id in used_chains:
+                for candidate in "WVUTSRQPONMLKJIHGFEDCB":
+                    if candidate not in used_chains:
+                        water_chain_id = candidate
+                        break
+            water_chain = Chain(water_chain_id)
+            for idx, water in enumerate(retained_waters, start=1):
+                try:
+                    wx, wy, wz = float(water["x"]), float(water["y"]), float(water["z"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                w_res = Residue(("W", idx, " "), "HOH", " ")
+                w_atom = Atom(
+                    name="O",
+                    coord=numpy.array([wx, wy, wz], dtype="f"),
+                    bfactor=0.0,
+                    occupancy=1.0,
+                    altloc=" ",
+                    fullname=" O  ",
+                    serial_number=idx,
+                    element="O",
+                )
+                w_res.add(w_atom)
+                water_chain.add(w_res)
+            if len(water_chain):
+                receptor_model.add(water_chain)
+
         pdb_io = PDBIO()
         pdb_io.set_structure(receptor_struct)
 
@@ -656,3 +1028,11 @@ class VinaDockTool(ContainerTool):
             os.unlink(output_path)
 
         return combined_pdb
+
+
+def _ligand_chain(complex_pdb: str, resname: str) -> Optional[str]:
+    """The chain the docked ligand residue ended up on."""
+    for line in complex_pdb.splitlines():
+        if line.startswith("HETATM") and line[17:20].strip() == resname:
+            return line[21].strip() or None
+    return None

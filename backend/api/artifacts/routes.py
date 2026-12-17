@@ -40,7 +40,7 @@ import os
 import re
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -48,9 +48,15 @@ from api.auth.deps import assert_owned_session, get_session_ownership
 from api.auth.ownership import SessionOwnership
 from api.db.config import get_async_session
 from api.storage import scoped_storage
-from api.storage.datatypes import DATA_TYPE_INFO, is_text_type
+from api.storage.datatypes import DATA_TYPE_INFO, DataType, is_text_type
+from api.storage.sdf_index import SdfIndex, SdfIndexError, SdfIndexUnavailableError, index_sdf
+from api.storage.service import (
+    ArtifactTooLargeError,
+    DeploymentQuotaExceededError,
+    SessionQuotaExceededError,
+)
 
-from .infer import infer_data_type
+from .infer import EXTENSION_TYPES, infer_data_type
 from .submissions import is_submission
 
 logger = logging.getLogger(__name__)
@@ -65,12 +71,27 @@ _SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{8,128}$")
 # a Boltz-2 ensemble a few tens; past that a caller is uploading a dataset,
 # which belongs on disk with references into it, not in one request body.
 MAX_ARTIFACT_BYTES = int(os.getenv("AEVOM_ARTIFACT_MAX_BYTES", 32 * 1024 * 1024))
+MAX_BINARY_UPLOAD_BYTES = int(os.getenv("AEVOM_BINARY_UPLOAD_MAX_BYTES", 256 * 1024 * 1024))
 MAX_REQUEST_BYTES = int(
     os.getenv("AEVOM_ARTIFACT_REQUEST_MAX_BYTES", 128 * 1024 * 1024)
 )
 MAX_ARTIFACTS_PER_REQUEST = int(os.getenv("AEVOM_ARTIFACT_MAX_COUNT", 64))
 
 _SUBMISSION_SCAN_LIMIT = 200
+
+
+def upload_config() -> dict[str, Any]:
+    """What the browser's upload picker may offer, published via ``/api/info``.
+
+    Read at call time rather than frozen at import so the picker always
+    describes the limits this route actually enforces.
+    """
+    return {
+        "extensions": sorted(EXTENSION_TYPES),
+        "max_file_bytes": MAX_ARTIFACT_BYTES,
+        "max_request_bytes": MAX_REQUEST_BYTES,
+        "max_files_per_request": MAX_ARTIFACTS_PER_REQUEST,
+    }
 
 
 class ArtifactUpload(BaseModel):
@@ -125,6 +146,12 @@ class StoredArtifact(BaseModel):
     # How data_type was decided: 'declared', 'filename' or 'content'. Surfaced
     # so a caller can tell when it is relying on inference.
     data_type_source: str
+    # SDF only. Unset when the file could not be indexed at upload; it is
+    # indexed the first time one of its records is asked for.
+    num_records: Optional[int] = None
+    # The table of a multi-record SDF's records, each addressable as
+    # '<reference>:N'.
+    manifest_ref: Optional[str] = None
 
 
 class SeedArtifactsResponse(BaseModel):
@@ -274,6 +301,37 @@ def _check_sizes(payloads: list[bytes]) -> None:
         )
 
 
+async def _index_sdfs(
+    uploads: list[ArtifactUpload], payloads: list[bytes], resolved: list[tuple[str, str]]
+) -> list[Optional[SdfIndex]]:
+    """Index every SDF in the batch before anything is written.
+
+    A file RDKit cannot read fails the whole batch, like any other invalid
+    entry. An unreachable RDKit service does not: the file is stored as-is and
+    indexed on first use, which is what happened to every upload before this.
+    """
+    indexes: list[Optional[SdfIndex]] = []
+    for index, (upload, payload, (data_type, _)) in enumerate(zip(uploads, payloads, resolved)):
+        if data_type != DataType.SDF.value:
+            indexes.append(None)
+            continue
+        try:
+            indexes.append(await index_sdf(payload))
+        except SdfIndexUnavailableError as exc:
+            logger.warning(f"Storing artifacts[{index}] unindexed: {exc}")
+            indexes.append(None)
+        except SdfIndexError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"artifacts[{index}]"
+                    + (f" ('{upload.filename}')" if upload.filename else "")
+                    + f" could not be read as an SDF: {exc}"
+                ),
+            )
+    return indexes
+
+
 @router.post("/{session_id}/artifacts", response_model=SeedArtifactsResponse)
 async def create_session_artifacts(
     request: SeedArtifactsRequest,
@@ -306,19 +364,23 @@ async def create_session_artifacts(
         _resolve_type(upload, payload, index)
         for index, (upload, payload) in enumerate(zip(uploads, payloads))
     ]
+    indexes = await _index_sdfs(uploads, payloads, resolved)
 
     storage = scoped_storage(session, session_id)
     stored: list[StoredArtifact] = []
 
-    for upload, payload, (data_type, source) in zip(uploads, payloads, resolved):
+    for upload, payload, (data_type, source), sdf_index in zip(uploads, payloads, resolved, indexes):
         metadata = dict(upload.metadata)
         metadata.setdefault("source", "session_artifacts_api")
         if upload.filename:
             metadata.setdefault("filename", upload.filename)
 
-        description = upload.description or (
-            f"Uploaded {upload.filename}" if upload.filename else None
-        )
+        description = upload.description or None
+        if description is None and upload.filename:
+            many = sdf_index is not None and sdf_index.num_records > 1
+            description = f"Uploaded {upload.filename}" + (
+                f" ({sdf_index.num_records} records)" if many else ""
+            )
 
         reference = await storage.store(
             data_type=data_type,
@@ -326,6 +388,11 @@ async def create_session_artifacts(
             metadata=metadata,
             description=description,
         )
+        manifest_ref = None
+        if sdf_index is not None:
+            manifest_ref = await storage.attach_record_index(
+                reference, sdf_index, label=upload.filename
+            )
         stored.append(
             StoredArtifact(
                 reference=reference,
@@ -334,6 +401,8 @@ async def create_session_artifacts(
                 filename=upload.filename,
                 description=description,
                 data_type_source=source,
+                num_records=sdf_index.num_records if sdf_index is not None else None,
+                manifest_ref=manifest_ref,
             )
         )
 
@@ -352,6 +421,75 @@ async def create_session_artifacts(
         references={
             item.filename: item.reference for item in stored if item.filename
         },
+    )
+
+
+@router.post("/{session_id}/artifacts/upload", response_model=StoredArtifact)
+async def upload_binary_artifact(
+    file: UploadFile = File(...),
+    data_type: Optional[str] = Form(default=None),
+    description: Optional[str] = Form(default=None),
+    session_id: str = Depends(require_owned_valid_session),
+    session: AsyncSession = Depends(get_async_session),
+) -> StoredArtifact:
+    """Stream a binary or text file (e.g. .mtz, .ccp4, .mrc, .map, .dx, .pdb) into session storage without JSON base64 overhead."""
+    chunks: list[bytes] = []
+    total = 0
+    chunk_size = 1024 * 1024
+    while True:
+        chunk = await file.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_BINARY_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Uploaded file exceeds the {MAX_BINARY_UPLOAD_BYTES} byte binary upload limit.",
+            )
+        chunks.append(chunk)
+    payload = b"".join(chunks)
+    if not payload:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+
+    raw_name = (file.filename or "").replace("\\", "/").split("/")[-1]
+    filename = "".join(ch for ch in raw_name if ch.isprintable() and ch not in "\r\n")[:255] or None
+    resolved_dt, source = infer_data_type(data_type, filename, payload)
+    if resolved_dt is None:
+        if source == "declared":
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown data_type '{data_type}'. Pass a supported artifact type or omit data_type for automatic inference.",
+            )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Could not determine a data type for '{filename or 'upload'}'. "
+                "Give it a recognized extension (.mtz, .ccp4, .mrc, .map, .dx, .pdb, .sdf, ...) or pass data_type."
+            ),
+        )
+
+    storage = scoped_storage(session, session_id)
+    metadata: dict[str, Any] = {"source": "multipart_upload"}
+    if filename:
+        metadata["filename"] = filename
+    desc = description or (f"Uploaded {filename}" if filename else f"Uploaded {resolved_dt.value}")
+    try:
+        reference = await storage.store(
+            data_type=resolved_dt.value,
+            content=payload,
+            metadata=metadata,
+            description=desc,
+        )
+    except (ArtifactTooLargeError, SessionQuotaExceededError, DeploymentQuotaExceededError) as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    await session.commit()
+    return StoredArtifact(
+        reference=reference,
+        data_type=resolved_dt.value,
+        size_bytes=len(payload),
+        filename=filename,
+        description=desc,
+        data_type_source=source,
     )
 
 

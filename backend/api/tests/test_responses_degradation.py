@@ -131,6 +131,43 @@ def test_pydantic_style_items_are_handled_alongside_dicts():
     assert len(items[2].output) < 20_000
 
 
+def test_a_previewed_output_takes_the_reasoning_behind_its_call_with_it():
+    """Production drops a degraded exchange's reasoning; training must too."""
+    items: list[dict] = [{"role": "user", "content": "Dock these ligands."}]
+    for index in range(10):
+        items.append(
+            {
+                "type": "reasoning",
+                "summary": [],
+                "content": [{"type": "reasoning_text", "text": f"THOUGHT {index} " + "t" * 3000}],
+            }
+        )
+        items.append(_call(index))
+        items.append(_output(index, 4_000))
+
+    degrade_responses_input(items, available_tokens=12_000)
+
+    reasoning = [i for i in items if i.get("type") == "reasoning"]
+    assert len(reasoning) == 10, "reasoning items are emptied, never removed"
+    assert reasoning[0]["content"][0]["text"] == ""
+    assert reasoning[-1]["content"][0]["text"].startswith("THOUGHT 9")
+
+
+def test_repeated_skill_reads_collapse_to_the_newest_copy_like_production():
+    items = [
+        {"role": "user", "content": "go"},
+        {"type": "function_call", "call_id": "a", "name": "load_skill", "arguments": '{"skill_id": "docking"}'},
+        {"type": "function_call_output", "call_id": "a", "output": "BODY v1"},
+        {"type": "function_call", "call_id": "b", "name": "load_skill", "arguments": '{"skill_id": "docking"}'},
+        {"type": "function_call_output", "call_id": "b", "output": "BODY v2"},
+    ]
+
+    degrade_responses_input(items, available_tokens=None)
+
+    assert "omitted" in items[2]["output"] and "skill_id=docking" in items[2]["output"]
+    assert items[4]["output"] == "BODY v2"
+
+
 def test_training_and_production_use_the_same_transforms():
     """Parity is not a claim about intent; it is these two functions."""
     text = "Best affinity -9.5 kcal/mol\n" + "z" * 5_000 + "\nsdf_12345678"

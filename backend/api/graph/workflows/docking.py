@@ -24,7 +24,7 @@ Trigger: "Dock", "binding affinity", "Vina", "how strongly does X bind?"
 import logging
 from typing import Annotated, Any, Literal, Optional
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 
 WORKFLOW_DESCRIPTION = (
     "Run a physics-based molecular docking workflow using AutoDock Vina. "
-    "Obtains the receptor protein structure (from RCSB or OpenFold3), prepares "
+    "Obtains the receptor protein structure (from RCSB or Boltz-2), prepares "
     "the ligand (from PubChem or SMILES), runs Vina docking to compute binding "
     "affinity, visualizes the docked complex, and interprets the results. "
     "Use this when the user asks about docking, binding affinity, or Vina calculations."
@@ -72,7 +72,7 @@ Vina route:
    - If gene name given: search_rcsb with a gene query and NO experimental-method
      filter (cryo-EM is the only method for many targets) -> select a hit with
      is_holo: true -> fetch_and_clean_pdb(pdb_id, keep_ligands=false)
-   - If prediction needed: fetch_protein_sequence -> msa_search -> openfold3 (pass msa_ref for better quality)
+   - If prediction needed: fetch_protein_sequence -> boltz2 -> convert_structure(target_format="pdb")
 2. Get Ligand:
    - If common name: search_pubchem(name="...") -> download_pubchem_sdf(cid=..., name="...")
    - If SMILES: python_execute with aevom.mol_from_smiles(smiles), aevom.embed_mol_3d(mol)
@@ -110,7 +110,7 @@ def build_docking_graph(
     tools: list[Any],
 ) -> Any:
     """Build the docking workflow subgraph."""
-    from api.graph.state_modifier import inject_state_into_prompt
+    from api.graph.workflows import build_workflow_assembler
 
     relevant_names = {
         "search_rcsb",
@@ -132,37 +132,10 @@ def build_docking_graph(
         workflow_tools = tools
 
     llm_with_tools = llm.bind_tools(workflow_tools)
+    assemble = build_workflow_assembler(llm, llm_with_tools, DOCKING_SYSTEM)
 
     async def agent_node(state: DockingState) -> dict:
-        viewer = state.get("viewer_state") or {}
-        storage = state.get("storage_state") or {}
-        selections = state.get("selections") or []
-        findings = state.get("findings") or []
-
-        augmented = inject_state_into_prompt(
-            DOCKING_SYSTEM,
-            viewer,
-            storage,
-            selections,
-            findings=findings,
-            tool_budgets=state.get("tool_budgets") or [],
-            candidates=state.get("candidates") or [],
-            exclusions=state.get("exclusions") or [],
-        )
-
-        messages = list(state["messages"])
-        result_messages = []
-        system_replaced = False
-        for msg in messages:
-            if isinstance(msg, SystemMessage) and not system_replaced:
-                result_messages.append(SystemMessage(content=augmented))
-                system_replaced = True
-            else:
-                result_messages.append(msg)
-        if not system_replaced:
-            result_messages.insert(0, SystemMessage(content=augmented))
-
-        response = await llm_with_tools.ainvoke(result_messages)
+        response = await llm_with_tools.ainvoke(assemble(state))
         return {"messages": [response]}
 
     def should_continue(state: DockingState) -> Literal["tools", "__end__"]:

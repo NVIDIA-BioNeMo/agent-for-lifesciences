@@ -144,6 +144,7 @@ class NIMClient:
         url: str,
         api_key: Optional[str] = None,
         timeout: float = PROBE_TIMEOUT,
+        strict_health: bool = False,
     ):
         """Initialize the probe client.
 
@@ -157,6 +158,7 @@ class NIMClient:
         self.url = url.rstrip("/")
         self.api_key = api_key
         self.timeout = timeout
+        self.strict_health = strict_health
 
     def headers(self) -> dict[str, str]:
         """Request headers, carrying auth only when a key was supplied.
@@ -289,8 +291,12 @@ class NIMClient:
                 return body
             if isinstance(body, dict):
                 status = str(body.get("status", "")).lower()
+                if self.strict_health:
+                    return status == "ready" or (
+                        not status and body.get("object") == "health.response"
+                    )
                 return status in ("", "ready", "ok", "healthy", "success")
-            return True
+            return not self.strict_health
         return False
 
 

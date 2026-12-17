@@ -44,8 +44,12 @@ from typing import Any
 
 from api.storage import (
     ArtifactNotFoundError,
+    DataStorageError,
     InvalidReferenceError,
+    MultiRecordError,
     format_storage_message,
+    retrieve_molecule,
+    sdf_record_smiles,
 )
 
 from .base import ContainerTool, DataIOCategory, ToolResult
@@ -180,7 +184,9 @@ class MoleculeGatesTool(ContainerTool):
                             "description": (
                                 "References to stored SMILES artifacts (e.g. "
                                 "['smiles_abc123']). A multi-line artifact is "
-                                "read as several molecules."
+                                "read as several molecules. An SDF reference "
+                                "gates every record in the file; "
+                                "'sdf_abc123:4' gates just record 4."
                             ),
                             "x-aevom-reference": {"data_type": "smiles"},
                         },
@@ -217,6 +223,49 @@ class MoleculeGatesTool(ContainerTool):
                             ),
                             "additionalProperties": True,
                         },
+                        "forbidden_smarts": {
+                            "type": "array",
+                            "items": {
+                                "oneOf": [
+                                    {"type": "string"},
+                                    {
+                                        "type": "object",
+                                        "properties": {
+                                            "name": {"type": "string"},
+                                            "smarts": {"type": "string"},
+                                        },
+                                        "required": ["smarts"],
+                                    },
+                                ]
+                            },
+                            "description": (
+                                "Substructure SMARTS patterns (or {'name', 'smarts'} "
+                                "objects) that MUST NOT match any passing candidate "
+                                "(e.g. [{'name': 'quinazoline', 'smarts': 'c1ccc2ncncc2c1'}]). "
+                                "Failed hits automatically propagate into [EXCLUSIONS]."
+                            ),
+                        },
+                        "required_smarts": {
+                            "type": "array",
+                            "items": {
+                                "oneOf": [
+                                    {"type": "string"},
+                                    {
+                                        "type": "object",
+                                        "properties": {
+                                            "name": {"type": "string"},
+                                            "smarts": {"type": "string"},
+                                        },
+                                        "required": ["smarts"],
+                                    },
+                                ]
+                            },
+                            "description": (
+                                "Substructure SMARTS patterns (or {'name', 'smarts'} "
+                                "objects) that MUST all match for a candidate to pass "
+                                "(e.g. a required hinge-binding motif or covalent warhead)."
+                            ),
+                        },
                         "description": {
                             "type": "string",
                             "description": (
@@ -230,16 +279,18 @@ class MoleculeGatesTool(ContainerTool):
 
     async def _collect_smiles(
         self, inline: list[str], refs: list[str]
-    ) -> tuple[list[str], dict[str, str], ToolResult | None]:
+    ) -> tuple[list[str], dict[str, str], list[str], ToolResult | None]:
         """Gather the molecules to score from both input forms.
 
         Returns:
-            ``(smiles, origin, error_result)`` where ``origin`` maps each SMILES
-            to the reference it came from. When ``error_result`` is not None the
-            caller returns it unchanged.
+            ``(smiles, origin, skipped, error_result)`` where ``origin`` maps
+            each SMILES to the reference it came from and ``skipped`` describes
+            SDF records that had no readable molecule. When ``error_result`` is
+            not None the caller returns it unchanged.
         """
         smiles: list[str] = []
         origin: dict[str, str] = {}
+        skipped: list[str] = []
 
         def add(entry: str, source: str = "") -> None:
             entry = entry.strip()
@@ -258,12 +309,24 @@ class MoleculeGatesTool(ContainerTool):
             if not isinstance(ref, str) or not ref.strip():
                 continue
             ref = ref.strip()
+            if ref.startswith("sdf_"):
+                # An SDF is read through its record index, so a library of
+                # molecules is gated as a library, each row traced to its record.
+                try:
+                    found, unread = await sdf_record_smiles(self._storage, ref)
+                except (DataStorageError, ValueError) as exc:
+                    return [], {}, [], ToolResult.error(f"Could not read the molecules in '{ref}': {exc}")
+                for entry, source in found:
+                    add(entry, source)
+                skipped.extend(unread)
+                continue
             try:
                 content = await self._storage.retrieve(ref)
             except InvalidReferenceError:
                 return (
                     [],
                     {},
+                    [],
                     ToolResult.error(
                         f"Invalid SMILES reference: '{ref}'. A reference looks "
                         f"like 'smiles_abc12345' and comes from a previous tool "
@@ -274,6 +337,7 @@ class MoleculeGatesTool(ContainerTool):
                 return (
                     [],
                     {},
+                    [],
                     ToolResult.error(
                         f"No SMILES found for reference '{ref}'. Store the "
                         f"molecule first, then pass the reference it returns."
@@ -285,7 +349,7 @@ class MoleculeGatesTool(ContainerTool):
                 # Tolerate the .smi convention of "SMILES<whitespace>name".
                 add(line.split()[0] if line.split() else "", ref)
 
-        return smiles, origin, None
+        return smiles, origin, skipped, None
 
     async def _resolve_reference(
         self, ref: str
@@ -297,7 +361,9 @@ class MoleculeGatesTool(ContainerTool):
                 "resolved. Pass reference_smiles instead."
             )
         try:
-            content = await self._storage.retrieve(ref)
+            content = await retrieve_molecule(self._storage, ref)
+        except MultiRecordError as exc:
+            return "", ToolResult.error(str(exc))
         except InvalidReferenceError:
             return "", ToolResult.error(
                 f"Invalid reference: '{ref}'. A reference looks like "
@@ -336,12 +402,40 @@ class MoleculeGatesTool(ContainerTool):
         reference_smiles = (arguments.get("reference_smiles") or "").strip()
         reference_ref = (arguments.get("reference_ref") or "").strip()
         thresholds = arguments.get("thresholds") or None
+        forbidden_smarts = arguments.get("forbidden_smarts")
+        required_smarts = arguments.get("required_smarts")
         description = arguments.get("description")
 
         if isinstance(inline, str):
             inline = [inline]
         if isinstance(refs, str):
             refs = [refs]
+        for param_name, param_val in (
+            ("forbidden_smarts", forbidden_smarts),
+            ("required_smarts", required_smarts),
+        ):
+            if param_val is not None:
+                if not isinstance(param_val, list):
+                    return ToolResult.invalid_arguments(
+                        f"`{param_name}` must be a list of SMARTS strings or "
+                        "{'name', 'smarts'} objects."
+                    )
+                for idx, item in enumerate(param_val):
+                    if isinstance(item, str):
+                        if not item.strip():
+                            return ToolResult.invalid_arguments(
+                                f"`{param_name}[{idx}]` cannot be empty."
+                            )
+                    elif isinstance(item, dict):
+                        if not str(item.get("smarts") or "").strip():
+                            return ToolResult.invalid_arguments(
+                                f"`{param_name}[{idx}]` must contain a non-empty 'smarts' field."
+                            )
+                    else:
+                        return ToolResult.invalid_arguments(
+                            f"`{param_name}[{idx}]` must be a SMARTS string or "
+                            "{'name', 'smarts'} object."
+                        )
 
         if not inline and not refs:
             return ToolResult.error(
@@ -355,7 +449,7 @@ class MoleculeGatesTool(ContainerTool):
                 "resolved. Pass the SMILES strings inline instead."
             )
 
-        smiles, origin, failure = await self._collect_smiles(inline, refs)
+        smiles, origin, skipped, failure = await self._collect_smiles(inline, refs)
         if failure is not None:
             return failure
 
@@ -363,6 +457,7 @@ class MoleculeGatesTool(ContainerTool):
             return ToolResult.error(
                 "No usable SMILES were found in the inputs. Check that the "
                 "references point at non-empty SMILES artifacts."
+                + (f" {self._describe_invalid(skipped)}" if skipped else "")
             )
 
         if len(smiles) > MAX_MOLECULES:
@@ -401,6 +496,10 @@ class MoleculeGatesTool(ContainerTool):
             payload["reference_smiles"] = reference_smiles
         if thresholds:
             payload["thresholds"] = thresholds
+        if forbidden_smarts:
+            payload["forbidden_smarts"] = forbidden_smarts
+        if required_smarts:
+            payload["required_smarts"] = required_smarts
 
         try:
             response = await self._call_service(
@@ -414,21 +513,22 @@ class MoleculeGatesTool(ContainerTool):
             return ToolResult.error(f"Failed to call the RDKit service: {e}")
 
         if not response.get("success"):
-            return ToolResult.error(
-                "Gate evaluation failed: "
-                + response.get("error", "Unknown error from the RDKit service")
-            )
+            err_msg = response.get("error", "Unknown error from the RDKit service")
+            if "Invalid forbidden_smarts" in err_msg or "Invalid required_smarts" in err_msg:
+                return ToolResult.invalid_arguments(err_msg)
+            return ToolResult.error("Gate evaluation failed: " + err_msg)
 
+        invalid = [*skipped, *(response.get("invalid_smiles") or [])]
         results = response.get("results") or []
         if not results:
             return ToolResult.error(
                 "None of the molecules could be scored. "
-                + self._describe_invalid(response.get("invalid_smiles") or [])
+                + self._describe_invalid(invalid)
             )
 
         return await self._render(
             results=results,
-            invalid=response.get("invalid_smiles") or [],
+            invalid=invalid,
             thresholds=response.get("thresholds") or {},
             unknown=response.get("unknown_thresholds") or [],
             reference_smiles=response.get("reference_smiles") or "",
@@ -620,6 +720,16 @@ class MoleculeGatesTool(ContainerTool):
                     continue
                 for hit in hits:
                     offenders[str(hit)] = offenders.get(str(hit), 0) + 1
+            for gate in result.get("gates") or []:
+                if not isinstance(gate, dict) or gate.get("passed"):
+                    continue
+                gname = gate.get("name")
+                if gname == "forbidden_smarts":
+                    for hit in gate.get("hits") or []:
+                        offenders[str(hit)] = offenders.get(str(hit), 0) + 1
+                elif gname == "required_smarts":
+                    for missing in gate.get("missing") or []:
+                        offenders[str(missing)] = offenders.get(str(missing), 0) + 1
 
         if not offenders:
             return []
@@ -631,7 +741,7 @@ class MoleculeGatesTool(ContainerTool):
             known = {
                 rule.feature: rule.count
                 for rule in derive(await load_candidates())
-                if rule.kind == "alert"
+                if rule.kind in ("alert", "required")
             }
         except Exception:
             logger.debug("Could not read earlier exclusions", exc_info=True)

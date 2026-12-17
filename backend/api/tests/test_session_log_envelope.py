@@ -23,9 +23,13 @@ contradictory session logs in the same prompt.
 """
 
 from api.state.format import (
+    ENVELOPE_FOOTER,
+    ENVELOPE_PREFIX,
     INJECTION_SENTINEL,
+    build_envelope_message,
     format_session_log,
     inject_state_into_prompt,
+    is_envelope_text,
 )
 
 FINDINGS = [
@@ -83,6 +87,33 @@ class TestEnvelopeIntegration:
         )
         assert INJECTION_SENTINEL in prompt
         assert prompt.index(INJECTION_SENTINEL) == len("BASE")
+
+
+class TestStandaloneEnvelope:
+    """The form production and training both send, as the prompt's last message."""
+
+    def test_it_begins_with_the_prefix_both_sides_find_it_by(self):
+        text = build_envelope_message(EMPTY_VIEWER, EMPTY_STORAGE, [], findings=FINDINGS)
+        assert text.startswith(ENVELOPE_PREFIX)
+        assert is_envelope_text(text)
+
+    def test_it_carries_the_same_blocks_as_the_system_prompt_form(self):
+        text = build_envelope_message(EMPTY_VIEWER, EMPTY_STORAGE, [], findings=FINDINGS)
+        prompt = inject_state_into_prompt("BASE", EMPTY_VIEWER, EMPTY_STORAGE, [], findings=FINDINGS)
+        assert text == f"{_strip_base(prompt)}\n{ENVELOPE_FOOTER}"
+
+    def test_it_says_it_is_not_from_the_user(self):
+        text = build_envelope_message(EMPTY_VIEWER, EMPTY_STORAGE, [])
+        assert text.endswith(ENVELOPE_FOOTER)
+        assert "not a message from the user" in text
+
+    def test_ordinary_text_is_not_mistaken_for_an_envelope(self):
+        assert not is_envelope_text("Please dock [VIEWER STATE: x] for me")
+        assert not is_envelope_text(None)
+
+
+def _strip_base(prompt: str) -> str:
+    return prompt[len("BASE\n\n"):]
 
 
 class TestStripAndReinject:

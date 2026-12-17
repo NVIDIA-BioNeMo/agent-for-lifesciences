@@ -40,7 +40,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from api.graph.state import AevomState, refresh_state_from_backends
-from api.telemetry import IterationSpanContext, set_current_iteration_span
+from api.graph.tracing import use_node_force_respond, use_node_iteration
 
 logger = logging.getLogger(__name__)
 
@@ -52,47 +52,6 @@ MAX_ITERATIONS = 50
 # partway to the cap instead of stopping cleanly through force_respond.
 NODES_PER_ITERATION = 4
 GRAPH_RECURSION_LIMIT = MAX_ITERATIONS * NODES_PER_ITERATION + 20
-
-# LangGraph isolates ContextVars per node (each node runs in a copied context).
-# ContextVar changes in agent_node don't propagate to tool_node. We use a plain
-# dict keyed by request_id to share the active iteration span across nodes.
-_active_iter_spans: dict[str, tuple[IterationSpanContext, int]] = {}
-
-
-def _rotate_iteration_span(request_id: str) -> None:
-    """Close the previous iteration span and open a new one.
-
-    Called at the start of each ``agent_node`` invocation so the LLM span
-    and subsequent tool spans nest under the correct iteration.
-    """
-    prev = _active_iter_spans.get(request_id)
-    if prev:
-        prev[0].__exit__(None, None, None)
-
-    counter = (prev[1] if prev else 0) + 1
-    ctx = IterationSpanContext(counter)
-    ctx.__enter__()
-    _active_iter_spans[request_id] = (ctx, counter)
-
-
-def restore_iteration_span(request_id: str) -> None:
-    """Restore ``_current_iteration_span`` ContextVar in the current node.
-
-    LangGraph copies ContextVars per node, so changes from ``agent_node``
-    don't persist to ``tool_node``.  Call this at the start of any node
-    that needs the iteration span to be active.
-    """
-    entry = _active_iter_spans.get(request_id)
-    if entry:
-        set_current_iteration_span(entry[0].span)
-
-
-def reset_iteration_tracking(request_id: str) -> None:
-    """Close the active iteration span and clean up. Call at end of request."""
-    entry = _active_iter_spans.pop(request_id, None)
-    if entry:
-        entry[0].__exit__(None, None, None)
-    set_current_iteration_span(None)
 
 
 def _should_continue(state: AevomState) -> Literal["tools", "force_respond", "__end__"]:
@@ -123,17 +82,6 @@ async def _await_pending_ops_node(state: AevomState) -> dict:
     matching on the ToolMessage ``id``.
     """
     from api.graph.tools import drain_pending_ops, get_and_clear_pending_structure_queries
-    from api.selections.registry import get_selection_by_query_id
-    from api.selections.format import (
-        format_selection_success,
-        format_selection_empty_with_hints,
-        format_selection_timeout,
-        format_selection_no_data,
-        format_selection_query_error,
-        is_molql_error_summary,
-    )
-    from api.redis import get_redis
-    from langchain_core.messages import ToolMessage
 
     unacked = await drain_pending_ops(timeout=10.0)
     if unacked:
@@ -142,6 +90,17 @@ async def _await_pending_ops_node(state: AevomState) -> dict:
     pending_sqs = get_and_clear_pending_structure_queries()
     if not pending_sqs:
         return {}
+
+    from api.redis import get_redis
+    from api.selections.format import (
+        format_selection_empty_with_hints,
+        format_selection_no_data,
+        format_selection_query_error,
+        format_selection_success,
+        format_selection_timeout,
+        is_molql_error_summary,
+    )
+    from api.selections.registry import get_selection_by_query_id
 
     redis_client = get_redis()
     replacements: list[ToolMessage] = []
@@ -225,6 +184,71 @@ _FORCE_RESPOND_NUDGE = (
     "based on all the work and results you have gathered so far."
 )
 
+_REASONING_TRUNCATION_NUDGE = (
+    "Your previous turn exhausted the output token limit inside reasoning without "
+    "emitting any tool call or visible answer. Keep your thinking brief (<300 words) "
+    "and immediately either emit your next tool call(s) or write a clear response to "
+    "the user summarizing your findings so far."
+)
+
+_TRUNCATED_PREAMBLE_NUDGE = (
+    "Your previous response hit the output token limit (finish_reason=length) after "
+    "only a short preamble — any tool call being generated was truncated and dropped "
+    "by the server. Do NOT pass giant inline arrays (such as large SMILES lists) in "
+    "tool arguments; use stored references and batch parameters (e.g. library_ref "
+    "with offset/max_compounds, or aevom.store_csv) instead. Keep your thinking brief "
+    "(<300 words) and immediately emit your next tool call(s) or write a complete "
+    "response to the user."
+)
+
+_FORCE_SUMMARY_AFTER_TRUNCATION_NUDGE = (
+    "Do not call any tools and keep internal thinking minimal (<150 words). "
+    "Write a concise, clear response directly to the user summarizing all results, "
+    "artifacts, and remaining steps gathered so far."
+)
+
+FALLBACK_TRUNCATION_RESPONSE = (
+    "I hit the output token limit while reasoning through this step before producing "
+    "a visible reply. All intermediate artifacts generated so far are saved in this "
+    "session — reply 'continue' (or ask to summarize current results) to proceed."
+)
+
+_LENGTH_FINISH_REASONS = frozenset({"length", "max_tokens", "model_length"})
+
+# Maximum visible text length (in chars) for which a ``finish_reason == "length"``
+# reply with no tool calls is treated as an aborted preamble ahead of a dropped
+# tool call rather than a long final answer cut off near the end.
+_TRUNCATED_PREAMBLE_MAX_CHARS = 1200
+
+
+def is_empty_truncated_or_reasoning_only(msg: Any) -> bool:
+    """True when an ``AIMessage`` failed to complete its step and needs recovery.
+
+    Covers two failure modes when no tool calls were emitted:
+    1. Empty visible content after ``finish_reason == 'length'`` or
+       reasoning-only output (model spent the output budget inside thinking).
+    2. Short preamble text (``<= _TRUNCATED_PREAMBLE_MAX_CHARS``) followed by
+       ``finish_reason in ('length', 'max_tokens', 'model_length')`` — happens
+       when a model writes a brief status sentence (e.g. ``"I'll start with
+       batch 2:"``) and then exhausts ``max_tokens`` inside a server-buffered
+       tool call that gets dropped before closing.
+    """
+    if not isinstance(msg, AIMessage):
+        return False
+    if msg.tool_calls:
+        return False
+    finish_reason = str(
+        (getattr(msg, "response_metadata", None) or {}).get("finish_reason") or ""
+    ).strip().lower()
+    stripped = str(msg.content or "").strip()
+    if stripped:
+        return (
+            finish_reason in _LENGTH_FINISH_REASONS
+            and len(stripped) <= _TRUNCATED_PREAMBLE_MAX_CHARS
+        )
+    has_reasoning = bool((getattr(msg, "additional_kwargs", None) or {}).get("reasoning"))
+    return finish_reason in _LENGTH_FINISH_REASONS or has_reasoning
+
 
 def workflows_enabled() -> bool:
     """Whether the workflow subgraph meta-tools are exposed.
@@ -262,6 +286,14 @@ def build_agent_graph(
         Compiled LangGraph graph ready for ``.ainvoke()`` or ``.astream_events()``.
     """
     from api.context import build_context_assembler
+    from api.context.assembler import insert_before_envelope
+    from api.context.compaction import make_summarizer, maybe_compact
+    from api.skills.session_store import get_skill_session_store
+    from api.tools.packs import (
+        GATED_PACK_TOOL_NAMES,
+        select_active_tools,
+        tools_for_invoked_tool,
+    )
 
     if include_workflows is None:
         include_workflows = workflows_enabled()
@@ -273,50 +305,202 @@ def build_agent_graph(
         workflow_tools = build_workflow_tools(llm, tools)
         all_tools.extend(workflow_tools)
 
-    # Bind all tools to the LLM so they're included in every call
-    llm_with_tools = llm.bind_tools(all_tools)
+    # Cache bound LLM + schema lists keyed by active tool names so each unique
+    # capability-pack combination is bound once and reuses identical ordering.
+    bound_cache: dict[frozenset[str], tuple[Any, Optional[list[dict]]]] = {}
+
+    def _get_bound_llm(active_list: list[Any]) -> tuple[Any, Optional[list[dict]]]:
+        key = frozenset(getattr(t, "name", str(i)) for i, t in enumerate(active_list))
+        cached = bound_cache.get(key)
+        if cached is not None:
+            return cached
+        bound = llm.bind_tools(active_list)
+        schemas = (getattr(bound, "kwargs", None) or {}).get("tools")
+        bound_cache[key] = (bound, schemas)
+        return bound, schemas
+
+    # Pre-bind the default Turn-1 toolset (Core + any un-gated tools) at compile
+    # time so compile-time callers see the initial binding immediately.
+    default_tools = select_active_tools(all_tools)
+    _, default_schemas = _get_bound_llm(default_tools)
 
     # The bound schemas go out with every call, so the assembler has to charge
     # the budget for them the same way it charges for the system prompt.
-    bound_schemas = (getattr(llm_with_tools, "kwargs", None) or {}).get("tools")
     state_modifier = build_context_assembler(
         system_prompt,
         config=getattr(llm, "client", None) and llm.client.config,
-        tool_schemas=bound_schemas,
+        tool_schemas=default_schemas,
     )
+    client = getattr(llm, "client", None)
+    summarize = make_summarizer(client)
+    summary_model_id = getattr(getattr(client, "config", None), "id", None)
 
-    async def agent_node(state: AevomState) -> dict:
-        """Call the LLM with state-modified messages and bound tools."""
-        from api.telemetry import get_token_accumulator
+    async def compact_if_needed(state: AevomState) -> Optional[dict]:
+        """Fold the oldest context into a summary if the prompt crossed the mark.
 
-        _rotate_iteration_span(state["request_id"])
-        modified_messages = state_modifier(state)
+        Returns the new ``compaction`` state, or None when nothing changed.
+        """
+        from api.conversations import get_recorder
 
-        acc = get_token_accumulator()
-        before_in = acc.input_tokens if acc else 0
-        before_out = acc.output_tokens if acc else 0
+        result = await maybe_compact(
+            state_modifier.assembler,
+            state,
+            summarize,
+            recorder=get_recorder(),
+            model_id=summary_model_id,
+        )
+        return result.state if result is not None else None
 
-        response = await llm_with_tools.ainvoke(modified_messages)
+    async def agent_node(
+        state: AevomState, config: Optional[RunnableConfig] = None
+    ) -> dict:
+        """Call the LLM with state-modified messages and active capability-pack tools."""
+        from api.telemetry import get_current_chat_span, get_token_accumulator
 
-        update: dict = {"messages": [response], "iteration_count": 1}
-        if acc:
-            delta_in = acc.input_tokens - before_in
-            delta_out = acc.output_tokens - before_out
-            if delta_in or delta_out:
-                update["total_episode_input_tokens"] = delta_in
-                update["total_episode_output_tokens"] = delta_out
-        return update
+        with use_node_iteration(config, rotate=True):
+            session_id = state.get("session_id")
+            session_activated = await get_skill_session_store().get_activated_tools(
+                session_id
+            )
+            active_tools_for_turn = select_active_tools(
+                all_tools, state, extra_active_names=session_activated
+            )
+            llm_with_tools, bound_schemas = _get_bound_llm(active_tools_for_turn)
+            state_modifier.assembler.set_tool_schemas(bound_schemas)
+
+            compaction = await compact_if_needed(state)
+            if compaction is not None:
+                # Clear stale pre-compaction calibration anchor so subsequent
+                # iterations re-anchor against the post-compaction prompt.
+                state = {**state, "compaction": compaction, "usage_anchor": {}}
+                if session_id:
+                    from api.context.coordinator import clear_session_usage_anchor
+
+                    clear_session_usage_anchor(session_id, model_id=summary_model_id)
+            modified_messages = state_modifier(state)
+
+            acc = get_token_accumulator()
+            before_in = acc.input_tokens if acc else 0
+            before_out = acc.output_tokens if acc else 0
+
+            response = await llm_with_tools.ainvoke(modified_messages)
+            first_call_prompt_tokens = (acc.input_tokens - before_in) if acc else 0
+            report = state_modifier.assembler.last_report
+            heuristic_non_tool = (
+                report.system_tokens
+                + report.summary_tokens
+                + report.envelope_tokens
+                + report.estimated_tokens
+            )
+
+            if is_empty_truncated_or_reasoning_only(response):
+                finish_reason = (response.response_metadata or {}).get("finish_reason")
+                reasoning_len = len((response.additional_kwargs or {}).get("reasoning") or "")
+                had_preamble = bool(str(response.content or "").strip())
+                logger.warning(
+                    "[agent_node] Incomplete/truncated response (finish_reason=%s, "
+                    "content_chars=%d, reasoning_chars=%d); retrying with concise nudge",
+                    finish_reason,
+                    len(str(response.content or "")),
+                    reasoning_len,
+                )
+                chat_span = get_current_chat_span()
+                if chat_span:
+                    chat_span.set_attribute("chat.reasoning_truncation_recovered", True)
+
+                at_cap = (state.get("iteration_count", 0) + 1) >= max_iterations
+                retry_nudge = (
+                    _FORCE_SUMMARY_AFTER_TRUNCATION_NUDGE
+                    if at_cap
+                    else (
+                        _TRUNCATED_PREAMBLE_NUDGE
+                        if had_preamble
+                        else _REASONING_TRUNCATION_NUDGE
+                    )
+                )
+                retry_target = llm if at_cap else llm_with_tools
+                retry_messages = insert_before_envelope(
+                    modified_messages, [HumanMessage(content=retry_nudge)]
+                )
+                response = await retry_target.ainvoke(retry_messages)
+
+                if is_empty_truncated_or_reasoning_only(response) and not at_cap:
+                    logger.warning(
+                        "[agent_node] Second truncated/empty response; forcing tool-less summary"
+                    )
+                    summary_messages = insert_before_envelope(
+                        modified_messages,
+                        [HumanMessage(content=_FORCE_SUMMARY_AFTER_TRUNCATION_NUDGE)],
+                    )
+                    response = await llm.ainvoke(summary_messages)
+
+                if (not response.tool_calls and not str(response.content or "").strip()) or (
+                    is_empty_truncated_or_reasoning_only(response)
+                ):
+                    logger.error(
+                        "[agent_node] Model failed to emit complete content after truncation recovery; "
+                        "attaching deterministic fallback message"
+                    )
+                    response = AIMessage(
+                        content=FALLBACK_TRUNCATION_RESPONSE,
+                        additional_kwargs=dict(response.additional_kwargs or {}),
+                        response_metadata=dict(response.response_metadata or {}),
+                    )
+
+            update: dict = {"messages": [response], "iteration_count": 1}
+            if compaction is not None:
+                update["compaction"] = compaction
+                update["usage_anchor"] = {}
+            if first_call_prompt_tokens > 0 and heuristic_non_tool > 0:
+                anchor = {
+                    "prompt_tokens": int(first_call_prompt_tokens),
+                    "heuristic_tokens": int(heuristic_non_tool),
+                    "tool_tokens": int(report.tool_tokens),
+                }
+                update["usage_anchor"] = anchor
+                if session_id:
+                    from api.context.coordinator import record_session_usage_anchor
+
+                    record_session_usage_anchor(
+                        session_id,
+                        first_call_prompt_tokens,
+                        heuristic_non_tool,
+                        tool_tokens=int(report.tool_tokens),
+                        model_id=summary_model_id,
+                    )
+            if acc:
+                delta_in = acc.input_tokens - before_in
+                delta_out = acc.output_tokens - before_out
+                if delta_in or delta_out:
+                    update["total_episode_input_tokens"] = delta_in
+                    update["total_episode_output_tokens"] = delta_out
+            return update
 
     _raw_tool_node = ToolNode(all_tools)
 
     async def tool_node(
         state: AevomState, config: Optional[RunnableConfig] = None
     ) -> dict:
-        """Execute tools with the iteration span restored."""
-        restore_iteration_span(state["request_id"])
-        return await _raw_tool_node.ainvoke(state, config=config)
+        """Execute tools (from full registry) and persist any newly used packs."""
+        with use_node_iteration(config, rotate=False):
+            session_id = state.get("session_id")
+            if session_id and state.get("messages"):
+                last = state["messages"][-1]
+                if isinstance(last, AIMessage) and last.tool_calls:
+                    direct_unlocks: set[str] = set()
+                    for tc in last.tool_calls:
+                        tc_name = tc.get("name", "") if isinstance(tc, dict) else ""
+                        if tc_name in GATED_PACK_TOOL_NAMES:
+                            direct_unlocks.update(tools_for_invoked_tool(tc_name))
+                    if direct_unlocks:
+                        await get_skill_session_store().activate_tools_for_session(
+                            session_id, direct_unlocks
+                        )
+            return await _raw_tool_node.ainvoke(state, config=config)
 
-    async def force_respond_node(state: AevomState) -> dict:
+    async def force_respond_node(
+        state: AevomState, config: Optional[RunnableConfig] = None
+    ) -> dict:
         """Gracefully end the loop when the iteration limit is reached.
 
         Stubs out pending tool calls, instructs the LLM to summarise
@@ -324,24 +508,62 @@ def build_agent_graph(
         """
         from api.telemetry import get_current_chat_span
 
-        last_msg = state["messages"][-1]
-        stub_messages = [
-            ToolMessage(
-                content="[Skipped \u2014 iteration limit reached]",
-                tool_call_id=tc["id"],
+        with use_node_force_respond(config):
+            last_msg = state["messages"][-1]
+            stub_messages = [
+                ToolMessage(
+                    content="[Skipped \u2014 iteration limit reached]",
+                    tool_call_id=tc["id"],
+                )
+                for tc in last_msg.tool_calls
+            ]
+            nudge = HumanMessage(content=_FORCE_RESPOND_NUDGE)
+
+            # Fifty iterations is exactly the turn most likely to be over budget.
+            compaction = await compact_if_needed(state)
+            if compaction is not None:
+                state = {**state, "compaction": compaction}
+            modified = insert_before_envelope(
+                state_modifier(state), [*stub_messages, nudge]
             )
-            for tc in last_msg.tool_calls
-        ]
-        nudge = HumanMessage(content=_FORCE_RESPOND_NUDGE)
+            response = await llm.ainvoke(modified)
+            if is_empty_truncated_or_reasoning_only(response):
+                logger.warning(
+                    "[force_respond_node] Empty visible response after iteration limit; retrying concise summary"
+                )
+                retry_modified = insert_before_envelope(
+                    state_modifier(state),
+                    [*stub_messages, HumanMessage(content=_FORCE_SUMMARY_AFTER_TRUNCATION_NUDGE)],
+                )
+                response = await llm.ainvoke(retry_modified)
+            if not str(response.content or "").strip():
+                response = AIMessage(
+                    content=FALLBACK_TRUNCATION_RESPONSE,
+                    additional_kwargs=dict(response.additional_kwargs or {}),
+                    response_metadata=dict(response.response_metadata or {}),
+                )
 
-        modified = state_modifier(state) + stub_messages + [nudge]
-        response = await llm.ainvoke(modified)
+            chat_span = get_current_chat_span()
+            if chat_span:
+                chat_span.set_attribute("chat.hit_iteration_limit", True)
 
-        chat_span = get_current_chat_span()
-        if chat_span:
-            chat_span.set_attribute("chat.hit_iteration_limit", True)
+            update: dict = {"messages": stub_messages + [nudge, response]}
+            if compaction is not None:
+                update["compaction"] = compaction
+            return update
 
-        return {"messages": stub_messages + [nudge, response]}
+    def _route_after_agent(
+        state: AevomState,
+    ) -> Literal["tools", "force_respond", "__end__"]:
+        messages = state["messages"]
+        if not messages:
+            return "__end__"
+        last = messages[-1]
+        if isinstance(last, AIMessage) and last.tool_calls:
+            if state.get("iteration_count", 0) >= max_iterations:
+                return "force_respond"
+            return "tools"
+        return "__end__"
 
     # Build the graph
     graph = StateGraph(AevomState)
@@ -353,7 +575,7 @@ def build_agent_graph(
     graph.add_node("force_respond", force_respond_node)
 
     graph.add_edge(START, "agent")
-    graph.add_conditional_edges("agent", _should_continue)
+    graph.add_conditional_edges("agent", _route_after_agent)
     graph.add_edge("tools", "await_pending_ops")
     graph.add_edge("await_pending_ops", "refresh_state")
     graph.add_edge("refresh_state", "agent")

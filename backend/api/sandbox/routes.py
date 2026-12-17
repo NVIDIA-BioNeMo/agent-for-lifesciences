@@ -25,13 +25,21 @@ Endpoints:
 - POST /api/sandbox/selection - Build a residue selection from a structure ref
 - POST /api/sandbox/probe-grid - Compute a probe energy grid, return a reference
 - POST /api/sandbox/constrained-pose - Verify candidates against posed fragments
+- POST /api/sandbox/crystal-ligand - Prepare a ligand residue as an MD-ready SDF
+- POST /api/sandbox/pubchem/search - Search PubChem by compound name
+- POST /api/sandbox/pubchem/properties - Fetch PubChem properties by CID
+- POST /api/sandbox/pubchem/sdf - Download PubChem 3D/2D SDF into session storage
+- POST /api/sandbox/rcsb/ccd - Resolve RCSB CCD code for a molecule name
 """
 
+import asyncio
 import base64
 import binascii
 import logging
-from typing import Annotated, Any, Optional
+from typing import Annotated, Any, AsyncGenerator, Callable, Optional
 
+import httpx
+import pubchempy as pcp
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -44,6 +52,7 @@ from api.storage import (
     scoped_storage,
 )
 from api.storage.datatypes import content_type_for
+from api.storage.http import stream_artifact
 
 from .session import (
     get_session_manager,
@@ -235,13 +244,38 @@ class VisualizeResponse(BaseModel):
 
 router = APIRouter(prefix="/api/sandbox", tags=["sandbox"])
 
+# Optional non-DB storage resolver used by the NeMo-Gym training resource server
+# so it can mount this exact router over per-episode in-memory storage instead
+# of maintaining a cloned copy of /api/sandbox/*. None in production (uses
+# PostgreSQL via get_async_session + scoped_storage).
+_storage_resolver: Optional[Callable[[str], Optional[SessionScopedStorage]]] = None
+
+
+def set_sandbox_storage_resolver(
+    resolver: Optional[Callable[[str], Optional[SessionScopedStorage]]],
+) -> None:
+    """Register or clear a custom ``client_session_id -> SessionScopedStorage`` resolver."""
+    global _storage_resolver
+    _storage_resolver = resolver
+
+
+async def get_sandbox_db_session() -> AsyncGenerator[Optional[AsyncSession], None]:
+    """Yield an AsyncSession in production, or None when an in-memory resolver is active."""
+    if _storage_resolver is not None:
+        yield None
+        return
+    async for session in get_async_session():
+        yield session
+
 
 def get_content_type(data_type: str) -> str:
     """Get appropriate content type for a data type."""
     return content_type_for(data_type)
 
 
-def _client_storage(session: AsyncSession, sandbox_session: Any) -> SessionScopedStorage:
+def _client_storage(
+    session: Optional[AsyncSession], sandbox_session: Any
+) -> SessionScopedStorage:
     """Storage confined to the chat session the sandbox token was issued for.
 
     ``allowed_refs`` says which references sandbox code may name; this makes
@@ -253,20 +287,32 @@ def _client_storage(session: AsyncSession, sandbox_session: Any) -> SessionScope
         raise HTTPException(
             status_code=403, detail="Sandbox session is not bound to a client session"
         )
-    return scoped_storage(session, client_session_id)
+    if _storage_resolver is not None:
+        resolved = _storage_resolver(client_session_id)
+        if resolved is None:
+            raise HTTPException(
+                status_code=401, detail=f"Session not found: {client_session_id}"
+            )
+        return resolved
+    return scoped_storage(session, client_session_id)  # type: ignore[arg-type]
 
 
 @router.get("/data/{reference}")
 async def get_sandbox_data(
     reference: str,
     x_sandbox_session: Annotated[str, Header()],
-    session: AsyncSession = Depends(get_async_session),
+    session: Optional[AsyncSession] = Depends(get_sandbox_db_session),
+    range_header: Annotated[Optional[str], Header(alias="Range")] = None,
 ) -> Response:
     """Retrieve stored data for sandbox execution.
 
     This endpoint is called by the pyexec aevom client to load
     data artifacts by reference. Access is controlled by sandbox
     session tokens that specify which references are allowed.
+
+    The bytes are streamed, and a single ``Range`` is honoured, so sandbox
+    code can read a trajectory far larger than memory in pieces. The path is
+    unchanged, so the OpenShell policy's ``GET /api/sandbox/data/**`` covers it.
     """
     manager = get_session_manager()
 
@@ -288,14 +334,20 @@ async def get_sandbox_data(
     storage = _client_storage(session, sandbox_session)
 
     try:
-        content, metadata = await storage.retrieve_with_metadata(reference)
+        response = await stream_artifact(
+            storage,
+            reference,
+            range_header,
+            extra_headers={"X-Data-Type": storage.get_data_type(reference), "X-Reference": reference},
+        )
     except InvalidReferenceError:
         logger.warning(f"Sandbox requested invalid ref format: {reference}")
         raise HTTPException(
             status_code=400,
             detail=(
                 f"Invalid reference format: '{reference}'. "
-                "References use the format 'type_id' (e.g., 'pdb_abc12345', 'sdf_abc12345'). "
+                "References use the format 'type_id' (e.g., 'pdb_abc12345', 'sdf_abc12345'), "
+                "and 'sdf_abc12345:3' names record 3 of a multi-record SDF. "
                 "Use fetch_and_clean_pdb or fetch_protein_sequence to obtain valid references."
             ),
         )
@@ -303,23 +355,11 @@ async def get_sandbox_data(
         logger.warning(f"Sandbox requested non-existent ref: {reference}")
         raise HTTPException(status_code=404, detail=f"Reference not found: {reference}")
 
-    # Determine content type from reference prefix
-    data_type = storage.get_data_type(reference)
-    content_type = get_content_type(data_type)
-
     logger.info(
-        f"Sandbox session {x_sandbox_session[:8]}... retrieved {reference} "
-        f"({len(content)} bytes, type: {data_type})"
+        f"Sandbox session {x_sandbox_session[:8]}... streaming {reference} "
+        f"({response.headers.get('Content-Length')} bytes, range: {range_header or 'all'})"
     )
-
-    return Response(
-        content=content,
-        media_type=content_type,
-        headers={
-            "X-Data-Type": data_type,
-            "X-Reference": reference,
-        },
-    )
+    return response
 
 
 @router.get("/health")
@@ -336,7 +376,7 @@ async def sandbox_health():
 async def store_sandbox_data(
     request: StoreRequest,
     x_sandbox_session: Annotated[str, Header()],
-    session: AsyncSession = Depends(get_async_session),
+    session: Optional[AsyncSession] = Depends(get_sandbox_db_session),
 ) -> StoreResponse:
     """Store data from sandbox execution.
 
@@ -462,7 +502,7 @@ def _redis_or_none() -> Optional[Any]:
 async def sandbox_store_selection(
     request: SelectionSandboxRequest,
     x_sandbox_session: Annotated[str, Header()],
-    session: AsyncSession = Depends(get_async_session),
+    session: Optional[AsyncSession] = Depends(get_sandbox_db_session),
 ) -> SelectionSandboxResponse:
     """Build a residue selection from a stored structure on behalf of sandbox code.
 
@@ -541,7 +581,7 @@ async def sandbox_store_selection(
         scope="atom" if found.atom_level else "residue",
         name=request.name,
         parent=request.parent,
-        commit=session.commit,
+        commit=session.commit if session is not None else getattr(storage, "commit", None),
     )
     await manager.add_allowed_ref(x_sandbox_session, stored["reference"])
     return SelectionSandboxResponse(
@@ -557,7 +597,7 @@ async def sandbox_store_selection(
 async def sandbox_probe_grid(
     request: ProbeGridSandboxRequest,
     x_sandbox_session: Annotated[str, Header()],
-    session: AsyncSession = Depends(get_async_session),
+    session: Optional[AsyncSession] = Depends(get_sandbox_db_session),
 ) -> ProbeGridSandboxResponse:
     """Compute a probe interaction-energy grid on behalf of sandbox code.
 
@@ -687,7 +727,7 @@ async def sandbox_probe_grid(
 async def sandbox_constrained_pose(
     request: ConstrainedPoseSandboxRequest,
     x_sandbox_session: Annotated[str, Header()],
-    session: AsyncSession = Depends(get_async_session),
+    session: Optional[AsyncSession] = Depends(get_sandbox_db_session),
 ) -> ConstrainedPoseSandboxResponse:
     """Verify candidate molecules against posed fragments for sandbox code.
 
@@ -805,6 +845,377 @@ async def sandbox_constrained_pose(
         pocket_atoms=service_response.get("pocket_atoms"),
         thresholds=service_response.get("thresholds"),
     )
+
+
+class CrystalLigandSandboxRequest(BaseModel):
+    """Request model for preparing a crystal ligand on behalf of sandbox code."""
+
+    structure_ref: str = Field(..., description="PDB reference holding the ligand")
+    resname: str = Field(..., min_length=1, max_length=3)
+    chain: Optional[str] = Field(default=None, min_length=1, max_length=1)
+    resnum: Optional[int] = None
+    altloc: Optional[str] = Field(default=None, min_length=1, max_length=1)
+    template_ref: Optional[str] = Field(default=None, description="sdf_ or smiles_ reference of the compound")
+    expected_charge: Optional[int] = Field(default=None, ge=-8, le=8)
+
+
+class CrystalLigandSandboxResponse(BaseModel):
+    """The prepared ligand's references and report, or the status saying what is missing."""
+
+    success: bool
+    status: Optional[str] = None
+    error: Optional[str] = None
+    details: Optional[dict[str, Any]] = None
+    report: Optional[dict[str, Any]] = None
+
+
+@router.post("/crystal-ligand", response_model=CrystalLigandSandboxResponse)
+async def sandbox_crystal_ligand(
+    request: CrystalLigandSandboxRequest,
+    x_sandbox_session: Annotated[str, Header()],
+    session: Optional[AsyncSession] = Depends(get_sandbox_db_session),
+) -> CrystalLigandSandboxResponse:
+    """Prepare a ligand residue as an MD-ready SDF for sandbox code.
+
+    The same preparation and storage the ``prepare_crystal_ligand`` tool does, so
+    code that inspects a structure can get the ligand's chemistry from RDKit --
+    and an ``sdf_ref`` for md_equilibrate -- instead of reading the PDB with
+    ``MolFromPDBBlock(sanitize=True)``, which saturates every ring. The SDF itself
+    stays in storage; the code gets references and the report.
+    """
+    manager = get_session_manager()
+    references = [request.structure_ref] + ([request.template_ref] if request.template_ref else [])
+    try:
+        for reference in references:
+            sandbox_session = await manager.validate_access(x_sandbox_session, reference)
+    except SessionNotFoundError as e:
+        raise HTTPException(status_code=401, detail=str(e))
+    except ReferenceNotAllowedError as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except SandboxSessionError as e:
+        raise HTTPException(status_code=429, detail=str(e))
+
+    from api.tools.crystal_ligand import PrepareCrystalLigandTool
+
+    tool = PrepareCrystalLigandTool()
+    tool._storage = _client_storage(session, sandbox_session)
+    try:
+        response = await tool.prepare(
+            request.structure_ref, request.resname, chain=request.chain, resnum=request.resnum,
+            altloc=request.altloc, template_ref=request.template_ref, expected_charge=request.expected_charge,
+            session_id=sandbox_session.client_session_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except RuntimeError as exc:
+        return CrystalLigandSandboxResponse(success=False, status="service_error", error=str(exc))
+
+    if not response.get("success"):
+        return CrystalLigandSandboxResponse(success=False, status=response.get("status"),
+                                            error=response.get("error"), details=response.get("details"))
+    for reference in (response["sdf_ref"], response["smiles_ref"]):
+        # Without this the sandbox could not load back the molecule it just made.
+        await manager.add_allowed_ref(x_sandbox_session, reference)
+    report = {key: value for key, value in response.items() if key not in ("sdf", "success", "error")}
+    return CrystalLigandSandboxResponse(success=True, status="ok", report=report)
+
+
+# =============================================================================
+# Backend-Proxied External Lookups (Zero Sandbox Internet Egress)
+# =============================================================================
+
+
+class PubChemSearchSandboxRequest(BaseModel):
+    """Request model for backend-proxied PubChem compound search."""
+
+    name: str = Field(..., min_length=1, max_length=300)
+
+
+class PubChemSearchSandboxResponse(BaseModel):
+    """Response model for backend-proxied PubChem compound search."""
+
+    found: bool
+    compound: Optional[dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+class PubChemPropertiesSandboxRequest(BaseModel):
+    """Request model for backend-proxied PubChem property lookup."""
+
+    cid: int = Field(..., gt=0)
+
+
+class PubChemPropertiesSandboxResponse(BaseModel):
+    """Response model for backend-proxied PubChem property lookup."""
+
+    found: bool
+    properties: Optional[dict[str, Any]] = None
+    error: Optional[str] = None
+
+
+class PubChemSdfSandboxRequest(BaseModel):
+    """Request model for backend-proxied PubChem SDF download into session storage."""
+
+    cid: int = Field(..., gt=0)
+    name: Optional[str] = Field(default=None, max_length=200)
+
+
+class RcsbCcdSandboxRequest(BaseModel):
+    """Request model for backend-proxied RCSB CCD code lookup."""
+
+    molecule_name: str = Field(..., min_length=1, max_length=300)
+
+
+class RcsbCcdSandboxResponse(BaseModel):
+    """Response model for backend-proxied RCSB CCD code lookup."""
+
+    found: bool
+    ccd_code: Optional[str] = None
+    error: Optional[str] = None
+
+
+async def _require_sandbox_session(
+    manager: SandboxSessionManager,
+    token: str,
+) -> Any:
+    """Validate sandbox session token and enforce per-session access rate limits."""
+    try:
+        sandbox_session = await manager.get_session(token)
+    except SessionNotFoundError as exc:
+        logger.warning(f"Sandbox external proxy request with invalid session: {exc}")
+        raise HTTPException(status_code=401, detail=str(exc))
+
+    if not sandbox_session.can_access():
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Session {token[:8]}... exceeded max access limit "
+                f"({sandbox_session.max_accesses})"
+            ),
+        )
+    sandbox_session.record_access()
+    await manager._save_session(sandbox_session)
+    return sandbox_session
+
+
+@router.post("/pubchem/search", response_model=PubChemSearchSandboxResponse)
+async def sandbox_pubchem_search(
+    request: PubChemSearchSandboxRequest,
+    x_sandbox_session: Annotated[str, Header()],
+) -> PubChemSearchSandboxResponse:
+    """Search PubChem by compound name on behalf of zero-egress sandbox code."""
+    manager = get_session_manager()
+    await _require_sandbox_session(manager, x_sandbox_session)
+
+    name = request.name.strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Molecule name cannot be empty")
+
+    try:
+        compounds = await asyncio.to_thread(pcp.get_compounds, name, "name")
+        if not compounds:
+            return PubChemSearchSandboxResponse(found=False)
+
+        compound = compounds[0]
+        smiles_value = getattr(compound, "smiles", None) or compound.isomeric_smiles
+        return PubChemSearchSandboxResponse(
+            found=True,
+            compound={
+                "cid": compound.cid,
+                "name": compound.iupac_name or name,
+                "isomeric_smiles": smiles_value,
+                "inchi": compound.inchi,
+                "inchi_key": compound.inchikey,
+            },
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(f"Sandbox PubChem search failed for '{name}'")
+        return PubChemSearchSandboxResponse(
+            found=False, error=f"Error searching PubChem for '{name}': {exc}"
+        )
+
+
+@router.post("/pubchem/properties", response_model=PubChemPropertiesSandboxResponse)
+async def sandbox_pubchem_properties(
+    request: PubChemPropertiesSandboxRequest,
+    x_sandbox_session: Annotated[str, Header()],
+) -> PubChemPropertiesSandboxResponse:
+    """Fetch PubChem properties by CID on behalf of zero-egress sandbox code."""
+    manager = get_session_manager()
+    await _require_sandbox_session(manager, x_sandbox_session)
+
+    cid = request.cid
+    try:
+        compound = await asyncio.to_thread(pcp.Compound.from_cid, cid)
+        if compound is None or getattr(compound, "cid", None) is None:
+            return PubChemPropertiesSandboxResponse(found=False)
+
+        return PubChemPropertiesSandboxResponse(
+            found=True,
+            properties={
+                "molecular_weight": compound.molecular_weight,
+                "molecular_formula": compound.molecular_formula,
+                "xlogp": compound.xlogp,
+                "tpsa": compound.tpsa,
+                "charge": compound.charge or 0,
+                "exact_mass": compound.exact_mass,
+                "complexity": compound.complexity,
+                "h_bond_donor_count": compound.h_bond_donor_count,
+                "h_bond_acceptor_count": compound.h_bond_acceptor_count,
+                "rotatable_bond_count": compound.rotatable_bond_count,
+                "heavy_atom_count": compound.heavy_atom_count,
+            },
+        )
+    except pcp.NotFoundError:
+        return PubChemPropertiesSandboxResponse(found=False)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(f"Sandbox PubChem properties failed for CID {cid}")
+        return PubChemPropertiesSandboxResponse(
+            found=False,
+            error=f"Error getting PubChem properties for CID {cid}: {exc}",
+        )
+
+
+@router.post("/pubchem/sdf", response_model=StoreResponse)
+async def sandbox_pubchem_sdf(
+    request: PubChemSdfSandboxRequest,
+    x_sandbox_session: Annotated[str, Header()],
+    session: Optional[AsyncSession] = Depends(get_sandbox_db_session),
+) -> StoreResponse:
+    """Download 3D (or fallback 2D) SDF from PubChem and store it in session storage."""
+    manager = get_session_manager()
+    sandbox_session = await _require_sandbox_session(manager, x_sandbox_session)
+    storage = _client_storage(session, sandbox_session)
+
+    cid = request.cid
+    sdf_content: Optional[str] = None
+    url_3d = (
+        f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/{cid}"
+        f"/record/SDF?record_type=3d"
+    )
+    url_2d = (
+        f"https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/{cid}"
+        f"/record/SDF"
+    )
+
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        try:
+            resp = await client.get(url_3d)
+            if resp.status_code == 200:
+                sdf_content = resp.text
+            elif resp.status_code != 404:
+                return StoreResponse(
+                    success=False,
+                    error=f"Failed to download 3D SDF for CID {cid}: HTTP {resp.status_code}",
+                )
+        except httpx.HTTPError as exc:
+            logger.warning(f"3D SDF download failed for CID {cid}, trying 2D: {exc}")
+
+        if sdf_content is None:
+            try:
+                resp = await client.get(url_2d)
+                resp.raise_for_status()
+                sdf_content = resp.text
+            except httpx.HTTPStatusError as exc:
+                return StoreResponse(
+                    success=False,
+                    error=(
+                        f"Failed to download SDF for CID {cid}: "
+                        f"HTTP {exc.response.status_code}. Structure may not be available."
+                    ),
+                )
+            except httpx.HTTPError as exc:
+                return StoreResponse(
+                    success=False,
+                    error=f"Network error downloading SDF for CID {cid}: {exc}",
+                )
+
+    metadata: dict[str, Any] = {"pubchem_cid": cid, "source": "pubchem"}
+    if request.name:
+        metadata["name"] = request.name
+    if sandbox_session.client_session_id:
+        metadata["session_id"] = sandbox_session.client_session_id
+
+    description = f"PubChem CID {cid}" + (f" ({request.name})" if request.name else "")
+    try:
+        reference = await storage.store(
+            data_type="sdf",
+            content=sdf_content.encode("utf-8"),
+            metadata=metadata,
+            description=description,
+        )
+        await manager.add_allowed_ref(x_sandbox_session, reference)
+        return StoreResponse(success=True, reference=reference)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(f"Failed to store PubChem SDF for CID {cid}")
+        return StoreResponse(success=False, error=f"Failed to store SDF: {exc}")
+
+
+@router.post("/rcsb/ccd", response_model=RcsbCcdSandboxResponse)
+async def sandbox_rcsb_ccd(
+    request: RcsbCcdSandboxRequest,
+    x_sandbox_session: Annotated[str, Header()],
+) -> RcsbCcdSandboxResponse:
+    """Resolve PDB Chemical Component Dictionary (CCD) code via PubChem InChIKey + RCSB."""
+    manager = get_session_manager()
+    await _require_sandbox_session(manager, x_sandbox_session)
+
+    molecule_name = request.molecule_name.strip()
+    if not molecule_name:
+        raise HTTPException(status_code=400, detail="Molecule name cannot be empty")
+
+    try:
+        compounds = await asyncio.to_thread(pcp.get_compounds, molecule_name, "name")
+        if not compounds or not compounds[0].inchikey:
+            return RcsbCcdSandboxResponse(found=False)
+        inchi_key = compounds[0].inchikey
+    except Exception as exc:  # noqa: BLE001
+        logger.exception(f"Sandbox CCD PubChem lookup failed for '{molecule_name}'")
+        return RcsbCcdSandboxResponse(
+            found=False,
+            error=f"Failed to search PubChem for '{molecule_name}': {exc}",
+        )
+
+    search_payload = {
+        "query": {
+            "type": "terminal",
+            "service": "text_chem",
+            "parameters": {
+                "attribute": "rcsb_chem_comp_descriptor.InChIKey",
+                "operator": "exact_match",
+                "value": inchi_key,
+            },
+        },
+        "return_type": "mol_definition",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            resp = await client.post(
+                "https://search.rcsb.org/rcsbsearch/v2/query",
+                json=search_payload,
+                headers={"Content-Type": "application/json"},
+            )
+            if resp.status_code == 204 or not resp.content:
+                return RcsbCcdSandboxResponse(found=False)
+            resp.raise_for_status()
+            result = resp.json()
+
+        result_set = result.get("result_set", [])
+        if result_set and result_set[0].get("identifier"):
+            return RcsbCcdSandboxResponse(
+                found=True, ccd_code=result_set[0]["identifier"]
+            )
+        return RcsbCcdSandboxResponse(found=False)
+    except httpx.HTTPStatusError as exc:
+        return RcsbCcdSandboxResponse(
+            found=False,
+            error=f"Failed to query RCSB for CCD code: HTTP {exc.response.status_code}",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Sandbox RCSB CCD search failed")
+        return RcsbCcdSandboxResponse(
+            found=False, error=f"Network error querying RCSB: {exc}"
+        )
 
 
 @router.get("/visualizations/{session_token}")

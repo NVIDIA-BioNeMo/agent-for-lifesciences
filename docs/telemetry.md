@@ -62,9 +62,10 @@ Use Aevom normally through the chat interface. Every chat interaction generates 
 ### 3. View Traces in Phoenix
 
 1. Open http://localhost:6080 in your browser
-2. Navigate to the **Traces** tab
-3. Select the **aevom** project
-4. You'll see traces for each chat request
+2. Select a project:
+   - **`aevom`** — interactive chat turns (with multi-turn grouping in the **Sessions** tab via `session.id`, full OpenInference chat messages, reasoning, tool calls, and token totals)
+   - **`aevom-ops`** — background & infrastructure telemetry (`blob.capacity`, `openshell.sandbox.wait_ready`, reconciler `job.*`, MD service `md.run`, and post-turn async compaction)
+3. Open **Traces** (or **Sessions** in `aevom`) to inspect individual turns or full conversations
 
 ---
 
@@ -79,8 +80,15 @@ Aevom includes CLI tools for programmatic trace analysis, enabling AI assistants
 Query Phoenix traces from the command line:
 
 ```bash
-# Get 10 most recent spans
+# Get 10 most recent spans in the interactive chat project (aevom)
 python3 scripts/phoenix_query.py recent 10
+
+# Query the ops / background project (aevom-ops)
+python3 scripts/phoenix_query.py --ops recent 10
+python3 scripts/phoenix_query.py --ops stats
+
+# Or target any custom Phoenix project name
+python3 scripts/phoenix_query.py --project aevom-ops recent 10 --filter "job."
 
 # Filter by span name pattern
 python3 scripts/phoenix_query.py recent 20 --filter "tool."
@@ -210,81 +218,122 @@ When implementing or debugging features, follow this workflow:
 
 ## Trace Hierarchy
 
-Each chat request creates a hierarchical trace structure:
+Telemetry is split cleanly across two Phoenix projects:
+
+### Interactive Chat (`aevom`)
+
+Each chat turn produces a single trace rooted at `chat_request`, tagged with OpenInference `session.id` so multi-turn conversations group automatically in Phoenix **Sessions**:
 
 ```
-chat_request (root span)
-├── reasoning_iteration.1
-│   ├── llm.complete (tool detection call)
-│   └── tool.generate_3d_coordinates
-├── reasoning_iteration.2
-│   ├── llm.complete (tool detection call)
-│   └── tool.visualize_3d
-└── llm.stream (final response streaming)
+chat_request (AGENT, root, session.id)
+├── reasoning_iteration.1 (CHAIN)
+│   ├── context.compaction (CHAIN, if inline compaction triggers)
+│   │   └── llm.complete (LLM, summarizer)
+│   ├── llm.stream (LLM)
+│   ├── tool.{name} (TOOL)
+│   │   ├── tool_service.http
+│   │   ├── openshell.sandbox.claim
+│   │   ├── job.submit
+│   │   └── llm.complete (LLM, e.g. search_session_history)
+│   └── tool.run_*_workflow (AGENT, workflow subgraph)
+│       ├── llm.stream (LLM)
+│       └── tool.{inner} (TOOL)
+├── reasoning_iteration.2 (CHAIN)
+│   └── llm.stream (LLM, final response)
+└── force_respond (CHAIN, only when max_iterations is reached)
+    ├── context.compaction (CHAIN, if triggered)
+    │   └── llm.complete (LLM)
+    └── llm.stream (LLM)
+```
+
+### Ops & Infrastructure (`aevom-ops`)
+
+Background and infrastructure spans export to a separate Phoenix project (`aevom-ops`) so periodic polls and async jobs never clutter chat traces:
+
+```
+blob.capacity                                          (15-minute storage capacity report)
+openshell.sandbox.wait_ready                           (background spare sandbox pool warmup)
+job.queued / job.upstream_submit / job.resumed         (reconciler job lifecycle)
+job.collect -> tool_service.http                       (reconciler artifact collection)
+job.finished                                           (terminal job stats)
+md.run -> md.{phase} / md.chunk                        (from services/md)
+context.compaction (async_precomputed=true, session.id)
+└── llm.complete (LLM, post-turn summarizer)
 ```
 
 ### Span Types
 
-| Span Name               | Description                                                      |
-| ----------------------- | ---------------------------------------------------------------- |
-| `chat_request`          | Root span for the entire user interaction                        |
-| `reasoning_iteration.N` | One iteration of the tool-calling loop                           |
-| `llm.complete`          | Non-streaming LLM call (used for tool detection)                 |
-| `llm.stream`            | Streaming LLM call (used for final response)                     |
-| `tool.{name}`           | Individual tool execution (e.g., `tool.generate_3d_coordinates`) |
+| Span Name               | Project    | OpenInference Kind | Description                                                            |
+| ----------------------- | ---------- | ------------------ | ---------------------------------------------------------------------- |
+| `chat_request`          | `aevom`    | `AGENT`            | Root span for one user turn (`session.id`, `input.value`, `output.value`) |
+| `reasoning_iteration.N` | `aevom`    | `CHAIN`            | One iteration of the agent tool-calling loop                           |
+| `force_respond`         | `aevom`    | `CHAIN`            | Forced final answer when `max_iterations` is reached                   |
+| `context.compaction`    | `aevom` / `aevom-ops` | `CHAIN` | Inline (under iteration/`force_respond`) or post-turn async compaction |
+| `llm.stream` / `llm.complete` | `aevom` / `aevom-ops` | `LLM` | Streaming or non-streaming LLM call (OpenAI-compat, Anthropic, Responses) |
+| `tool.{name}`           | `aevom`    | `TOOL`             | Individual tool execution (or Pydantic validation error)               |
+| `tool.run_*_workflow`   | `aevom`    | `AGENT`            | Workflow subgraph wrapper nesting inner LLM and tool calls             |
 
 ### Span Attributes
 
+All production spans emit **OpenInference semantic conventions** (`openinference.span.kind`, `session.id`, `input.value`, `output.value`, `llm.model_name`, `llm.input_messages.*`, `llm.output_messages.*`, `llm.tools.*`, `llm.token_count.*`) alongside Aevom's custom attributes (`chat.*`, `llm.raw.*`, `llm.usage.*`, `tool.*`) for backward compatibility with `/api/feedback`, `scripts/phoenix_query.py`, and evaluation scripts.
+
 **Chat Request Span:**
 
-| Attribute                   | Description                        |
-| --------------------------- | ---------------------------------- |
-| `chat.user_message_preview` | First 200 chars of user message    |
-| `chat.max_tokens`           | Max tokens setting                 |
-| `chat.temperature`          | Temperature setting (if specified) |
-| `chat.tools_available`      | Number of tools available          |
-| `chat.total_iterations`     | Total reasoning iterations         |
-| `chat.total_tool_calls`     | Total tool calls made              |
-| `chat.hit_iteration_limit`  | Whether max iterations was reached |
+| Attribute                   | Description                                            |
+| --------------------------- | ------------------------------------------------------ |
+| `openinference.span.kind`   | `"AGENT"`                                              |
+| `session.id`                | Session ID (groups multi-turn chats in Phoenix Sessions) |
+| `input.value` / `output.value` | Turn user prompt and final assistant response       |
+| `llm.model_name`            | Configured model name                                  |
+| `chat.session_id`           | Session ID (legacy join key)                           |
+| `chat.user_message`         | Full user message                                      |
+| `chat.total_iterations`     | Total reasoning iterations                             |
+| `chat.total_tool_calls`     | Total tool calls made                                  |
+| `chat.hit_iteration_limit`  | Whether max iterations was reached                     |
 
-**LLM Spans:**
+**LLM Spans (`LLMClient`, `AnthropicLLMClient`, `OpenAIResponsesClient`):**
 
-| Attribute               | Description                                           |
-| ----------------------- | ----------------------------------------------------- |
-| `llm.model`             | Model name (e.g., `nvidia/nemotron-3-nano-30b-a3b`)   |
-| `llm.temperature`       | Temperature used                                      |
-| `llm.max_tokens`        | Max tokens setting                                    |
-| `llm.tools_count`       | Number of tools provided                              |
-| `llm.tool_calls_count`  | Number of tools requested by model                    |
-| `llm.tool_calls`        | Comma-separated list of tool names called             |
-| `llm.has_reasoning`     | Whether reasoning content was returned                |
-| `llm.raw.reasoning`     | **Full text of the LLM's reasoning/thinking process** |
-| `llm.raw.content`       | **Full response content (no truncation)**             |
-| `llm.raw.tool_calls`    | **Full JSON of tool calls requested**                 |
+| Attribute                                        | Description                                                  |
+| ------------------------------------------------ | ------------------------------------------------------------ |
+| `openinference.span.kind`                        | `"LLM"`                                                      |
+| `llm.model_name`                                 | Model name (OpenInference)                                   |
+| `llm.input_messages.*` / `llm.output_messages.*` | Structured OpenInference chat transcript + tool calls        |
+| `llm.token_count.prompt` / `.completion` / `.total` | Prompt, completion, and total tokens (+ cache/reasoning details) |
+| `llm.model`                                      | Model name (legacy)                                          |
+| `llm.temperature` / `llm.max_tokens`             | Generation settings                                          |
+| `llm.tools_count` / `llm.tool_calls_count` / `llm.tool_calls` | Tool counts and comma-separated tool names      |
+| `llm.has_reasoning`                              | Whether reasoning content was returned                       |
+| `llm.raw.reasoning`                              | **Full text of the LLM's reasoning/thinking process**        |
+| `llm.raw.content`                                | **Full response content (no truncation)**                    |
+| `llm.raw.tool_calls`                             | **Full JSON of tool calls requested**                        |
 
 **Reasoning Iteration Spans:**
 
 | Attribute                     | Description                                           |
 | ----------------------------- | ----------------------------------------------------- |
+| `openinference.span.kind`     | `"CHAIN"`                                             |
 | `iteration.number`            | Iteration number (1-based)                            |
 | `iteration.messages_count`    | Number of messages in context                         |
 | `iteration.tool_calls_count`  | Tools called in this iteration                        |
 | `iteration.reasoning_length`  | Length of reasoning content                           |
-| `iteration.exit_reason`       | Why the loop exited (`no_tool_calls` or limit)        |
+| `iteration.exit_reason`       | Why the loop exited (`no_tool_calls` or `limit`)      |
 
-> **Note:** Reasoning content is stored in the child `llm.complete` span as `llm.raw.reasoning` to avoid duplication.
+> **Note:** Reasoning content is stored in the child `llm.stream` / `llm.complete` span (`llm.output_messages.0.message.content` and `llm.raw.reasoning`) to avoid duplication.
 
 **Tool Spans:**
 
 | Attribute                  | Description                                       |
 | -------------------------- | ------------------------------------------------- |
+| `openinference.span.kind`  | `"TOOL"` (or `"AGENT"` for workflow subgraphs)    |
+| `session.id`               | Session ID                                        |
+| `input.value` / `output.value` | Tool arguments JSON and result text           |
 | `tool.name`                | Tool name                                         |
-| `tool.type`                | Tool type (local, container, nvidia_api)          |
-| `tool.data_io_category`    | Data I/O pattern (text_only, output_stores, etc.) |
+| `tool.type`                | Tool type (`local`, `container`, `nvidia_api`, `workflow`) |
+| `tool.data_io_category`    | Data I/O pattern (`text_only`, `output_stores`, etc.) |
 | `tool.arg.{key}`           | Tool arguments (truncated if large, for UI)       |
 | `tool.raw.arguments`       | **Full JSON arguments (no truncation)**           |
 | `tool.raw.output`          | **Full tool output (no truncation)**              |
-| `tool.result.content_type` | Result type (text, sdf_3d, error, etc.)           |
+| `tool.result.content_type` | Result type (`text`, `sdf_3d`, `error`, etc.)     |
 | `tool.result.success`      | Whether execution succeeded                       |
 | `tool.error`               | Error message if tool failed                      |
 
@@ -489,12 +538,13 @@ python3 scripts/phoenix_query.py recent 10 --filter "chat_request"
 
 Phoenix configuration is controlled via environment variables:
 
-| Variable                     | Default               | Description                        |
-| ---------------------------- | --------------------- | ---------------------------------- |
-| `PHOENIX_COLLECTOR_ENDPOINT` | `http://phoenix:4317` | gRPC endpoint for trace collection |
-| `PHOENIX_PROJECT_NAME`       | `aevom`               | Project name in Phoenix UI         |
+| Variable                     | Default               | Description                                              |
+| ---------------------------- | --------------------- | -------------------------------------------------------- |
+| `PHOENIX_COLLECTOR_ENDPOINT` | `http://phoenix:4317` | OTLP collector endpoint for trace collection             |
+| `PHOENIX_PROJECT_NAME`       | `aevom`               | Phoenix project for interactive chat traces              |
+| `PHOENIX_OPS_PROJECT_NAME`   | `aevom-ops`           | Phoenix project for background, reconciler, and MD spans |
 
-These are configured in `docker-compose.yml` and `docker-compose.dev.yml` for the backend service.
+These are configured in `docker-compose.yml`, `docker-compose.dev.yml`, and `deploy/helm/aevom/values.yaml`.
 
 ---
 
@@ -575,42 +625,14 @@ The telemetry module gracefully handles connection failures and won't crash the 
 
 ## Implementation Details
 
-The instrumentation is implemented in [`backend/api/telemetry.py`](backend/api/telemetry.py):
+The core instrumentation lives in [`backend/api/telemetry.py`](backend/api/telemetry.py) and [`backend/api/graph/tracing.py`](backend/api/graph/tracing.py):
 
-- **`ChatSpanContext`**: Creates root span for chat requests (used in `stream_graph()`)
-- **`IterationSpanContext`**: Creates child spans for each reasoning iteration (managed via `_active_iter_spans` dict in `agent.py` — see ContextVar note below)
-- **`trace_llm_call`**: Decorator for instrumenting LLM API calls (called by `ChatAevomLLM`)
-- **`trace_tool_execution`**: Creates spans for tool execution (in `registry.py`)
-
-### `chat_request` Is Always the Trace Root
-
-`ChatSpanContext` (and the training `EpisodeSpan`) start `chat_request` with an
-empty OpenTelemetry context, so it never adopts whatever span is active at the
-time. Children are parented explicitly through the `_current_chat_span` /
-`_current_iteration_span` ContextVars, not through the ambient OTel context.
-
-FastAPI 0.142.0 added native OpenTelemetry tracing, on by default whenever a
-global TracerProvider exists — which `phoenix.otel.register()` sets. Left on, it
-wrapped each turn in a `POST /api/chat` server span and gave every polling
-endpoint (`/api/skills/`, `/api/secrets/`, `/api/mcp/tools`, ...) a trace of its
-own. [`backend/api/main.py`](backend/api/main.py) therefore constructs the app
-with `telemetry={"tracing": False, "metrics": False, "logs": False}`, which is
-why `backend/requirements.txt` requires `fastapi>=0.142.0`.
-
-Tool execution tracing happens in [`backend/api/tools/registry.py`](backend/api/tools/registry.py), which captures:
-
-- Tool arguments
-- Execution timing
-- Result content type and success status
-- Error messages
-
-### LangGraph ContextVar Workaround
-
-LangGraph isolates ContextVars per node — each node runs with a copy of the parent's context, so mutations to `_current_iteration_span` in the `agent` node are not visible in the `tools` node. To work around this, iteration spans are shared via a **module-level dict** (`_active_iter_spans`) in `agent.py`, keyed by `request_id`:
-
-- **`_rotate_iteration_span(request_id)`**: Called at the start of each `agent` node invocation. Closes the previous iteration span and opens a new one.
-- **`restore_iteration_span(request_id)`**: Called at the start of other nodes (e.g. `tool_node`) to restore the current iteration span from the shared dict.
-- **`reset_iteration_tracking(request_id)`**: Called in the `finally` block of `stream_graph()` to clean up the dict entry after the request completes.
+- **`init_telemetry()`**: Registers two dedicated `TracerProvider`s via `phoenix.otel.register(..., batch=True, set_global_tracer_provider=False)` — one for `PHOENIX_PROJECT_NAME` (`aevom`) and one for `PHOENIX_OPS_PROJECT_NAME` (`aevom-ops`). Using `batch=True` avoids blocking request threads on OTLP exports, and `set_global_tracer_provider=False` ensures third-party libraries (including FastAPI's native OTel instrumentation) cannot export unsolicited spans into Phoenix.
+- **`active_tracer()` / `ops_trace_scope()`**: Routes shared helpers (such as `LLMClient.complete` or `tool_service.http`) into whichever Phoenix project (`aevom` vs. `aevom-ops`) owns the current call tree.
+- **`resolve_parent_context(parent_span=None)`**: Unifies all span creation onto standard OpenTelemetry ambient context (`trace.get_current_span()`), falling back to legacy ContextVars only when no ambient span is active.
+- **`ChatSpanContext`**: Starts `chat_request` with an empty OTel `Context()` so it is always the trace root, attaches it to the ambient OTel context for the turn, and sets OpenInference `AGENT`, `session.id`, `input.value`, `output.value`, and `llm.model_name`.
+- **`TurnTraceScope` (`backend/api/graph/tracing.py`)**: Per-request scope passed in LangGraph's `RunnableConfig["configurable"]["trace_scope"]`. Because LangGraph runs each node in a copied ContextVar environment, `TurnTraceScope` coordinates `reasoning_iteration.N` rotation across `agent_node`, `tool_node`, and `force_respond_node` via `trace.use_span(span, end_on_exit=False)` — without module-level global dicts — and closes the final iteration **before** `ChatSpanContext` exits.
+- **CI trace-tree contract (`backend/api/tests/test_telemetry_hierarchy.py`)**: Runs real `stream_graph()`, workflow subgraphs, inline/post-turn compaction, `force_respond`, all three LLM clients, and ops emitters against dual `InMemorySpanExporter`s in `make test-fast`.
 
 ---
 

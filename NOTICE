@@ -14,7 +14,7 @@ BioNeMo Agent Toolkit
 
   Path:      third_party/bionemo-agent-toolkit (git submodule)
   Upstream:  https://github.com/NVIDIA-BioNeMo/bionemo-agent-toolkit
-  Pinned:    23d483511e0b42221bdafd7259ff43c05220ee86 (main, 2026-08-07)
+  Pinned:    f53daaafc9e6292a15a1c521f46f9bf76dc082ca (main, 2026-12-04)
   License:   Apache-2.0 and CC-BY-4.0
 
   BioNeMo Agent Toolkit
@@ -46,16 +46,19 @@ entity in .github/scripts/prune-orphans.sh to NVIDIA CORPORATION & AFFILIATES.
 The script's Apache-2.0 identifier and upstream provenance are preserved.
 
 The rest of the submodule is present in a source checkout but is not copied
-into Aevom's images. It includes the science-skills code attributed below.
+into Aevom's images. It includes the science-skills and ipSAE code attributed
+below.
 
 =======================================================================
 science-skills (vendored within the BioNeMo Agent Toolkit)
 =======================================================================
 
-  Paths:     third_party/bionemo-agent-toolkit/plugins/bionemo-agent-toolkit/
+  Paths:     third_party/bionemo-agent-toolkit/skills/bionemo-agent-toolkit/
+               skills/complexa-binder-design/vendor/science-skills/
+             third_party/bionemo-agent-toolkit/verified-plugins/nvidia-bionemo/
                skills/complexa-binder-design/vendor/science-skills/
              third_party/bionemo-agent-toolkit/workflows/
-               generative_protein_binder_design/complexa-binder-design/
+               generative-protein-binder-design/complexa-binder-design/
                vendor/science-skills/
   Upstream:  https://github.com/google-deepmind/science-skills
   Retrieved: 2026-06-11, from main, by the BioNeMo Agent Toolkit
@@ -64,13 +67,31 @@ science-skills (vendored within the BioNeMo Agent Toolkit)
   Copyright 2026 Google LLC
   Licensed under the Apache License, Version 2.0
 
-The two paths hold identical copies of the alphafold_database_fetch_and_analyze
+The three paths hold identical copies of the alphafold_database_fetch_and_analyze
 and uniprot_database skills. fetch_structure.py and uniprot_tools.py were
 modified to replace an internal HTTP client with a Python standard-library
 shim; each modified file says so in a "MODIFIED for bionemo-nim-skills" note,
-and VENDOR.md in either directory describes the changes. The other files are
-unmodified. The license text is in LICENSE in either directory. These files are
+and VENDOR.md in each directory describes the changes. The other files are
+unmodified. The license text is in LICENSE in each directory. These files are
 not copied into Aevom's images.
+
+=======================================================================
+ipSAE (vendored within the BioNeMo Agent Toolkit)
+=======================================================================
+
+  Path:      third_party/bionemo-agent-toolkit/verified-plugins/nvidia-bionemo/
+               skills/complexa-binder-design/vendor/ipsae/
+  Upstream:  https://github.com/dunbracklab/IPSAE
+  Commit:    6174cf9e71cb1bd660cc805856a18c4871a6dec3
+  License:   MIT
+
+  Copyright (c) 2025 Lab of Dr. Roland Dunbrack
+  Licensed under the MIT License
+
+Bundled verbatim as ipsae.py by the BioNeMo Agent Toolkit alongside its full
+MIT license text in vendor/ipsae/LICENSE and provenance digest in
+vendor/ipsae/VENDOR.md. These files are present only in a source checkout and
+are not copied into Aevom's images.
 
 =======================================================================
 Dependency disclosure
@@ -80,13 +101,14 @@ Aevom installs further third-party packages rather than copying their source.
 Each remains under its own license, which is not reproduced here.
 
 The tables below list the packages Aevom names directly in its requirements
-files, package.json dependencies and Dockerfiles, with the version installed
-in Aevom's images. Packages that these depend on are not listed, nor are
-build-only and test-only tools. Image names are abbreviated:
+files, package.json dependencies and Dockerfiles, with the version observed
+in Aevom's images (or the declared manifest constraint where resolved at
+build time). Packages that these depend on are not listed, nor are build-only
+and test-only tools. Image names are abbreviated:
 
   api        backend/Dockerfile, which also bundles the frontend
-  rdkit, pyexec, vina, vina-gpu, admet, plip, molstar
-             the services/ image of the same name (molstar is
+  rdkit, pyexec, vina, vina-gpu, admet, plip, md, md-gpu, gnina, gnina-gpu,
+  molstar    the services/ image of the same name (molstar is
              services/molstar-headless)
   training   the training images built from training/slurm/container/
   worker     the GPU conformer worker at /opt/aevom-conformer-worker in the
@@ -102,29 +124,47 @@ Python packages
   admet-ai                2.0.1       MIT             admet
   aiosmtplib              5.1.3       MIT             api
   alembic                 1.20.0      MIT             api
+  ambertools              24.8        GPL-2.0-or-later AND LGPL-2.1-or-later
+                                                      md, md-gpu (see below)
   anthropic               0.125.0     MIT             api
-  arize-phoenix           13.0.3      Elastic-2.0     api (see below)
-  arize-phoenix-evals     2.13.0      Elastic-2.0     api (see below)
-  arize-phoenix-otel      0.17.2      Apache-2.0      api
+  arize-phoenix           15.7.0      Elastic-2.0     training (see below)
+  arize-phoenix-client    3.8.0       Apache-2.0      api, training
+  arize-phoenix-evals     2.13.0      Elastic-2.0     training (see below)
+  arize-phoenix-otel      0.17.2      Apache-2.0      api, training
   asyncpg                 0.32.0      Apache-2.0      api
   biopython               1.88        Biopython       api, pyexec, training
                                       License
                                       Agreement
   biotite                 1.8.0       BSD-3-Clause    pyexec
+  boto3                   >=1.35,<2   Apache-2.0      api
+  certifi                 >=2026.10.18
+                                      MPL-2.0         rdkit, pyexec, vina,
+                                                      vina-gpu, gnina, gnina-gpu
+                                                      (see below)
   datamol                 0.13.0      Apache-2.0      rdkit, pyexec
+  dimorphite-dl           >=2.0.0     Apache-2.0      vina, vina-gpu
   fakeredis               2.39.0      BSD-3-Clause    training
   fastapi                 0.143.3     MIT             api, rdkit, pyexec, vina
   fastapi                 0.143.0     MIT             vina-gpu
-  fastapi                 0.115.6     MIT             admet, plip
-  gemmi                   0.7.5       MPL-2.0         vina, vina-gpu, plip,
-                                                      training (see below)
-  graphql-core            3.2.13      MIT             api
-  httpx                   0.28.1      BSD-3-Clause    api, vina, vina-gpu
+  fastapi                 0.162.0     MIT             md, md-gpu
+  fastapi                 0.165.0     MIT             admet, plip, gnina,
+                                                      gnina-gpu
+  gemmi                   0.7.5       MPL-2.0         rdkit, vina, vina-gpu,
+                                                      plip, training (see below)
+  graphql-core            3.2.13      MIT             training
+  httpx                   0.28.1      BSD-3-Clause    api, vina, vina-gpu,
+                                                      md, md-gpu, gnina,
+                                                      gnina-gpu
   Jinja2                  3.1.6       BSD-3-Clause    api
   langchain-core          1.6.12      MIT             api
   langchain-openai        1.7.2       MIT             api
   langgraph               1.2.16      MIT             api
   loguru                  0.7.3       MIT             rdkit, pyexec
+  matplotlib              >=3.8       PSF-2.0         pyexec
+  mdtraj                  1.11.1      LGPL-2.1-or-later
+                                                      md, md-gpu (see below)
+  mdtraj                  >=1.10.0    LGPL-2.1-or-later
+                                                      pyexec (see below)
   meeko                   0.8.0       LGPL-2.1        vina, vina-gpu, training
                                                       (see below)
   networkx                3.7         BSD-3-Clause    rdkit, pyexec
@@ -132,56 +172,86 @@ Python packages
                                       AND 0BSD AND
                                       MIT AND Zlib
                                       AND CC0-1.0
-  numpy                   2.4.6       BSD-3-Clause    api, vina, vina-gpu
+  numpy                   2.4.6       BSD-3-Clause    api, vina, vina-gpu,
+                                                      gnina, gnina-gpu
                                       AND 0BSD AND
                                       MIT AND Zlib
                                       AND CC0-1.0
   nvMolKit                0.6.0       Apache-2.0      worker
-  openai                  3.32.0      Apache-2.0      api
+  openai                  >=3.59,<4   Apache-2.0      api
   openbabel-wheel         3.1.1.23    GPL-2.0         pyexec, vina, vina-gpu,
                                                       training (see below)
+  openff-nagl             0.5.5       MIT             md, md-gpu
+  openff-toolkit          0.18.0      MIT             md, md-gpu
+  openmm                  8.4.0       MIT AND LGPL-3.0-or-later
+                                                      md, md-gpu (see below)
+  openmmforcefields       0.15.1      MIT             md, md-gpu
   openshell               0.1.2       Apache-2.0      api
-  opentelemetry-api       1.45.1      Apache-2.0      api
+  opentelemetry-api       1.45.2      Apache-2.0      api
   opentelemetry-exporter-otlp-proto-grpc
-                          1.45.1      Apache-2.0      api
-  opentelemetry-sdk       1.45.1      Apache-2.0      api
-  pillow                  12.3.0      MIT-CMU         rdkit, pyexec
+                          1.45.2      Apache-2.0      api
+  opentelemetry-sdk       1.45.2      Apache-2.0      api
+  pandas                  >=2.2.0     BSD-3-Clause    pyexec
+  parmed                  4.3.1       LGPL-2.1-or-later
+                                                      md, md-gpu (see below)
+  pdbfixer                1.12        MIT             md, md-gpu
+  pillow                  13.0.0      MIT-CMU         rdkit, pyexec, admet,
+                                                      vina, vina-gpu, gnina,
+                                                      gnina-gpu
   plip                    3.0.1       GPL-2.0-only    plip (see below)
+  posebusters             >=0.3.0     BSD-3-Clause    rdkit
+  prolif                  >=2.0.3     Apache-2.0      md, md-gpu (see below)
+  propka                  >=3.5.1     LGPL-2.1-only   md, md-gpu (see below)
   PubChemPy               1.0.5       MIT             api, pyexec, training
-  pydantic                2.14.1      MIT             api, rdkit, pyexec, vina
+  pydantic                2.14.1      MIT             api, rdkit, pyexec, vina,
+                                                      gnina, gnina-gpu
   pydantic                2.14.0      MIT             vina-gpu
-  pydantic                2.10.4      MIT             admet, plip
+  pydantic                2.14.4      MIT             admet, plip
+  pypharao                1.0.2       LGPL-3.0-or-later
+                                                      rdkit (optional,
+                                                      see below)
   python                  3.11.17     PSF-2.0         worker
-  rdkit                   2026.9.1    BSD-3-Clause    vina, vina-gpu
+  python-multipart        0.0.34      Apache-2.0      api
+  pyyaml                  6.0.3       MIT             md, md-gpu
+  rdkit                   2026.9.1    BSD-3-Clause    vina, vina-gpu, gnina,
+                                                      gnina-gpu
   rdkit                   2026.3.6    BSD-3-Clause    training
+  rdkit                   2026.03.1   BSD-3-Clause    md, md-gpu
   rdkit                   2025.9.5    BSD-3-Clause    worker
   redis                   8.1.0       MIT             api
   requests                2.34.2      Apache-2.0      pyexec
   RestrictedPython        8.5         ZPL-2.1         pyexec, training
   safe-mol                0.1.14      Apache-2.0      rdkit, pyexec (modified,
                                                       see below)
-  scikit-learn            1.9.1       BSD-3-Clause    pyexec
-  scipy                   1.18.1      BSD-3-Clause    pyexec
+  scikit-learn            1.9.1       BSD-3-Clause    pyexec, rdkit, admet
+  scipy                   1.18.1      BSD-3-Clause    pyexec, rdkit
   scipy                   1.17.1      BSD-3-Clause    vina, vina-gpu
   SQLAlchemy              2.1.5       MIT             api
   sse-starlette           3.5.0       BSD-3-Clause    api
   torch                   2.10.0+cpu  BSD-3-Clause    worker
+  torch                   2.14.1      BSD-3-Clause    md, md-gpu
+  torch                   2.15.0+cpu  BSD-3-Clause    admet
+  tqdm                    >=4.0       MPL-2.0 AND MIT rdkit (optional with
+                                                      PyPharao)
+  usearch                 >=2.12.0    Apache-2.0      rdkit (see below)
   uvicorn                 0.54.0      BSD-3-Clause    api, rdkit, pyexec,
-                                                      vina, vina-gpu
-  uvicorn                 0.34.0      BSD-3-Clause    admet, plip
+                                                      vina, vina-gpu, md, md-gpu
+  uvicorn                 0.55.0      BSD-3-Clause    admet, plip, gnina,
+                                                      gnina-gpu
   vina                    1.2.7       Apache-2.0      training (NGC base only)
+  xgboost                 3.4.1       Apache-2.0      admet (see below)
 
 JavaScript packages
 
   Package                 Version     License         Images
   express                 4.22.3      MIT             molstar, training
-  highlight.js            11.11.1     BSD-3-Clause    api
-  jszip                   3.10.1      MIT             api (see below)
+  highlight.js            11.12.0     BSD-3-Clause    api
+  jszip                   3.10.2      MIT             api (see below)
   molstar                 4.18.0      MIT             api, molstar, training
   react                   18.3.1      MIT             api
   react-dom               18.3.1      MIT             api
   react-markdown          9.1.0       MIT             api
-  react-resizable-panels  4.7.2       MIT             api
+  react-resizable-panels  4.27.0      MIT             api
   rehype-highlight        7.0.2       MIT             api
   remark-gfm              4.0.1       MIT             api
 
@@ -190,10 +260,19 @@ Binaries and libraries built or downloaded by the Dockerfiles
   Package                 Version     License         Images
   AutoDock Vina           1.2.5       Apache-2.0      vina, vina-gpu (release
                                                       binary)
+  AutoGrid4               4.2.9       GPL-2.0-or-later
+                                                      vina, vina-gpu (built
+                                                      from source, see below)
   Boost                   1.90.0      BSL-1.0         rdkit, pyexec (built
                                                       from source)
+  cuPotential (nv-openmm-plugin)
+                          0.3.5       Apache-2.0      md-gpu (release conda
+                                                      package)
   Eigen                   5.0.1       MPL-2.0         worker (compiled into
                                                       nvMolKit, see below)
+  GNINA                   1.3.2       Apache-2.0 /    gnina, gnina-gpu (release
+                                      GPL-2.0         binary or built from
+                                                      source, see below)
   RDKit                   2025.09.3   BSD-3-Clause    rdkit, pyexec (built
                                                       from source)
   Uni-Dock                1.2.0       Apache-2.0      vina-gpu (built from
@@ -221,8 +300,10 @@ Packages with terms beyond attribution
 -----------------------------------------------------------------------
 
 Arize Phoenix (arize-phoenix, arize-phoenix-evals): Elastic License 2.0.
-  The api image includes them as Python libraries, and the Helm chart and
-  Compose files run the upstream arizephoenix/phoenix:version-13.0.3 image.
+  The training image includes them as Python libraries for in-container
+  `phoenix serve`, and the Helm chart and Compose files run the upstream
+  arizephoenix/phoenix:version-15.7.0 image. The api image only installs the
+  Apache-2.0 client/telemetry packages (arize-phoenix-otel, arize-phoenix-client).
   Elastic License 2.0 is not an open-source license. It does not permit
   providing the software to third parties as a hosted or managed service
   that gives them access to a substantial set of its features, circumventing
@@ -235,18 +316,84 @@ Open Babel (openbabel-wheel) and PLIP: GPL-2.0.
   corresponding source code or a written offer for it. Source:
   https://github.com/openbabel/openbabel and https://github.com/pharmai/plip
 
+GNINA: Apache-2.0 / GPL-2.0 (pre-built binary linked with Open Babel).
+  Downloaded unmodified from the official v1.3.2 GitHub release into the
+  isolated gnina and gnina-gpu microservice images, invoked only over HTTP
+  via subprocess so GPL-linked code stays outside the Apache-2.0 backend.
+  Source: https://github.com/gnina/gnina
+  Cite: McNutt, A. T. et al. (2021) GNINA 1.0: molecular docking with deep
+  learning, J. Cheminform. 13, 43.
+
+AutoGrid4: GPL-2.0-or-later.
+  Built unmodified from source (v4.2.9, commit
+  6d2847beaeac8ff43ca99094707fd74e3ca1ff37) into the isolated vina and
+  vina-gpu microservice images and invoked solely as a standalone subprocess
+  (autogrid4) for AutoDock4 and hydrated (W.map) docking grid generation.
+  Source: https://github.com/ccsb-scripps/AutoGrid
+
 Meeko: LGPL-2.1.
   Installed unmodified from PyPI in the vina, vina-gpu and training images,
   where it remains a separate, replaceable Python package. Source:
   https://github.com/forlilab/Meeko
 
-gemmi and Eigen: MPL-2.0.
-  gemmi is installed unmodified from PyPI in the vina, vina-gpu, plip and
-  training images. Eigen is a header-only library compiled, unmodified, into
-  nvMolKit in the conformer worker. MPL-2.0 applies file by file, and
-  distributing either in executable form requires telling recipients where
-  to obtain the source: https://github.com/project-gemmi/gemmi and
-  https://gitlab.com/libeigen/eigen
+MDTraj: LGPL-2.1-or-later.
+  Installed unmodified from conda-forge (md, md-gpu) and PyPI (pyexec),
+  where it remains a separate, replaceable Python package. Source:
+  https://github.com/mdtraj/mdtraj
+
+OpenMM: MIT and LGPL-3.0-or-later.
+  Installed unmodified from conda-forge in the md and md-gpu images as a
+  separate, replaceable library for molecular dynamics simulation. Source:
+  https://github.com/openmm/openmm
+
+ParmEd: LGPL-2.1-or-later.
+  Installed unmodified from conda-forge in the md and md-gpu images as a
+  separate, replaceable Python package for AMBER prmtop/topology conversion.
+  Source: https://github.com/ParmEd/ParmEd
+
+AmberTools: GPL-2.0-or-later / LGPL-2.1-or-later (mixed component licenses).
+  Installed unmodified from conda-forge in the md and md-gpu images as an
+  isolated microservice dependency (invoked via OpenFF / sqm only when
+  AM1-BCC charging is requested). Source: https://ambermd.org/AmberTools.php
+
+PROPKA3: LGPL-2.1.
+  Installed unmodified from PyPI in the md and md-gpu images for structure-aware
+  protein residue pKa estimation. Source: https://github.com/jensengroup/propka
+
+ProLIF: Apache-2.0 (with MDAnalysis, LGPL-2.1-or-later).
+  Installed unmodified from PyPI in the md and md-gpu images for trajectory
+  protein-ligand interaction fingerprinting. Source:
+  https://github.com/chemosim-lab/ProLIF and https://github.com/MDAnalysis/mdanalysis
+
+USearch: Apache-2.0.
+  Installed unmodified from PyPI in the rdkit image for 3D USRCAT HNSW vector
+  similarity search. Source: https://github.com/unum-cloud/usearch
+
+XGBoost: Apache-2.0.
+  Installed unmodified from PyPI in the admet (xgboost-cpu) and admet-gpu
+  (xgboost) images for gradient-boosted project SAR modeling. Source:
+  https://github.com/dmlc/xgboost
+
+PyPharao: LGPL-3.0-or-later.
+  Installed unmodified in the rdkit image, where it remains a separate,
+  replaceable Python package imported at runtime and used through its public
+  API. It is the optional second engine for pharmacophore screening; the
+  image builds and runs without it (`--build-arg PYPHARAO=`). It has no PyPI
+  release, so it is pinned to a commit and built to a wheel in the image's
+  build stage. Source, at the pinned commit
+  eb0a2a2417a380d676b9b4d7f0f88fc254c39807:
+  https://github.com/silicos-it/PyPharao
+  Cite: Taminau, J.; Thijs, G.; De Winter, H. (2008) Pharao: Pharmacophore
+  alignment and optimization, J. Mol. Graph. Model. 27, 161-169.
+
+gemmi, Eigen, and certifi: MPL-2.0.
+  gemmi is installed unmodified from PyPI in the rdkit, vina, vina-gpu, plip
+  and training images. certifi is installed unmodified from PyPI in the
+  Python microservice images. Eigen is a header-only library compiled,
+  unmodified, into nvMolKit in the conformer worker. MPL-2.0 applies file by
+  file, and distributing any of them in executable form requires telling
+  recipients where to obtain the source: https://github.com/project-gemmi/gemmi,
+  https://gitlab.com/libeigen/eigen and https://github.com/certifi/python-certifi
 
 -----------------------------------------------------------------------
 Software downloaded at install time
@@ -254,8 +401,8 @@ Software downloaded at install time
 
 Building and deploying Aevom downloads further third-party software: the
 packages above and the packages they depend on, the base container images,
-and the Postgres, Redis and Phoenix images that the Helm chart and Compose
-files run.
+and the Postgres, Redis, SeaweedFS and Phoenix images that the Helm chart
+and Compose files run.
 
 NOTICE AND DISCLAIMER: This software automatically retrieves, accesses or
 interacts with external materials. Those retrieved materials are not

@@ -33,7 +33,8 @@ from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
-from sqlalchemy.dialects import postgresql
+
+from api.alembic.helpers import index_exists, jsonb_type, table_exists
 
 revision: str = "0007"
 down_revision: Union[str, None] = "0006"
@@ -42,37 +43,39 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.create_table(
-        "candidates",
-        sa.Column("id", postgresql.UUID(as_uuid=True), nullable=False),
-        sa.Column("session_id", sa.String(64), nullable=False),
-        sa.Column("smiles", sa.Text(), nullable=False),
-        sa.Column("origin", sa.String(128), nullable=False, server_default=""),
-        sa.Column("properties", postgresql.JSONB(), nullable=False, server_default="{}"),
-        sa.Column("scores", postgresql.JSONB(), nullable=False, server_default="{}"),
-        sa.Column("gates", postgresql.JSONB(), nullable=False, server_default="[]"),
-        sa.Column("failures", postgresql.JSONB(), nullable=False, server_default="[]"),
-        # Nullable on purpose: "not judged yet" is not "failed".
-        sa.Column("passed", sa.Boolean(), nullable=True),
-        sa.Column("notes", sa.Text(), nullable=False, server_default=""),
-        sa.Column(
-            "created_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
-            nullable=False,
-        ),
-        sa.Column(
-            "updated_at",
-            sa.DateTime(timezone=True),
-            server_default=sa.func.now(),
-            nullable=False,
-        ),
-        sa.PrimaryKeyConstraint("id"),
-        sa.UniqueConstraint(
-            "session_id", "smiles", name="uq_candidates_session_smiles"
-        ),
-    )
-    op.create_index("ix_candidates_session_id", "candidates", ["session_id"])
+    if not table_exists("candidates"):
+        op.create_table(
+            "candidates",
+            sa.Column("id", sa.Uuid(), nullable=False),
+            sa.Column("session_id", sa.String(64), nullable=False),
+            sa.Column("smiles", sa.Text(), nullable=False),
+            sa.Column("origin", sa.String(128), nullable=False, server_default=""),
+            sa.Column("properties", jsonb_type(), nullable=False, server_default="{}"),
+            sa.Column("scores", jsonb_type(), nullable=False, server_default="{}"),
+            sa.Column("gates", jsonb_type(), nullable=False, server_default="[]"),
+            sa.Column("failures", jsonb_type(), nullable=False, server_default="[]"),
+            # Nullable on purpose: "not judged yet" is not "failed".
+            sa.Column("passed", sa.Boolean(), nullable=True),
+            sa.Column("notes", sa.Text(), nullable=False, server_default=""),
+            sa.Column(
+                "created_at",
+                sa.DateTime(timezone=True),
+                server_default=sa.func.now(),
+                nullable=False,
+            ),
+            sa.Column(
+                "updated_at",
+                sa.DateTime(timezone=True),
+                server_default=sa.func.now(),
+                nullable=False,
+            ),
+            sa.PrimaryKeyConstraint("id"),
+            sa.UniqueConstraint(
+                "session_id", "smiles", name="uq_candidates_session_smiles"
+            ),
+        )
+    if not index_exists("candidates", "ix_candidates_session_id"):
+        op.create_index("ix_candidates_session_id", "candidates", ["session_id"])
 
 
 def downgrade() -> None:

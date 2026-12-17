@@ -55,7 +55,7 @@ spec:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       initContainers:
-        # init_db() runs at import time in the api's lifespan hook and fails hard
+        # The api's lifespan hook creates missing tables (init_db) and fails hard
         # if Postgres is not accepting connections, so wait rather than crash-loop.
         - name: wait-for-postgres
           image: {{ .Values.postgres.image }}
@@ -68,6 +68,20 @@ spec:
                 sleep 2
               done
               echo "Postgres is ready!"
+        {{- if and .Values.s3.enabled (eq .Values.s3.mode "bundled") }}
+        # The api checks the store at startup and exits if it cannot reach it, so
+        # without this a first deploy crash-loops until SeaweedFS is up.
+        - name: wait-for-s3
+          image: {{ .Values.s3.image }}
+          command:
+            - sh
+            - -c
+            - |
+              until wget -q -O /dev/null http://s3:8333/healthz; do
+                echo "Waiting for the object store..."
+                sleep 2
+              done
+        {{- end }}
       containers:
         - name: api
           image: {{ include "aevom.image" (dict "root" $ "component" "api") }}
@@ -85,6 +99,9 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.secrets.app.secretName }}
                   key: POSTGRES_PASSWORD
+            {{- with (include "aevom.s3CredentialsEnv" . | trim) }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- if .Values.secrets.smtp.enabled }}
             - name: SMTP_PASSWORD
               valueFrom:
@@ -95,6 +112,18 @@ spec:
             {{- range $key, $value := .Values.apiEnv }}
             - name: {{ $key }}
               value: {{ $value | quote }}
+            {{- end }}
+            {{- if not .Values.md.enabled }}
+            # The off switch for MD: with no md service the MD tools must not
+            # register, even if config still names one.
+            - name: MD_SERVICE_URL
+              value: ""
+            {{- end }}
+            {{- if not .Values.gnina.enabled }}
+            # The off switch for GNINA: with no gnina service gnina_rescore must
+            # not register, even if config still names one.
+            - name: GNINA_SERVICE_URL
+              value: ""
             {{- end }}
             {{- if $openshell }}
             {{- with .Values.openshell }}
@@ -112,6 +141,8 @@ spec:
               value: {{ .sandboxImage | default (include "aevom.image" (dict "root" $ "component" "pyexec-sandbox")) | quote }}
             - name: OPENSHELL_SPARE_POOL
               value: {{ .sparePool | quote }}
+            - name: OPENSHELL_PYEXEC_WORKERS
+              value: {{ .pyexecWorkers | default 1 | quote }}
             - name: OPENSHELL_MAX_ACTIVE
               value: {{ .maxActive | quote }}
             - name: OPENSHELL_IDLE_TTL_S

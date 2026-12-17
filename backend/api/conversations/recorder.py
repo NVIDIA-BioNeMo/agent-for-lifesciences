@@ -112,12 +112,14 @@ class TurnRecorder:
         conversation_id: uuid.UUID,
         turn_id: uuid.UUID,
         turn_seq: int,
+        model_id: Optional[str] = None,
     ):
         self._session_factory = session_factory
         self.session_id = session_id
         self.conversation_id = conversation_id
         self.turn_id = turn_id
         self.turn_seq = turn_seq
+        self.model_id = model_id
         self.iteration = 0
 
     @classmethod
@@ -139,6 +141,7 @@ class TurnRecorder:
                 conversation.id,
                 turn.id,
                 turn.seq,
+                model_id=model_id or conversation.model_id,
             )
 
     async def _append(self, **kwargs: Any) -> None:
@@ -169,9 +172,28 @@ class TurnRecorder:
         would put production out of parity with training, where the Responses
         API loop carries reasoning items forward already.
         """
+        from api.context.lcm_dag import sanitize_degenerate_whitespace
+
+        cleaned_content, removed = sanitize_degenerate_whitespace(content or "")
+        if removed:
+            logger.warning(
+                "[AEVOM-CONTEXT] Stripped %d degenerate whitespace chars from "
+                "assistant message in T%d",
+                removed,
+                self.turn_seq,
+            )
+            try:
+                from api.telemetry import get_current_iteration_span
+
+                span = get_current_iteration_span()
+                if span is not None:
+                    span.set_attribute("context.sanitized_whitespace_chars", removed)
+            except Exception:  # noqa: BLE001
+                pass
+
         await self._append(
             role="assistant",
-            content=content,
+            content=cleaned_content,
             reasoning=reasoning,
             tool_calls=tool_calls,
             extra=extra,
@@ -204,6 +226,68 @@ class TurnRecorder:
             _note_swallowed("update_tool_message")
             logger.warning("Failed to update recorded tool message", exc_info=True)
 
+    async def record_compaction(
+        self,
+        content: str,
+        through_turn_seq: int,
+        model_id: Optional[str] = None,
+        estimated_tokens: int = 0,
+    ) -> bool:
+        """Persist a summary of this conversation's turns ``1..through_turn_seq``.
+
+        Swallows its failures like every other write here: a compaction that
+        was not saved is simply recomputed by a later turn. Returns whether it
+        was stored.
+        """
+        try:
+            async with self._session_factory() as session:
+                await ConversationStore(session).record_compaction(
+                    self.conversation_id,
+                    through_turn_seq=through_turn_seq,
+                    content=content,
+                    model_id=model_id,
+                    estimated_tokens=estimated_tokens,
+                )
+                await session.commit()
+            return True
+        except Exception:
+            _note_swallowed("record_compaction")
+            logger.warning("Failed to record conversation compaction", exc_info=True)
+            return False
+
+    async def record_summary_nodes(
+        self,
+        nodes_spec: list[dict[str, Any]],
+        model_id: Optional[str] = None,
+    ) -> list[dict[str, Any]]:
+        """Persist new leaf/condensed LCM Summary DAG nodes atomically."""
+        if not nodes_spec:
+            return []
+        try:
+            from sqlalchemy import text
+
+            from api.conversations.store import advisory_lock_key_for_conversation
+
+            async with self._session_factory() as session:
+                bind = session.get_bind()
+                dialect = getattr(getattr(bind, "dialect", None), "name", "")
+                if dialect == "postgresql":
+                    await session.execute(
+                        text("SELECT pg_advisory_xact_lock(:key)"),
+                        {"key": advisory_lock_key_for_conversation(self.conversation_id)},
+                    )
+                stored = await ConversationStore(session).record_summary_nodes(
+                    self.conversation_id,
+                    nodes_spec,
+                    model_id=model_id,
+                )
+                await session.commit()
+            return stored
+        except Exception:
+            _note_swallowed("record_summary_nodes")
+            logger.warning("Failed to record LCM summary DAG nodes", exc_info=True)
+            return []
+
     async def get_findings(self) -> list[dict[str, Any]]:
         """Read back this session's ledger, oldest first."""
         async with self._session_factory() as session:
@@ -213,12 +297,77 @@ class TurnRecorder:
         self,
         query: Optional[str] = None,
         tool_name: Optional[str] = None,
+        turn_range: Optional[tuple[int, int]] = None,
         limit: int = 20,
     ) -> list[dict[str, Any]]:
         """Search this session's ledger, best match first."""
         async with self._session_factory() as session:
             return await ConversationStore(session).search_findings(
-                self.session_id, query=query, tool_name=tool_name, limit=limit
+                self.session_id,
+                query=query,
+                tool_name=tool_name,
+                turn_range=turn_range,
+                limit=limit,
+            )
+
+    async def search_summaries(
+        self,
+        query: Optional[str] = None,
+        turn_range: Optional[tuple[int, int]] = None,
+        limit: int = 15,
+    ) -> list[dict[str, Any]]:
+        """Search LCM summary DAG nodes in this session."""
+        async with self._session_factory() as session:
+            return await ConversationStore(session).search_summaries(
+                self.session_id,
+                query=query,
+                turn_range=turn_range,
+                limit=limit,
+            )
+
+    async def search_transcript_messages(
+        self,
+        query: Optional[str] = None,
+        turn_range: Optional[tuple[int, int]] = None,
+        limit: int = 15,
+    ) -> list[dict[str, Any]]:
+        """Search raw transcript messages across all turns of this session."""
+        async with self._session_factory() as session:
+            return await ConversationStore(session).search_transcript_messages(
+                self.session_id,
+                query=query,
+                turn_range=turn_range,
+                limit=limit,
+            )
+
+    async def get_summary_node(self, summary_id: str) -> Optional[dict[str, Any]]:
+        """Fetch a single LCM summary DAG node by id."""
+        async with self._session_factory() as session:
+            return await ConversationStore(session).get_summary_node(
+                self.session_id, summary_id
+            )
+
+    async def get_summary_children(
+        self, child_ids: list[str]
+    ) -> list[dict[str, Any]]:
+        """Fetch child LCM summary DAG nodes for a condensed parent."""
+        async with self._session_factory() as session:
+            return await ConversationStore(session).get_summary_children(
+                self.session_id, child_ids
+            )
+
+    async def get_turns_messages(
+        self,
+        min_turn_seq: Optional[int] = None,
+        max_turn_seq: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch raw messages for ``min_turn_seq..max_turn_seq``."""
+        async with self._session_factory() as session:
+            return await ConversationStore(session).get_turns_messages(
+                self.session_id,
+                min_turn_seq=min_turn_seq,
+                max_turn_seq=max_turn_seq,
+                conversation_id=self.conversation_id,
             )
 
     async def record_finding(

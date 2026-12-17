@@ -36,13 +36,20 @@ from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
 from api.context import check_context_budget, record_budget_on_span, record_estimate_error
-from api.telemetry import get_current_chat_span, get_current_iteration_span, get_tracer
+from api.state.format import is_envelope_text
+from api.telemetry import (
+    active_tracer,
+    record_llm_request_openinference,
+    record_llm_response_openinference,
+    resolve_parent_context,
+)
 
 from .client import (
     LLM_CONNECT_TIMEOUT_S,
     LLM_READ_TIMEOUT_S,
     CompletionResponse,
     StreamChunk,
+    StreamError,
     _get_api_key,
     render_system_prompt,
 )
@@ -55,6 +62,8 @@ CONTENT_BLOCKS_KEY = "anthropic_content_blocks"
 
 _THINKING_TYPES = ("thinking", "redacted_thinking")
 
+_EPHEMERAL = {"type": "ephemeral"}
+
 _FINISH_REASONS = {
     "end_turn": "stop",
     "stop_sequence": "stop",
@@ -62,6 +71,14 @@ _FINISH_REASONS = {
     "max_tokens": "length",
     "pause_turn": "stop",
     "refusal": "content_filter",
+}
+
+# Anthropic in-stream error types, as the HTTP status the retry loop in
+# api.graph.llm keys on. Anything unlisted is terminal.
+ANTHROPIC_STREAM_ERROR_STATUS = {
+    "overloaded_error": 529,
+    "rate_limit_error": 429,
+    "api_error": 500,
 }
 
 
@@ -238,8 +255,35 @@ def to_anthropic_tools(tools: Optional[list[dict[str, Any]]]) -> list[dict[str, 
             }
         )
     if converted:
-        converted[-1]["cache_control"] = {"type": "ephemeral"}
+        converted[-1]["cache_control"] = dict(_EPHEMERAL)
     return converted
+
+
+# Blocks Anthropic will not accept a cache breakpoint on.
+_UNCACHEABLE_TYPES = _THINKING_TYPES
+
+
+def _is_envelope_block(block: dict[str, Any]) -> bool:
+    return block.get("type") == "text" and is_envelope_text(block.get("text"))
+
+
+def mark_history_breakpoint(messages: list[dict[str, Any]]) -> bool:
+    """Put a cache breakpoint on the last block of history before the envelope.
+
+    The envelope is the only part of the prompt that changes between
+    iterations, so everything up to the block before it is a prefix the next
+    call will repeat byte for byte. Marking that block lets the next call read
+    the whole conversation from cache instead of only the tools and system
+    prompt. It moves forward every call, which is what Anthropic's automatic
+    prefix lookback is for. Returns whether a block was marked.
+    """
+    for message in reversed(messages):
+        for block in reversed(message.get("content") or []):
+            if _is_envelope_block(block) or block.get("type") in _UNCACHEABLE_TYPES:
+                continue
+            block["cache_control"] = dict(_EPHEMERAL)
+            return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -253,6 +297,18 @@ def _as_dict(obj: Any) -> dict[str, Any]:
     if hasattr(obj, "model_dump"):
         return obj.model_dump()
     return dict(obj)
+
+
+def _stream_error(event: dict[str, Any]) -> StreamError:
+    error = event.get("error") or {}
+    error_type = error.get("type")
+    status = ANTHROPIC_STREAM_ERROR_STATUS.get(str(error_type))
+    return StreamError(
+        str(error.get("message") or error),
+        status_code=status,
+        error_type=str(error_type) if error_type is not None else None,
+        body=event,
+    )
 
 
 class AnthropicStreamingResponse:
@@ -356,10 +412,7 @@ class AnthropicStreamingResponse:
             return None
 
         if kind == "error":
-            error = event.get("error") or {}
-            raise anthropic.APIError(
-                str(error.get("message") or error), request=None, body=event
-            )
+            raise _stream_error(event)
 
         # message_stop, content_block_stop, ping
         return None
@@ -463,6 +516,17 @@ class AnthropicStreamingResponse:
         span.set_attribute("llm.usage.cache_read_tokens", self._cache_read_tokens)
         span.set_attribute("llm.usage.cache_write_tokens", self._cache_write_tokens)
         record_estimate_error(span, self._estimated_prompt_tokens, self._input_tokens)
+        record_llm_response_openinference(
+            span,
+            content=self.content or None,
+            reasoning=self.reasoning if self._reasoning else None,
+            tool_calls=tool_calls,
+            prompt_tokens=self._input_tokens,
+            completion_tokens=self._output_tokens,
+            cache_read=self._cache_read_tokens,
+            cache_write=self._cache_write_tokens,
+            reasoning_tokens=self._thinking_tokens,
+        )
 
         from api.telemetry import get_token_accumulator, get_token_counter
 
@@ -526,6 +590,7 @@ class AnthropicLLMClient:
         messages: list[dict[str, Any]],
         tools: Optional[list[dict[str, Any]]] = None,
         max_tokens: Optional[int] = None,
+        disable_thinking: bool = False,
     ) -> dict[str, Any]:
         """Keyword arguments for ``messages.create``.
 
@@ -541,20 +606,27 @@ class AnthropicLLMClient:
             "messages": converted,
         }
         if system:
-            request["system"] = system
+            # A block rather than a string so it can carry its own breakpoint:
+            # the system prompt is static for the session, and the tools'
+            # breakpoint alone covered only the part in front of it.
+            request["system"] = [
+                {"type": "text", "text": system, "cache_control": dict(_EPHEMERAL)}
+            ]
+        mark_history_breakpoint(converted)
         anthropic_tools = to_anthropic_tools(tools)
         if anthropic_tools:
             request["tools"] = anthropic_tools
             request["tool_choice"] = {"type": "auto"}
 
-        if self.config.thinking_mode == "adaptive":
-            request["thinking"] = {"type": "adaptive", "display": "summarized"}
-        elif self.config.thinking_mode == "enabled":
-            budget = min(self.config.thinking_budget_tokens, max_out - 1)
-            if budget >= 1024:
-                request["thinking"] = {"type": "enabled", "budget_tokens": budget}
-        if self.config.effort:
-            request["output_config"] = {"effort": self.config.effort}
+        if not disable_thinking:
+            if self.config.thinking_mode == "adaptive":
+                request["thinking"] = {"type": "adaptive", "display": "summarized"}
+            elif self.config.thinking_mode == "enabled":
+                budget = min(self.config.thinking_budget_tokens, max_out - 1)
+                if budget >= 1024:
+                    request["thinking"] = {"type": "enabled", "budget_tokens": budget}
+            if self.config.effort:
+                request["output_config"] = {"effort": self.config.effort}
         return request
 
     def _open(
@@ -564,12 +636,15 @@ class AnthropicLLMClient:
         tools: Optional[list[dict[str, Any]]],
         max_tokens: Optional[int],
         parent_span: Optional[Any],
+        disable_thinking: bool = False,
     ) -> AnthropicStreamingResponse:
-        parent = parent_span or get_current_iteration_span() or get_current_chat_span()
-        context = trace.set_span_in_context(parent) if parent else None
-        span = get_tracer().start_span(span_name, context=context)
+        span = active_tracer().start_span(
+            span_name, context=resolve_parent_context(parent_span)
+        )
 
-        request = self.build_request(messages, tools, max_tokens)
+        request = self.build_request(
+            messages, tools, max_tokens, disable_thinking=disable_thinking
+        )
         span.set_attribute("llm.model", self.config.name)
         span.set_attribute("llm.provider", self.config.provider)
         span.set_attribute("llm.temperature_omitted", True)
@@ -578,6 +653,12 @@ class AnthropicLLMClient:
             span.set_attribute("llm.thinking", request["thinking"]["type"])
         if tools:
             span.set_attribute("llm.tools_count", len(tools))
+        record_llm_request_openinference(
+            span,
+            model_name=self.config.name,
+            messages=messages,
+            tools=tools,
+        )
 
         budget = check_context_budget(
             self.config, messages, tools, max_output_tokens=request["max_tokens"]
@@ -614,13 +695,21 @@ class AnthropicLLMClient:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         parent_span: Optional[Any] = None,
+        disable_thinking: bool = False,
     ) -> CompletionResponse:
         """Non-streaming result, gathered from a stream.
 
         The SDK refuses non-streaming requests it expects to run past ten
         minutes, which a large ``max_tokens`` with thinking easily is.
         """
-        response = self._open("llm.complete", messages, tools, max_tokens, parent_span).drain()
+        response = self._open(
+            "llm.complete",
+            messages,
+            tools,
+            max_tokens,
+            parent_span,
+            disable_thinking=disable_thinking,
+        ).drain()
         prompt_tokens, completion_tokens = response.usage
         return CompletionResponse(
             content=response.content or None,

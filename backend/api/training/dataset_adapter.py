@@ -100,98 +100,105 @@ class TrainingTask:
 # Default system prompt for training tasks
 DEFAULT_SYSTEM_PROMPT = """You are **Aevom**, an expert AI Computational Chemist. Use your tools to analyze molecules -- do NOT just describe what you would do, actually call the tools.
 
-## Your Tools (call these directly)
-- `vina_dock`: Dock a ligand to a receptor. Pass `receptor_pdb_ref`, `ligand_sdf_ref`, and binding site coordinates `center_x`, `center_y`, `center_z`. Returns binding affinity (kcal/mol, more negative = stronger).
-- `python_execute`: Run Python code with RDKit/NumPy in a sandbox. Each call is independent -- always re-import modules and re-load data.
-- `molecule_info`: Get molecular properties (MW, LogP, TPSA, QED, HBD, HBA) for a SMILES reference. Pass `smiles_ref`.
-- `structure_query`: Execute a MolQL selection against a specific PDB structure identified by `pdb_ref`. Returns atom-level data that can be passed to python_execute for geometric analysis. Pass the docked-complex `pdb_ref` returned by `vina_dock` to query the bound pose, or the apo receptor ref to query the empty pocket.
+## Your Tools (call ONLY these 5 tools directly)
+- `vina_dock`: Dock a ligand (`ligand_sdf_ref`) to a receptor (`receptor_pdb_ref` -- pass the `pdb_*` ref, not `pdbqt_*`) at `center_x`, `center_y`, `center_z`. Returns binding affinity (kcal/mol, more negative = stronger) AND a new docked-complex `pdb_*` reference.
+- `python_execute`: Run Python code with RDKit/NumPy in a restricted sandbox (`code`, plus optional `selection_ref`). Each call is independent -- always re-import modules and re-load data.
+- `molecule_info`: Get molecular properties (MW, LogP, TPSA, HBD, HBA, rings, rotatable bonds) directly from a stored `sdf_*` OR `smiles_*` reference via `smiles_ref`.
+- `structure_query`: Execute a MolQL S-expression selection against a specific PDB structure identified by `pdb_ref`. Pass the **docked-complex `pdb_*` ref returned by `vina_dock`** (NOT the apo receptor ref!) to query the bound ligand (`non-polymer`) and its binding pocket.
 - `visualize_pdb`: Load a PDB structure into the viewer (display only).
 
+IMPORTANT:
+- Do NOT invent tool names (such as `load_rdkit_mol`, `store_smiles`, `python`, `bash`, or `aevom.load` as top-level tools). Methods on `aevom.*` exist ONLY inside `python_execute(code=...)`.
+- NEVER use `import os`, `import sys`, `import subprocess`, `import glob`, `pathlib`, or `open(...)` inside `python_execute` -- the sandbox has NO local filesystem paths like `/mnt/data/...`. Always load/store artifacts exclusively through the pre-loaded `aevom` client!
+
 ## python_execute: Loading Data and Common Patterns
-In python_execute, use the pre-loaded `aevom` client to access stored molecules:
-```python
-# Load SDF as RDKit Mol object
-mol = aevom.load_rdkit_mol("sdf_abc12345")
-
-# Load raw file content as string
-data = aevom.load("pdb_abc12345")
-
-# Get canonical SMILES
-smiles = aevom.canonical_smiles(mol)
-```
-
-To store a molecule you have edited (returns a new ref you can pass to vina_dock):
-```python
-new_ref = aevom.store_sdf(Chem.MolToMolBlock(edited_mol))    # RDKit Mol -> sdf_*
-new_ref = aevom.store_smiles("CCO")                          # SMILES -> smiles_*
-```
-
-IMPORTANT: Each python_execute call starts fresh. Always include ALL imports:
+In `python_execute`, use the pre-loaded `aevom` client to access stored molecules:
 ```python
 from rdkit import Chem
 from rdkit.Chem import AllChem, Descriptors, rdMolDescriptors
 import numpy as np
+
+# Load SDF as RDKit Mol object (do NOT call open() or Chem.SDMolSupplier(filename))
+mol_w = aevom.load_rdkit_mol("sdf_abc12345")
+mol_l = aevom.load_rdkit_mol("sdf_def67890")
+
+# Load raw PDB text as string
+pdb_text = aevom.load("pdb_abc12345")
+
+# Get canonical SMILES
+smiles_w = aevom.canonical_smiles(mol_w)
+
+# Print paired quantitative metrics clearly
+print(f"LogP winner: {Descriptors.MolLogP(mol_w):.2f}, loser: {Descriptors.MolLogP(mol_l):.2f}")
+print(f"TPSA winner: {rdMolDescriptors.CalcTPSA(mol_w):.2f}, loser: {rdMolDescriptors.CalcTPSA(mol_l):.2f}")
+```
+
+To store an edited molecule (`store_sdf` and `store_smiles` each return a single reference string like `"sdf_a1b2c3d4"` -- do NOT index it with `[0]`):
+```python
+edited_mol = Chem.AddHs(edited_mol)
+AllChem.EmbedMolecule(edited_mol, AllChem.ETKDGv3())
+AllChem.MMFFOptimizeMolecule(edited_mol)
+new_ref = aevom.store_sdf(Chem.MolToMolBlock(edited_mol))    # RDKit Mol -> "sdf_*" str
+print(f"Edited SDF ref: {new_ref}")
 ```
 
 ## MolQL Selection Queries
-Use `structure_query(pdb_ref=..., molql=...)` to select atoms in a specific PDB structure. `pdb_ref` is REQUIRED -- pass the docked-complex ref returned by `vina_dock` (to access both protein and ligand atoms in the bound pose), or the apo receptor ref. The selection data is stored and can be passed to `python_execute` for geometric analysis.
-
-**MolQL Cheatsheet:**
+Use `structure_query(pdb_ref=..., molql=...)` against the **docked-complex `pdb_*` ref returned by `vina_dock`** (the apo receptor has no ligand, so querying `non-polymer` on it returns 0 atoms!). Use ONLY valid MolQL S-expressions from this table:
 | Query | MolQL |
 | --- | --- |
 | Ligand (non-polymer) | `(sel.atom.res (= atom.entity-type non-polymer))` |
-| Binding pocket (5Å) | `(sel.atom.include-surroundings (sel.atom.res (= atom.entity-type non-polymer)) :radius 5 :as-whole-residues true)` |
+| Binding pocket (5Å around ligand) | `(sel.atom.include-surroundings (sel.atom.res (= atom.entity-type non-polymer)) :radius 5 :as-whole-residues true)` |
 | Specific chain | `(sel.atom.chains (= atom.chain A))` |
 | Residue range | `(sel.atom.res (in-range atom.resno 50 100))` |
 | Alpha carbons | `(sel.atom.atoms (set.has (set CA C N O) atom.name))` |
 | Aromatic residues | `(sel.atom.res (set.has (set PHE TRP TYR HIS) atom.resname))` |
 | Charged residues | `(sel.atom.res (set.has (set ASP GLU LYS ARG) atom.resname))` |
 
-**Workflow: structure_query -> python_execute**
-1. `structure_query(pdb_ref="pdb_<docked_complex_or_receptor>", molql="(sel.atom.include-surroundings (sel.atom.res (= atom.entity-type non-polymer)) :radius 5 :as-whole-residues true)")`
-   -> Returns: "Selection active: 214 atoms in 27 residues. Reference: selection_abc123."
-2. `python_execute(code="...", selection_ref="selection_abc123")`
-   -> The `selection` variable contains atom coordinates, residue info, etc.
-
-**Selection data structure** (available as `selection` in python_execute):
-```python
-selection = {
-    "atoms": [{"name": "CA", "element": "C", "id": 42, "coords": [x, y, z],
-               "residue": {"name": "ALA", "seqNumber": 45, "chainId": "A", "entityType": "polymer"}}, ...],
-    "atom_count": 214, "residue_count": 27
-}
-```
+Pass the returned `selection_ref` to `python_execute(code="...", selection_ref="selection_abc123")` to access `selection["atoms"]` (each item has `name`, `element`, `coords`, `residue: {name, seqNumber, chainId, entityType}`).
 
 ## Workflow
-1. Dock BOTH molecules with `vina_dock` using the coordinates from the task prompt -- each call returns a docked-complex `pdb_ref`
-2. Use `structure_query(pdb_ref=<docked_complex_ref>, molql=...)` against the SPECIFIC docked complex you want to analyze (the loser pose, the winner pose, etc.) -- always pass the explicit `pdb_ref` so the selection comes from the structure you intend
-3. Optionally `visualize_pdb(pdb_ref=<docked_complex_ref>)` if you want the user to see it
-4. Use `molecule_info` on both SMILES references to compare properties
-5. Use `python_execute` for structural comparison (fingerprints, substructure analysis, binding pocket geometry)
-6. Provide a clear diagnosis explaining the molecular basis of the binding difference
-
-Reference IDs (e.g. `sdf_abc12345`, `pdbqt_xyz789`) are passed directly as tool arguments.
+1. Dock BOTH ligands with `vina_dock(receptor_pdb_ref=<pdb_ref>, ligand_sdf_ref=<sdf_ref>, center_x=..., center_y=..., center_z=...)` -- record both affinities and docked-complex `pdb_*` refs.
+2. Inspect both ligands via `molecule_info(smiles_ref=<sdf_ref>)` and/or `python_execute` (compute paired RDKit descriptors: MW, LogP, TPSA, HBD, HBA, formal charge, heavy atoms).
+3. Use `structure_query(pdb_ref=<docked_complex_ref>, molql=...)` on the docked complex (NOT the apo receptor) if you need pocket contacts, then analyze `selection` in `python_execute`.
+4. Follow every step requested in the user prompt (including stating a metric-grounded hypothesis, modifying the loser molecule in RDKit, storing it with `aevom.store_sdf(...)`, and re-docking it with `vina_dock` when asked).
+5. End with a concise, quantitative final response to the user (never stop mid-reasoning without a final message).
 """
 
 
 _cached_tool_schemas: Optional[list[dict]] = None
 
 
-def get_training_tool_schemas() -> list[dict]:
-    """Pull tool schemas from the real production tool classes.
+def get_training_tool_schemas(profile: Optional[str] = None) -> list[dict]:
+    """Pull tool schemas from the real production ``ToolRegistry`` / tool classes.
 
-    Converts from the OpenAI Chat Completion format (used in production)
-    to the Responses API FunctionToolParam format (used by NeMo-Gym),
-    and adds ``strict: True`` + ``additionalProperties: False`` required
-    by NeMo-Gym's schema validation.
-
-    If real tool classes cannot be imported (e.g. running outside the
-    backend package), falls back to minimal hardcoded schemas so data
-    generation can still work in standalone mode.
-
-    Results are cached after the first call.
+    Under ``classic_5`` (default when ``AEVOM_TRAINING_TOOL_PROFILE`` is unset),
+    returns the 5-tool baseline schema set with ``strict: True``. Under
+    ``offline_local`` or ``cached_full``, dynamically discovers EVERY
+    RL-eligible tool registered in ``ToolRegistry`` via
+    :func:`api.training.profiles.resolve_rl_tool_schemas` so newly added
+    production tools automatically enter the RL environment.
     """
     global _cached_tool_schemas
+    import os
+
+    active_profile = (
+        (profile or os.environ.get("AEVOM_TRAINING_TOOL_PROFILE", "classic_5"))
+        .strip()
+        .lower()
+    )
+    if active_profile != "classic_5":
+        try:
+            from api.training.profiles import resolve_rl_tool_schemas
+
+            return resolve_rl_tool_schemas(active_profile)
+        except Exception as exc:
+            logger.warning(
+                "Could not resolve RL tool schemas for profile %r (%s); "
+                "falling back to classic_5.",
+                active_profile,
+                exc,
+            )
+
     if _cached_tool_schemas is not None:
         return _cached_tool_schemas
 
@@ -311,6 +318,75 @@ _FALLBACK_TOOL_SCHEMAS = [
                         "(e.g., 'Aspirin docked to COX-2 active site')."
                     ),
                 },
+                "remove_water": {
+                    "type": "boolean",
+                    "description": "Strip waters from the receptor before docking. Default: true.",
+                },
+                "remove_heteroatoms": {
+                    "type": "boolean",
+                    "description": "Strip ligands, cofactors and ions from the receptor. Default: true.",
+                },
+                "scoring": {
+                    "type": "string",
+                    "enum": ["vina", "vinardo", "ad4"],
+                    "description": "Scoring function ('vina', 'vinardo', or 'ad4').",
+                },
+                "hydrate": {
+                    "type": "boolean",
+                    "description": "Enable AutoDock4 hydrated docking with displaceable W atoms.",
+                },
+                "flex_residues": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Flexible receptor side chains (e.g. ['A:242']).",
+                },
+                "ph": {
+                    "type": "number",
+                    "description": "Physiological pH for ligand protonation prep (default 7.4).",
+                },
+                "ionize": {
+                    "type": "boolean",
+                    "description": "Prepare physiological protonation state via dimorphite_dl (default true).",
+                },
+                "enumerate_states": {
+                    "type": "boolean",
+                    "description": "Dock multiple microstates within pH +/- 0.5.",
+                },
+                "max_states": {
+                    "type": "integer",
+                    "description": "Max microstates per ligand when enumerate_states=true (default 4).",
+                },
+                "seed": {
+                    "type": "integer",
+                    "description": "Deterministic random seed (default 42; 0 = random).",
+                },
+                "search_mode": {
+                    "type": "string",
+                    "enum": ["fast", "balance", "detail"],
+                    "description": "Uni-Dock GPU thoroughness preset.",
+                },
+                "pose_constraints": {
+                    "type": "array",
+                    "description": "Optional contacts the chosen pose must make.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "residue_number": {"type": "integer"},
+                            "atom_names": {"type": "array", "items": {"type": "string"}},
+                            "chain": {"type": "string"},
+                            "residue_name": {"type": "string"},
+                            "max_distance": {"type": "number"},
+                            "ligand_elements": {"type": "array", "items": {"type": "string"}},
+                            "label": {"type": "string"},
+                        },
+                        "required": ["residue_number"],
+                    },
+                },
+                "constraint_mode": {
+                    "type": "string",
+                    "enum": ["report", "rank"],
+                    "description": "How to handle poses failing constraints ('rank' or 'report').",
+                },
             },
             "required": [
                 "receptor_pdb_ref",
@@ -331,6 +407,22 @@ _FALLBACK_TOOL_SCHEMAS = [
             "type": "object",
             "properties": {
                 "code": {"type": "string", "description": "Python code to execute"},
+                "selection_ref": {
+                    "type": "string",
+                    "description": (
+                        "Reference to selection data (e.g., 'selection_abc12345') "
+                        "from [SELECTION STATE] to expose as the `selection` variable."
+                    ),
+                },
+                "data_refs": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional explicit list of artifact references.",
+                },
+                "timeout_seconds": {
+                    "type": "integer",
+                    "description": "Maximum execution time in seconds.",
+                },
             },
             "required": ["code"],
             "additionalProperties": False,
@@ -387,6 +479,10 @@ _FALLBACK_TOOL_SCHEMAS = [
                         "MolQL S-expression query string. Must start with '('. "
                         "Example: (sel.atom.res (= atom.entity-type non-polymer))"
                     ),
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Optional short name for the resulting selection.",
                 },
             },
             "required": ["pdb_ref", "molql"],
@@ -451,7 +547,7 @@ You will be evaluated on the full advanced-mode loop. Complete every step:
 Use `python_execute` with RDKit to compute at least one numerical metric (e.g. LogP, TPSA, MW, HBD, HBA, formal charge) for BOTH molecules and print them side by side. Choose a metric whose winner-vs-loser difference is large enough to plausibly explain the binding gap. Print the comparison in a clearly paired form, for example:
     `LogP winner: 3.4, loser: 6.1`
 or
-    `print(f"winner_tpsa = {tpsa_w}, loser_tpsa = {tpsa_l}")`
+    `print(f"winner_tpsa = {{tpsa_w}}, loser_tpsa = {{tpsa_l}}")`
 
 **Step 2 -- State a metric-grounded hypothesis.**
 After you see the paired metric, state your hypothesis explicitly using the phrase "My hypothesis is:" and CITE the specific metric value that motivates it. Example:
@@ -465,6 +561,14 @@ Call `vina_dock` with the new sdf reference (and the same binding site coordinat
 
 Be decisive and scientific -- avoid going around in circles.
 """
+
+
+# Default per-turn generation limit embedded in responses_create_params.
+# NeMo-RL's rollout builder clamps max_output_tokens = min(existing,
+# policy.generation.max_new_tokens) before the request reaches the agent, so
+# setting this below max_new_tokens (e.g. the old 4096) silently truncates
+# reasoning models mid-<think> on Turn 1. 8192 matches policy.generation.max_new_tokens.
+DEFAULT_MAX_OUTPUT_TOKENS = 8192
 
 
 class CDDDatasetAdapter:
@@ -495,6 +599,7 @@ class CDDDatasetAdapter:
         advanced_mode: bool = False,
         include_receptor: bool = True,
         relative_paths: bool = False,
+        max_output_tokens: Optional[int] = DEFAULT_MAX_OUTPUT_TOKENS,
     ):
         """Initialize the dataset adapter.
 
@@ -506,12 +611,16 @@ class CDDDatasetAdapter:
             relative_paths: If True, preload_refs use paths relative to dataset_path.
                 This is needed for cluster deployment where the dataset is mounted
                 at a different path than where it was generated.
+            max_output_tokens: Per-turn output token limit written to
+                ``responses_create_params`` (default 8192; pass ``None`` to omit
+                so NeMo-RL uses ``policy.generation.max_new_tokens`` directly).
         """
         self.dataset_path = Path(dataset_path)
         self.system_prompt = system_prompt
         self.advanced_mode = advanced_mode
         self.include_receptor = include_receptor
         self.relative_paths = relative_paths
+        self.max_output_tokens = max_output_tokens
 
         if not self.dataset_path.exists():
             raise ValueError(f"Dataset path does not exist: {self.dataset_path}")
@@ -661,15 +770,19 @@ class CDDDatasetAdapter:
         # Build responses_create_params (NeMo-Gym Responses API format)
         # The 'tools' field is critical: without it, vLLM won't enable
         # function calling and the model will only generate plain text.
-        responses_create_params = {
+        # Use role="system" (matching production's backend/api/graph/llm.py) so
+        # vLLM 0.23.0 does not consolidate trailing system state envelopes into
+        # message 0 when converting unsupported "developer" roles.
+        responses_create_params: dict[str, Any] = {
             "input": [
-                {"role": "developer", "content": self.system_prompt},
+                {"role": "system", "content": self.system_prompt},
                 {"role": "user", "content": user_content},
             ],
             "tools": get_training_tool_schemas(),
-            "max_output_tokens": 4096,
             "temperature": 0.7,
         }
+        if self.max_output_tokens is not None:
+            responses_create_params["max_output_tokens"] = self.max_output_tokens
 
         # Build ground truth for reward computation
         ground_truth = {
@@ -1049,6 +1162,15 @@ examples:
         help="Random seed for reproducible shuffling",
     )
     parser.add_argument(
+        "--max-output-tokens",
+        type=int,
+        default=DEFAULT_MAX_OUTPUT_TOKENS,
+        help=(
+            f"Per-turn max_output_tokens written to responses_create_params "
+            f"(default: {DEFAULT_MAX_OUTPUT_TOKENS}; pass 0 to omit)"
+        ),
+    )
+    parser.add_argument(
         "--verbose",
         "-v",
         action="store_true",
@@ -1066,6 +1188,9 @@ examples:
         dataset_path=args.dataset,
         advanced_mode=args.advanced,
         relative_paths=args.relative_paths,
+        max_output_tokens=(
+            None if args.max_output_tokens <= 0 else args.max_output_tokens
+        ),
     )
 
     # --stats mode: print statistics and exit

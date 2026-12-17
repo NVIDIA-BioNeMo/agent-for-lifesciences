@@ -17,48 +17,48 @@
 
 The conversation record and the model's context are different things: the
 record is everything that happened, the context is a view of it rendered to
-fit a token budget. This package owns the second half of that -- measuring
-what a prompt costs and, in later stages, deciding what to leave out.
+fit a token budget. This package owns the second half of that.
 
 ``budget`` measures what a prompt costs. ``assembler`` decides what to leave
 out when that cost exceeds the model's window, degrading older content through
-four levels rather than dropping it. ``rehydrate`` turns stored records back
-into messages a provider will accept.
+four levels rather than dropping it. ``compaction`` replaces the oldest turns
+with a model-written summary once they no longer fit. ``rehydrate`` turns
+stored records back into messages a provider will accept. ``transforms`` and
+``responses`` are the training side's half of the ladder.
+
+Exports resolve lazily. The training agent imports ``api.context.responses``
+from a venv without LangChain; importing the assembler here eagerly made that
+import fail, and the agent's fallback then ran every rollout with no ladder.
 """
 
-from .assembler import (
-    AssemblyReport,
-    ContextAssembler,
-    build_context_assembler,
-    record_assembly_on_span,
-    split_into_turns,
-)
-from .budget import (
-    CONTEXT_SAFETY_MARGIN_TOKENS,
-    BudgetReport,
-    check_context_budget,
-    estimate_messages_tokens,
-    estimate_tokens,
-    record_budget_on_span,
-    record_estimate_error,
-)
-from .rehydrate import rehydrate_messages
-from .responses import DegradeReport, degrade_responses_input
+from importlib import import_module
+from typing import Any
 
-__all__ = [
-    "CONTEXT_SAFETY_MARGIN_TOKENS",
-    "AssemblyReport",
-    "BudgetReport",
-    "ContextAssembler",
-    "DegradeReport",
-    "build_context_assembler",
-    "degrade_responses_input",
-    "record_assembly_on_span",
-    "split_into_turns",
-    "check_context_budget",
-    "estimate_messages_tokens",
-    "estimate_tokens",
-    "record_budget_on_span",
-    "record_estimate_error",
-    "rehydrate_messages",
-]
+_EXPORTS = {
+    "AssemblyReport": "assembler",
+    "ContextAssembler": "assembler",
+    "build_context_assembler": "assembler",
+    "record_assembly_on_span": "assembler",
+    "split_into_turns": "assembler",
+    "CONTEXT_SAFETY_MARGIN_TOKENS": "budget",
+    "BudgetReport": "budget",
+    "check_context_budget": "budget",
+    "estimate_messages_tokens": "budget",
+    "estimate_tokens": "budget",
+    "record_budget_on_span": "budget",
+    "record_estimate_error": "budget",
+    "rehydrate_messages": "rehydrate",
+    "DegradeReport": "responses",
+    "degrade_responses_input": "responses",
+}
+
+__all__ = sorted(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f"{__name__}.{module}"), name)
+    globals()[name] = value
+    return value

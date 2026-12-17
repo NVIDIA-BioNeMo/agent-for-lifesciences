@@ -19,7 +19,7 @@ Provides configuration-driven LLM integration with OpenAI SDK.
 """
 
 from .config import ModelConfig, get_model_config, get_active_model
-from .client import LLMClient, StreamChunk, create_client, get_client
+from .client import LLMClient, StreamChunk, StreamError, create_client, get_client
 from .template_loader import (
     TemplateLoader,
     get_template_loader,
@@ -36,6 +36,7 @@ __all__ = [
     "get_active_model",
     "LLMClient",
     "StreamChunk",
+    "StreamError",
     "create_client",
     "get_client",
     "TemplateLoader",

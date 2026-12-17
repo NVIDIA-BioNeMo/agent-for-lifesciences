@@ -91,16 +91,37 @@ export function showAtoms(
   plugin.managers.interactivity.lociSelects.select({ loci });
   if (options.focus) plugin.managers.camera.focusLoci(loci);
 
-  const residueKeys = new Set<string>();
-  const atomKeys = new Set<string>();
+  const labelResidueKeys = new Set<string>();
+  const labelAtomKeys = new Set<string>();
+  const authResidueKeys = new Set<string>();
+  const authAtomKeys = new Set<string>();
+  const authResidueNoInsKeys = new Set<string>();
+  const authAtomNoInsKeys = new Set<string>();
   StructureElement.Loci.forEachLocation(loci, (location) => {
-    const residue = `${SP.chain.label_asym_id(location)}:${SP.residue.label_seq_id(location)}`;
-    residueKeys.add(residue);
-    atomKeys.add(`${residue}:${SP.atom.label_atom_id(location)}`);
+    const labelRes = `${SP.chain.label_asym_id(location)}:${SP.residue.label_seq_id(location)}`;
+    labelResidueKeys.add(labelRes);
+    labelAtomKeys.add(`${labelRes}:${SP.atom.label_atom_id(location)}`);
+
+    const authChain = SP.chain.auth_asym_id(location);
+    const authSeq = SP.residue.auth_seq_id(location);
+    const ins = SP.residue.pdbx_PDB_ins_code(location) || '';
+    const authAtom = SP.atom.auth_atom_id(location);
+    authResidueKeys.add(`${authChain}:${authSeq}:${ins}`);
+    authAtomKeys.add(`${authChain}:${authSeq}:${ins}:${authAtom}`);
+    authResidueNoInsKeys.add(`${authChain}:${authSeq}`);
+    authAtomNoInsKeys.add(`${authChain}:${authSeq}:${authAtom}`);
   });
   return {
-    residues: residues.filter((r) => residueKeys.has(`${r.chain}:${r.seq}`)).length,
-    atoms: atoms.filter((a) => atomKeys.has(`${a.chain}:${a.seq}:${a.name}`)).length,
+    residues: residues.filter((r) =>
+      r.numbering === 'auth'
+        ? (r.insCode ? authResidueKeys.has(`${r.chain}:${r.seq}:${r.insCode}`) : authResidueNoInsKeys.has(`${r.chain}:${r.seq}`))
+        : labelResidueKeys.has(`${r.chain}:${r.seq}`)
+    ).length,
+    atoms: atoms.filter((a) =>
+      a.numbering === 'auth'
+        ? (a.insCode ? authAtomKeys.has(`${a.chain}:${a.seq}:${a.insCode}:${a.name}`) : authAtomNoInsKeys.has(`${a.chain}:${a.seq}:${a.name}`))
+        : labelAtomKeys.has(`${a.chain}:${a.seq}:${a.name}`)
+    ).length,
   };
 }
 
@@ -115,6 +136,43 @@ export function showResidues(
   options: { focus?: boolean } = {}
 ): number {
   return showAtoms(plugin, residues, [], options).residues;
+}
+
+/**
+ * What Mol* has selected in the loaded structure, by label ids: residues
+ * selected in full, and the atoms of residues selected only in part. The
+ * inverse of {@link showAtoms}. Null when nothing is selected.
+ */
+export function selectedPicks(
+  plugin: PluginUIContext
+): { residues: LabelResidue[]; atoms: LabelAtom[] } | null {
+  const structure = getStructure(plugin);
+  if (!structure) return null;
+  const loci = plugin.managers.structure.selection.getLoci(structure);
+  if (!StructureElement.Loci.is(loci) || StructureElement.Loci.isEmpty(loci)) return null;
+
+  const chosen = new Map<string, { chain: string; seq: number; names: string[] }>();
+  StructureElement.Loci.forEachLocation(loci, (location) => {
+    const chain = SP.chain.label_asym_id(location);
+    const seq = SP.residue.label_seq_id(location);
+    const key = `${chain}:${seq}`;
+    const entry = chosen.get(key);
+    if (entry) entry.names.push(SP.atom.label_atom_id(location));
+    else chosen.set(key, { chain, seq, names: [SP.atom.label_atom_id(location)] });
+  });
+  const totals = new Map<string, number>();
+  StructureElement.Loci.forEachLocation(Structure.toStructureElementLoci(structure), (location) => {
+    const key = `${SP.chain.label_asym_id(location)}:${SP.residue.label_seq_id(location)}`;
+    if (chosen.has(key)) totals.set(key, (totals.get(key) ?? 0) + 1);
+  });
+
+  const residues: LabelResidue[] = [];
+  const atoms: LabelAtom[] = [];
+  chosen.forEach((entry, key) => {
+    if (entry.names.length >= (totals.get(key) ?? 0)) residues.push({ chain: entry.chain, seq: entry.seq });
+    else for (const name of entry.names) atoms.push({ chain: entry.chain, seq: entry.seq, name });
+  });
+  return { residues, atoms };
 }
 
 /** Remove every colour applied with {@link paintResidues}. */

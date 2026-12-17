@@ -554,7 +554,7 @@ class TestRigidBatchDocking:
         from app.docking import run_rigid_batch_docking, VINA_GPU_ENABLED
 
         if not VINA_GPU_ENABLED:
-            pytest.skip("Box guard only active when VINA_GPU=true")
+            pytest.skip("Box guard only active when AEVOM_DOCKING_ENGINE=unidock")
 
         success, poses, aff, ms, gpu, idx, error = run_rigid_batch_docking(
             receptor_pdbqt="ATOM  1  N  ALA A 1  0.0 0.0 0.0 1.0 0.0  N",

@@ -41,18 +41,22 @@
 !prompts.md
 docs/
 
-# Build artifacts and caches
-__pycache__
-*.pyc
-*.pyo
-*.pyd
+# Build artifacts and caches. The **/ matters: a bare pattern matches only at
+# the context root. backend/api/**/__pycache__ is rewritten by every pytest run
+# in the devcontainer and by every container that bind-mounts backend/api (the
+# `make up` reset among them), and while it was in the context it invalidated
+# `COPY backend/api/` -- and everything after it -- on builds with no changes.
+**/__pycache__
+**/*.pyc
+**/*.pyo
+**/*.pyd
 .Python
 *.so
-.eggs
-*.egg-info
-.mypy_cache
-.pytest_cache
-.ruff_cache
+**/.eggs
+**/*.egg-info
+**/.mypy_cache
+**/.pytest_cache
+**/.ruff_cache
 .coverage
 htmlcov/
 
@@ -67,7 +71,7 @@ venv
 frontend/dist
 
 # Node modules (frontend has its own context, but backend uses root)
-node_modules
+**/node_modules
 .npm
 .pnpm-store
 
@@ -121,3 +125,6 @@ Desktop.ini
 # NIM skill (Dockerfiles, PDB fixtures, ~1.2 MB for proteinmpnn alone). Only
 # SKILL.md and references/ are loaded, so keep the rest out of the image.
 third_party/bionemo-agent-toolkit/nim-skills/*/evals/
+
+# Backend tests and their scientific fixtures are mounted only by test runners.
+backend/api/**/tests/

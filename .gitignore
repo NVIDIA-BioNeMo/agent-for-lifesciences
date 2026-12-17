@@ -84,6 +84,9 @@ htmlcov/
 # Development files
 tmp/
 
+# Raw frames from scripts/demo-gif; only docs/images/aevom-demo.gif is kept.
+scripts/demo-gif/out/
+
 # Harbor eval job output: trajectories, per-trial verdicts, gate.json, and the
 # scratch copy of the tool cache. Regenerated on every run. The fixtures under
 # evals/fixtures/ are committed on purpose and are not covered by this.
@@ -101,3 +104,22 @@ aevom-with-gym.code-workspace
 
 # Large training data (use cluster storage, not git)
 training/data/aevom_train.jsonl
+
+# Fetched datasets. This repository ships no third-party data: ChEMBL is
+# share-alike and the CACHE #7 structures are unpublished under the
+# challenge's participation terms, so neither may be redistributed here. The
+# scripts that fetch them are in scripts/assets/ and are committed; what they
+# produce is not. See assets/README.md.
+#
+# Documentation and templates survive, because provenance that is only in a
+# fetched file is provenance that vanishes on a fresh checkout. assets/ is
+# also listed in scripts/release/exclude.txt, so a populated working copy
+# cannot reach the public mirror even if these rules are bypassed.
+/assets/**
+!/assets/**/
+!/assets/**/README.md
+!/assets/**/*.template.json
+
+# Local OSV vulnerability scan outputs
+.osv-result.json
+.osv-plan.json

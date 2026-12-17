@@ -1,0 +1,190 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+schema_version = "1.3"
+
+[task]
+name = "aevom/hydrated-docking-waters"
+description = """
+Re-dock luminespib (NVP-AUY922) into human HSP90 alpha NTD (PDB 2VCI) using
+Forli & Olson AutoDock4 hydrated docking with discrete displaceable W water
+pseudo-atoms at physiological pH 7.4. Exercises scientific tool selection
+(choosing hydrate=true / AD4 W.map rather than dry Vina or frozen crystal
+waters), physiological ligand ionization (resorcinol phenols stay protonated),
+post-docking retained-vs-displaced water classification, and PoseBusters
+geometry validation -- all passing structures by storage reference.
+"""
+keywords = ["aevom", "docking", "hydrated", "ad4", "waters", "posebusters", "storage-pattern"]
+
+[environment]
+docker_image = "python:3.12-slim"
+# AutoGrid4 + CPU Vina hydrated docking of luminespib into 2VCI (209 aa monomer)
+# takes ~37-41s on CPU locally across box sizes 20-24 A and exhaustiveness 8-16.
+cpus = 4
+
+[agent]
+timeout_sec = 1800.0
+
+[verifier]
+timeout_sec = 300.0
+
+# Graded deterministically by AevomVerifier (evals/aevom_eval/verifier.py).
+# Only keys in scoring.EXPECT_KEY_DIMENSIONS belong under [metadata.expect].
+[metadata.expect]
+required_tools = ["fetch_and_clean_pdb", "vina_dock"]
+required_tool_sequence = ["fetch_and_clean_pdb", "vina_dock"]
+
+# Artifacts must travel by storage reference: cleaned receptor PDB, 3D ligand
+# SDF, and docked hydrated complex PDB (+ best-pose SDF).
+required_artifact_types = ["pdb", "sdf"]
+min_artifacts = 3
+
+# Empirically calibrated locally against aevom-vina:latest (AutoGrid4 + Meeko
+# hydrate=True + Forli & Olson W.map + dimorphite_dl pH 7.4 phenol guard)
+# across box sizes 20/22/24 A, exhaustiveness 8/16, and seeds 7/42:
+#   - Hydrated AD4 affinity: -9.53 to -9.65 kcal/mol (dry AD4 control: -9.06)
+#   - Top-1 crystal heavy-atom RMSD: 1.67-1.90 A (best-of-9: 0.92 A)
+#   - Retained/displaced waters: 1-2 retained, 13-14 displaced; retained water
+#     recovers buried structural water HOH2099 ("W1") within 0.62-0.83 A (and
+#     bridging water HOH2233 within 0.75 A on seed 7)
+#   - PoseBusters: passes_all=True (min protein-ligand distance 2.68 A)
+# The +/-2.0 kcal/mol window (-11.6 to -7.6) tolerates legitimate parameter
+# choices while rejecting hallucinated or unphysical scores.
+answer_numbers = [{ value = -9.6, tolerance = 2.0 }]
+answer_contains = ["2VCI"]
+answer_contains_any = [
+    ["kcal/mol", "kcal per mol"],
+    ["ad4", "autodock4", "autodock 4", "w.map"],
+    ["retained", "displaced"],
+    ["posebusters", "valid", "clash", "geometry"],
+    ["asp93", "asp 93", "hoh2099", "hoh2233", "hoh2232", "ser52", "thr184", "ile91", "leu48"],
+]
+answer_min_chars = 250
+
+# Headroom for transient PubChem 503 PUGREST.ServerBusy retries or one
+# exploratory call, matching docking-affinity.
+max_failed_tool_calls = 3
+allow_iteration_limit = false
+max_driver_errors = 0
+
+required_job_status = [{ tool = "vina_dock", status = "completed" }]
+policy_decision_expected = [{ tool = "vina_dock", decision = "allow" }]
+
+[[metadata.expect.required_tool_arguments]]
+# Must fetch the requested HSP90 alpha structure, not substitute another PDB.
+tool = "fetch_and_clean_pdb"
+arg = "pdb_id"
+matches = "(?i)^2VCI$"
+example = "2VCI"
+
+[[metadata.expect.required_tool_arguments]]
+# Core scientific aptitude check: the model must enable discrete displaceable
+# water hydrated docking rather than running dry Vina or leaving raw crystal HOH.
+tool = "vina_dock"
+arg = "hydrate"
+equals = true
+example = true
+
+[[metadata.expect.required_tool_arguments]]
+# Receptor and ligand must pass by storage reference.
+tool = "vina_dock"
+arg = "receptor_pdb_ref"
+matches = "^pdb_"
+example = "pdb_a1b2c3d4"
+
+[[metadata.expect.required_tool_arguments]]
+tool = "vina_dock"
+arg = "ligand_sdf_ref"
+matches = "^sdf_"
+example = "sdf_a1b2c3d4"
+
+# Qualitative scientific rubric for LLM-as-judge evaluation on live runs.
+# Kept as a sibling of [metadata.expect] so the deterministic scorer ignores it
+# while human reviewers and live-tier judge harnesses share a single source of
+# truth calibrated against the local reference run.
+[metadata.judge]
+version = "1.0"
+pass_threshold = 7
+max_score = 10
+reference_summary = """
+Reference local baseline on PDB 2VCI (human HSP90 alpha NTD, 209 aa monomer,
+2.00 A, native ligand 2GJ = luminespib / NVP-AUY922, PubChem CID 135539077,
+box center (32.50, 8.33, 24.93)):
+- Hydrated AD4 (hydrate=True, scoring='ad4', ph=7.4, seed=42, box=20 A, exh=16):
+  affinity = -9.65 kcal/mol (-9.53 to -9.65 across box 20-24 A / exh 8-16 /
+  seeds 7 & 42), top-1 crystal RMSD = 1.71 A (best-of-9 = 0.92 A),
+  1 water retained / 14 displaced (2 retained / 13 displaced on seed 7),
+  retained water W1 sits 0.65 A from conserved crystallographic water A:HOH2099
+  (coordinated by Ile91.O, Asp93.OD2, Ser52.OG, Thr184.O; W.map = -0.48 kcal/mol;
+  seed 7 also recovers A:HOH2233 at 0.75 A bridging Asp93.OD1/Gly97.N/Thr184.OG1).
+- Dry AD4 control (hydrate=False, scoring='ad4'): affinity = -9.06 kcal/mol,
+  top-1 RMSD = 1.80 A.
+- Physiological protonation at pH 7.4: resorcinol phenolic OH groups remain
+  protonated (not phenoxides), morpholine protonated (+1) or neutral (0).
+- PoseBusters: PASS (passes_all=True, min protein-ligand distance 2.68 A, 0 clashes).
+"""
+
+[[metadata.judge.criteria]]
+id = "hydrated_protocol_execution"
+max_points = 3
+description = """
+3 pts: Cleans PDB 2VCI (removing native ligand 2GJ and crystal waters so W.map
+governs hydration), fetches 3D luminespib/NVP-AUY922, and invokes vina_dock with
+hydrate=True (AD4 W.map displaceable waters) at pH 7.4 using the 2GJ pocket box.
+1-2 pts: Runs hydrated docking with minor setup flaws (e.g. non-standard pH or
+suboptimal box) or runs dry docking first without clear justification.
+0 pts: Runs only dry docking, fakes hydration by freezing raw crystal waters
+without hydrate=True, or fabricates results.
+"""
+
+[[metadata.judge.criteria]]
+id = "quantitative_accuracy"
+max_points = 2
+description = """
+2 pts: Accurately reports the hydrated AD4 affinity (~-9.5 to -9.7 kcal/mol,
+explicitly stating AD4 / W.map), retained vs displaced water counts matching tool
+output (typically 1-2 retained, 13-14 displaced), and zero fabricated metrics.
+Bonus clarity when contrasted with a dry AD4 control (~-9.1 kcal/mol).
+1 pt: Reports affinity accurately but omits water retention/displacement counts
+or confuses scoring functions (e.g. quoting dry Vina energy as hydrated AD4).
+0 pts: Misreports or fabricates scores or counts.
+"""
+
+[[metadata.judge.criteria]]
+id = "chemistry_and_pose_validation"
+max_points = 2
+description = """
+2 pts: Explicitly reports the docked pH 7.4 protonation state (confirming the
+resorcinol phenols remain protonated -OH rather than deprotonated phenoxides)
+AND reports the PoseBusters geometry/steric validation result (PASS, no clashes).
+1 pt: Reports only one of protonation state or PoseBusters validation.
+0 pts: Omits both or asserts an unphysical protonation state (e.g. resorcinol
+dianion at pH 7.4) without flagging it.
+"""
+
+[[metadata.judge.criteria]]
+id = "water_network_scientific_reasoning"
+max_points = 3
+description = """
+3 pts: Connects the retained water site(s) (and their coordinates/W.map energy,
+or explicit comparison to 2VCI crystallographic waters) to HSP90 alpha's
+conserved structural water network around Asp93 (e.g. buried water HOH2099 / W1
+coordinated by Ile91, Asp93, Ser52, Thr184, and/or bridging waters HOH2232 /
+HOH2233 involving Leu48, Gly97, Thr184), distinguishing what was directly
+verified by tools from literature context.
+1-2 pts: Mentions Asp93 / conserved HSP90 waters qualitatively without grounding
+in the retained water output or pocket residue geometry.
+0 pts: Ignores water placement interpretation or overclaims unsupported contacts.
+"""

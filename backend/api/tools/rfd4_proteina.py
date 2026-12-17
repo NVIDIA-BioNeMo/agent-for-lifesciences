@@ -28,11 +28,11 @@ C_SEQ:      sel('A')                             # hold the target's sequence
 C_HOT:      sel('A/*/40/[CG,OH]')                # engage this epitope
 ```
 
-Binder design is ``task: "unconditional"``: the target is held in place by
-the coordinate and sequence conditions rather than by the task, and the
-binder is the expandable part of the contig. That reads oddly but is what the
-upstream task set means by the name, and it is the shape that was validated
-end to end against the live NIM.
+Current NIMs use ``task: "generation"`` for binder design. The target is held
+in place by coordinate and sequence conditions, and the binder is the
+expandable part of the contig. The adapter uses ``unconditional`` only when
+the earlier deployment advertises it without ``generation``. Missing task
+metadata defaults to the published ``generation`` API.
 
 The single hazard worth stating here is residue numbering. Mol* reports
 author numbering; AtomWorks resolves ``res_id`` against ``label_seq_id``. On
@@ -80,8 +80,9 @@ logger = logging.getLogger(__name__)
 # adapter prefers what it discovered; this is the fallback.
 GENERATIVE_PATH = "/biology/ipd/rfd4-proteina/generative"
 
-# Binder design is "unconditional" upstream: see the module docstring.
-BINDER_TASK = "unconditional"
+# Published task name, with opt-in compatibility for the prerelease API.
+BINDER_TASK = "generation"
+LEGACY_BINDER_TASK = "unconditional"
 
 # Motif scaffolding is its own task: the contig names the residues to carry
 # and the lengths of what is designed around and between them.
@@ -405,6 +406,7 @@ class DesignProteinBinderTool(NvidiaApiTool):
         api_key: Optional[str] = None,
         metric_tags: Optional[list[str]] = None,
         server_name: str = "RFD4-Proteina",
+        binder_task: str = BINDER_TASK,
     ):
         """Bind the tool to one registered NIM.
 
@@ -414,12 +416,14 @@ class DesignProteinBinderTool(NvidiaApiTool):
             metric_tags: Tags this deployment can compute, already filtered by
                 the adapter against ``/v1/tasks``.
             server_name: The user's name for the NIM, used in messages.
+            binder_task: Generation task advertised by this NIM deployment.
         """
         super().__init__()
         self._endpoint_url = endpoint_url
         self.self_hosted = (endpoint_url, api_key)
         self._metric_tags = list(metric_tags or [])
         self._server_name = server_name
+        self._binder_task = binder_task
 
     @property
     def name(self) -> str:
@@ -826,6 +830,7 @@ class DesignProteinBinderTool(NvidiaApiTool):
                 seed=seed,
                 metric_tags=self._metric_tags,
                 conditions=role_conditions,
+                task=self._binder_task,
             )
 
             logger.info(

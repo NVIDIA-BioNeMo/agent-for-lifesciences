@@ -35,6 +35,7 @@ import pubchempy as pcp
 from api.storage import (
     ArtifactNotFoundError,
     InvalidReferenceError,
+    first_record_note,
     format_storage_message,
 )
 
@@ -577,8 +578,29 @@ class VisualizeSdfTool(BaseTool):
 
         logger.info(f"Visualizing SDF {sdf_ref} as '{display_label}'")
 
-        return ToolResult.sdf_3d(
+        from ._structure_summary import format_sdf_digest, summarize_sdf
+
+        summary = summarize_sdf(sdf_data)
+        smiles = metadata.get("smiles") or metadata.get("isomeric_smiles")
+        digest = format_sdf_digest(summary, smiles=smiles)
+
+        result = ToolResult.sdf_3d(
             sdf_data=sdf_data,
             label=display_label,
-            metadata={"sdf_ref": sdf_ref},
+            metadata={"sdf_ref": sdf_ref, "sdf_summary": summary},
         )
+        msg = (
+            f"3D structure of {display_label} ({sdf_ref}) is now displayed in the viewer "
+            "for the human user (you cannot see the rendered pixels)."
+        )
+        if digest:
+            msg += f"\nStructure summary: {digest}."
+        msg += (
+            f"\nTo inspect atom indices, coordinates, or pocket fit yourself, load "
+            f"'{sdf_ref}' in python_execute with aevom.load_rdkit_mol('{sdf_ref}')."
+        )
+        note = await first_record_note(self._storage, sdf_ref)
+        if note:
+            msg = f"{msg} {note}"
+        result.response_override = msg
+        return result

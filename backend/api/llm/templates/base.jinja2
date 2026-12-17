@@ -27,7 +27,9 @@ Variables available:
 - system_prompt: The main system prompt content (from prompts.md)
 - supports_reasoning: Whether the model supports reasoning mode
 - model_name: The model identifier
-- tools: List of available tool schemas (optional)
+- tools: List of available tool schemas (optional). Only its presence is used:
+  the schemas already go out with every request, so listing them here would
+  send every description twice.
 #}
 
 {# Main system prompt content - this is the base Aevom prompt #}
@@ -54,12 +56,7 @@ You have reasoning capabilities enabled. When working through complex problems:
 
 ## Available Tools
 
-You have access to the following tools. Use them when appropriate to accomplish the user's request:
-{% for tool in tools %}
-- **{{ tool.function.name }}**: {{ tool.function.description }}
-{% endfor %}
-
-When you need to use a tool, call it using the function calling API. Wait for tool results before proceeding.
+You have access to tools through the function calling API; their names, descriptions and parameters are provided with each request. Use them when appropriate to accomplish the user's request, and wait for tool results before proceeding.
 {% endif %}
 {% endblock %}
 

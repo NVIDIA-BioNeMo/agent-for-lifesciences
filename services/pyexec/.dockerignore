@@ -16,16 +16,16 @@
 # PyExec Service Docker Build Context Exclusions
 
 # Python cache
-__pycache__
-*.pyc
-*.pyo
+**/__pycache__
+**/*.pyc
+**/*.pyo
 *.pyd
 .Python
 *.so
 .eggs
 *.egg-info
-.mypy_cache
-.pytest_cache
+**/.mypy_cache
+**/.pytest_cache
 
 # Editor/IDE
 .vscode

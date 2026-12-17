@@ -270,7 +270,10 @@ class ProbeGridTool(ContainerTool):
         except (KeyError, binascii.Error, ValueError) as exc:
             return ToolResult.error(f"Probe grid returned an unreadable grid: {exc}")
 
-        minima = response.get("minima") or []
+        from ._structure_summary import annotate_probe_minima
+
+        raw_minima = response.get("minima") or []
+        minima = annotate_probe_minima(receptor_content, raw_minima)
         shape = response.get("shape") or []
         metadata = {
             "source": "probe_grid",
@@ -297,6 +300,32 @@ class ProbeGridTool(ContainerTool):
             or f"Probe energy grid for {receptor_pdb_ref} at {tuple(center)}",
         )
 
+        minima_json_ref: str | None = None
+        if minima:
+            import json as _json
+
+            minima_payload = {
+                "receptor_ref": receptor_pdb_ref,
+                "grid_ref": grid_ref,
+                "center": [float(v) for v in center],
+                "size": [float(v) for v in size],
+                "spacing": response.get("spacing"),
+                "probes": response.get("probes"),
+                "minima": minima,
+            }
+            minima_json_ref = await self._storage.store(
+                data_type="json",
+                content=_json.dumps(minima_payload, indent=2).encode("utf-8"),
+                metadata={
+                    "source": "probe_grid",
+                    "receptor_ref": receptor_pdb_ref,
+                    "grid_ref": grid_ref,
+                },
+                description=f"Annotated probe minima for {receptor_pdb_ref}",
+            )
+            metadata["minima_json_ref"] = minima_json_ref
+            metadata["outputs"] = {"grid": grid_ref, "minima_json": minima_json_ref}
+
         logger.info(
             "Probe grid stored as %s: shape=%s, %d minima",
             grid_ref,
@@ -307,12 +336,20 @@ class ProbeGridTool(ContainerTool):
         return ToolResult.data_reference(
             reference=grid_ref,
             data_type="array",
-            message=self._format_message(grid_ref, response, minima),
+            message=self._format_message(
+                grid_ref, response, minima, minima_json_ref=minima_json_ref
+            ),
             metadata=metadata,
         )
 
     @staticmethod
-    def _format_message(grid_ref: str, response: dict, minima: list) -> str:
+    def _format_message(
+        grid_ref: str,
+        response: dict,
+        minima: list,
+        *,
+        minima_json_ref: str | None = None,
+    ) -> str:
         probes = response.get("probes") or []
         shape = response.get("shape") or []
         origin = response.get("origin") or []
@@ -340,10 +377,23 @@ class ProbeGridTool(ContainerTool):
         if minima:
             message += "\nRanked minima (kcal/mol, most favourable first):\n"
             for m in minima:
+                env_parts: list[str] = []
+                contacts = m.get("nearest_contacts") or []
+                if contacts:
+                    env_parts.append(
+                        "near "
+                        + ", ".join(
+                            f"{c['residue']}({c['chain']}):{c['atom']} ({c['distance']:.1f} A)"
+                            for c in contacts
+                        )
+                    )
+                if m.get("burial_residues_5A") is not None:
+                    env_parts.append(f"burial={m['burial_residues_5A']} res/5A")
+                env = f" -- {'; '.join(env_parts)}" if env_parts else ""
                 message += (
                     f"- {m['family']:<14s} ({m['probe']}) at "
                     f"({m['x']:.2f}, {m['y']:.2f}, {m['z']:.2f}): "
-                    f"{m['energy']:.3f}\n"
+                    f"{m['energy']:.3f}{env}\n"
                 )
             message += (
                 "\nA family names the ligand atom that belongs at that point: an "
@@ -351,6 +401,12 @@ class ProbeGridTool(ContainerTool):
                 "single-atom energies, so compare them with each other rather "
                 "than with a docking score."
             )
+            if minima_json_ref:
+                message += (
+                    f"\nAnnotated minima with neighboring receptor atoms stored as "
+                    f"'{minima_json_ref}' (load in python_execute with "
+                    f"aevom.load('{minima_json_ref}'))."
+                )
         else:
             message += (
                 "\nNo favourable minima found. The box may be centred off the "

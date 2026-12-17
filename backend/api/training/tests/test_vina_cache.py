@@ -269,3 +269,68 @@ class TestBuildCachedVinaResult:
                 storage=storage,
             )
         storage.store.assert_not_called()
+
+
+class TestBuildCachedVinaResultGuardsAndOffload:
+    """Tests that do not require the local dataset directory."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad_ref", ["", "   ", None])
+    async def test_missing_receptor_pdb_ref_raises_before_storage_retrieve(
+        self, tmp_path, bad_ref
+    ):
+        pdbqt = tmp_path / "docked.pdbqt"
+        pdbqt.write_text("MODEL 1\nENDMDL\n")
+        entry = VinaCacheEntry(
+            cached_affinity=-8.5,
+            docked_pdbqt_path=pdbqt,
+            source_sdf_path=tmp_path / "winner.sdf",
+        )
+        storage = MagicMock()
+        storage.retrieve = AsyncMock()
+        storage.store = AsyncMock()
+
+        args = {"ligand_sdf_ref": "sdf_abc12345"}
+        if bad_ref is not None:
+            args["receptor_pdb_ref"] = bad_ref
+
+        with pytest.raises(ValueError, match="receptor_pdb_ref is required"):
+            await build_cached_vina_result(entry=entry, arguments=args, storage=storage)
+        storage.retrieve.assert_not_called()
+        storage.store.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_offloads_pdbqt_read_and_pdb_assembly_to_thread(
+        self, tmp_path, monkeypatch
+    ):
+        import asyncio as _asyncio
+        import api.training.vina_cache as vc_mod
+
+        pdbqt = tmp_path / "docked.pdbqt"
+        pdbqt.write_text("DUMMY")
+        entry = VinaCacheEntry(
+            cached_affinity=-8.2,
+            docked_pdbqt_path=pdbqt,
+            source_sdf_path=tmp_path / "winner.sdf",
+        )
+        storage = MagicMock()
+        storage.retrieve = AsyncMock(return_value=b"ATOM receptor\nEND\n")
+        storage.store = AsyncMock(return_value="pdb_assembled1")
+
+        offloaded_calls = []
+
+        async def spy_to_thread(fn, *args, **kwargs):
+            offloaded_calls.append((fn, args))
+            return ("ATOM complex\nEND\n", "LIG")
+
+        monkeypatch.setattr(_asyncio, "to_thread", spy_to_thread)
+
+        result = await build_cached_vina_result(
+            entry=entry,
+            arguments={"receptor_pdb_ref": "pdb_rec12345", "ligand_sdf_ref": "sdf_lig"},
+            storage=storage,
+        )
+        assert result.data == "pdb_assembled1"
+        assert len(offloaded_calls) == 1
+        assert offloaded_calls[0][0] is vc_mod._assemble_cached_complex_sync
+        assert offloaded_calls[0][1][0] == pdbqt

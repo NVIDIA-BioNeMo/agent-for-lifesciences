@@ -28,6 +28,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from api.alembic.helpers import column_exists, index_exists, table_exists
+
 revision: str = '0004'
 down_revision: Union[str, None] = '0003'
 branch_labels: Union[str, Sequence[str], None] = None
@@ -35,15 +37,19 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.add_column(
-        'data_artifacts',
-        sa.Column('session_id', sa.String(64), nullable=True)
-    )
-    op.create_index(
-        'ix_data_artifacts_session_id',
-        'data_artifacts',
-        ['session_id']
-    )
+    if not table_exists('data_artifacts'):
+        return
+    if not column_exists('data_artifacts', 'session_id'):
+        op.add_column(
+            'data_artifacts',
+            sa.Column('session_id', sa.String(64), nullable=True),
+        )
+    if not index_exists('data_artifacts', 'ix_data_artifacts_session_id'):
+        op.create_index(
+            'ix_data_artifacts_session_id',
+            'data_artifacts',
+            ['session_id'],
+        )
 
 
 def downgrade() -> None:

@@ -23,10 +23,6 @@ from api.training.judge import (
     JudgeResult,
     MockJudge,
 )
-from api.training.judge_prompts import (
-    JUDGE_PROMPTS,
-    get_judge_prompts,
-)
 
 
 class TestJudgePrompts:
@@ -58,39 +54,6 @@ class TestJudgePrompts:
         
         assert "SOUND" in prompts.sound_verdict_pattern
         assert "FLAWED" in prompts.flawed_verdict_pattern
-    
-    def test_get_judge_prompts_default(self):
-        """Test getting default judge prompts."""
-        prompts = get_judge_prompts("default")
-        
-        assert prompts is not None
-    
-    def test_get_judge_prompts_strict(self):
-        """Test getting strict scientific prompts."""
-        prompts = get_judge_prompts("strict_scientific")
-        
-        assert "system_prompt" in prompts
-        assert "SCIENTIFIC_METHOD" in prompts["system_prompt"]
-    
-    def test_get_judge_prompts_binary(self):
-        """Test getting binary prompts."""
-        prompts = get_judge_prompts("binary")
-        
-        assert "ACCEPT" in prompts["sound_verdict_pattern"]
-        assert "REJECT" in prompts["flawed_verdict_pattern"]
-    
-    def test_get_judge_prompts_unknown(self):
-        """Test error on unknown prompt set."""
-        with pytest.raises(ValueError):
-            get_judge_prompts("nonexistent_prompt_set")
-    
-    def test_all_prompt_sets_available(self):
-        """Test all prompt sets in registry."""
-        expected_sets = ["default", "strict_scientific", "gentle_mentor", "binary", "chemistry_detailed"]
-        
-        for name in expected_sets:
-            prompts = get_judge_prompts(name)
-            assert prompts is not None
 
 
 class TestJudgeResponseParsing:
@@ -838,6 +801,236 @@ class TestJudgeEndpointPool:
         assert call_log[0][1] == "m-bad"
         assert "good" in call_log[1][0]
         assert call_log[1][1] == "m-good"
+
+
+class TestJudgeSignalFixes:
+    """Regression tests for GRPO judge prompt, parser, and endpoint fixes."""
+
+    def test_tool_name_key_rendered_instead_of_unknown(self):
+        judge = LLMJudge(prompts=JudgePrompts(), model_url="http://localhost:8000/v1")
+        calls = [
+            {
+                "tool_name": "vina_dock",
+                "arguments": {"ligand": "sdf_12345678"},
+                "output": "Affinity: -9.1 kcal/mol",
+                "success": True,
+            },
+            {
+                "tool_name": "python_execute",
+                "arguments": {"code": "print(1)"},
+                "output": "1",
+                "success": True,
+            },
+        ]
+        rendered_calls = judge._format_tool_calls(calls)
+        assert "vina_dock" in rendered_calls
+        assert "python_execute" in rendered_calls
+        assert "unknown" not in rendered_calls
+
+        traces = [
+            {
+                "turn": 1,
+                "reasoning": "Docking ligand A first.",
+                "tool_name": "vina_dock",
+                "tool_args": '{"ligand": "sdf_12345678"}',
+                "tool_output": "Affinity: -9.1 kcal/mol",
+                "tool_success": True,
+            }
+        ]
+        rendered_trace = judge._format_reasoning_trace(
+            calls, "Final diagnosis.", reasoning_traces=traces
+        )
+        assert "--- Turn 1: vina_dock ---" in rendered_trace
+        assert "unknown" not in rendered_trace
+
+    def test_build_prompt_computes_delta_vina_and_reads_modification_fallback(self):
+        judge = LLMJudge(prompts=JudgePrompts(), model_url="http://localhost:8000/v1")
+        prompt = judge._build_prompt(
+            trajectory=[{"tool_name": "vina_dock", "output": "-9.2", "success": True}],
+            response="Compound B has a steric clash.",
+            ground_truth={
+                "sabotage_type": "steric_clash",
+                "winner_vina": -9.2,
+                "loser_vina": -5.7,
+                "modification": "Methylated ortho position",
+            },
+        )
+        assert "Score difference: 3.5 kcal/mol" in prompt
+        assert "Methylated ortho position" in prompt
+        assert "N/A kcal/mol" not in prompt
+        assert "N/A\n" not in prompt
+
+    def test_prometheus_prompt_and_request_params_vs_pool_model(self):
+        import asyncio
+        from unittest.mock import patch
+
+        prom_judge = LLMJudge(
+            prompts=JudgePrompts(),
+            model_url="http://10.0.0.8:9090/v1",
+            model_name="prometheus-7b-v2.0",
+            score_format="prometheus",
+        )
+        prom_prompt = prom_judge._build_prompt(
+            trajectory=[{"tool_name": "vina_dock", "output": "-9.0", "success": True}],
+            response="Diagnosis: steric clash.",
+            ground_truth={
+                "sabotage_type": "steric_clash",
+                "winner_vina": -9.0,
+                "loser_vina": -6.0,
+                "delta_vina": 3.0,
+                "modification_desc": "Added t-butyl",
+            },
+        )
+        assert "###Task Description:" in prom_prompt
+        assert "###Score Rubrics:" in prom_prompt
+        assert "[RESULT]" in prom_prompt
+        assert "LOGICAL_CONSISTENCY:" not in prom_prompt
+
+        captured = []
+
+        class FakeResp:
+            status_code = 200
+            headers = {}
+
+            def __init__(self, content):
+                self._content = content
+
+            def json(self):
+                return {"choices": [{"message": {"content": self._content}}]}
+
+            def raise_for_status(self):
+                return None
+
+        class FakeClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, headers, json):
+                captured.append(json)
+                if "prometheus" in json["model"]:
+                    return FakeResp("Solid reasoning grounded in Vina scores. [RESULT] 5")
+                return FakeResp(
+                    "LOGICAL_CONSISTENCY: 3\nDIFFERENTIATING_METRIC: 3\n"
+                    "HYPOTHESIS_GROUNDED: 3\nSCIENTIFIC_ACCURACY: 3\n"
+                    "EDIT_TESTS_HYPOTHESIS: 3\nDIAGNOSTIC_QUALITY: 1\nVERDICT: [[SOUND]]"
+                )
+
+        pool_judge = LLMJudge(
+            prompts=JudgePrompts(),
+            endpoints=[
+                JudgeEndpoint(
+                    name="nemotron",
+                    url="https://pool.test/v1",
+                    model="nvidia/nemotron-3-super",
+                    api_key="k",
+                )
+            ],
+        )
+
+        with patch("api.training.judge.httpx.AsyncClient", FakeClient):
+            prom_eval = asyncio.run(
+                prom_judge.evaluate(
+                    trajectory=[{"tool_name": "vina_dock", "output": "-9.0"}],
+                    response="Steric clash.",
+                    ground_truth={"sabotage_type": "steric_clash"},
+                )
+            )
+            pool_eval = asyncio.run(
+                pool_judge.evaluate(
+                    trajectory=[{"tool_name": "vina_dock", "output": "-9.0"}],
+                    response="Steric clash.",
+                    ground_truth={"sabotage_type": "steric_clash"},
+                )
+            )
+
+        from api.training.judge import DEFAULT_PROMETHEUS_SYSTEM_PROMPT
+
+        assert captured[0]["max_tokens"] == 1024
+        assert captured[0]["repetition_penalty"] == pytest.approx(1.1)
+        assert captured[0]["messages"][0]["content"] == DEFAULT_PROMETHEUS_SYSTEM_PROMPT
+        assert prom_eval["parse_ok"] is True
+        assert prom_eval["reward"] == pytest.approx(prom_judge.reward_scale)
+
+        assert captured[1]["max_tokens"] == 4096
+        assert "repetition_penalty" not in captured[1]
+        assert pool_eval["parse_ok"] is True
+
+    def test_parse_ok_false_when_output_has_no_rubric_or_result_token(self):
+        judge = LLMJudge(prompts=JudgePrompts(), score_format="prometheus")
+        bad_prom = judge._parse_response("Repeated text without any score token...")
+        assert bad_prom.parse_ok is False
+        assert bad_prom.reward == 0.0
+
+        aevom_judge = LLMJudge(prompts=JudgePrompts(), score_format="aevom")
+        bad_aevom = aevom_judge._parse_response("I think the model did okay overall.")
+        assert bad_aevom.parse_ok is False
+        assert bad_aevom.reward == 0.0
+
+    def test_from_config_honors_aevom_judge_served_name_env(self, tmp_path, monkeypatch):
+        import yaml
+
+        cfg_path = tmp_path / "judge.yaml"
+        cfg_path.write_text(yaml.safe_dump({"model_name": "yaml-default-name"}))
+        monkeypatch.setenv("AEVOM_JUDGE_SERVED_NAME", "prometheus-7b-v2.0")
+
+        judge = LLMJudge.from_config(str(cfg_path), model_url="http://10.0.0.9:9090/v1")
+        assert judge.model_name == "prometheus-7b-v2.0"
+
+    def test_final_response_not_duplicated_in_prompt(self):
+        sentinel = "UNIQUE_FINAL_RESPONSE_SENTINEL_V1206"
+        judge = LLMJudge(prompts=JudgePrompts(), model_url="http://localhost:8000/v1")
+        gt = {"sabotage_type": "steric_clash", "winner_vina": -9.0, "loser_vina": -6.0}
+        calls = [{"tool_name": "vina_dock", "output": "-9.0 kcal/mol", "success": True}]
+
+        aevom_p = judge._build_prompt(calls, sentinel, gt, use_prometheus=False)
+        prom_p = judge._build_prompt(calls, sentinel, gt, use_prometheus=True)
+        assert aevom_p.count(sentinel) == 1
+        assert prom_p.count(sentinel) == 1
+
+    def test_prompt_budget_truncation_prevents_context_overflow(self):
+        judge = LLMJudge(
+            prompts=JudgePrompts(),
+            model_url="http://localhost:8000/v1",
+            score_format="prometheus",
+            max_prompt_chars=6000,
+        )
+        huge_calls = [
+            {
+                "turn": i,
+                "tool_name": "python_execute",
+                "arguments": {"code": "x = 1\n" * 400},
+                "output": "result line\n" * 300,
+                "success": True,
+            }
+            for i in range(1, 12)
+        ]
+        huge_reasoning = [
+            {"turn": i, "reasoning": "deliberating " * 400} for i in range(1, 12)
+        ]
+        huge_final = "FINAL_START " + ("analysis " * 4000) + " FINAL_END"
+        gt = {
+            "sabotage_type": "electrostatic_repulsion",
+            "winner_vina": -9.5,
+            "loser_vina": -5.0,
+            "modification_desc": "Charge flip",
+        }
+        prompt = judge._build_prompt(
+            huge_calls,
+            huge_final,
+            gt,
+            reasoning_traces=huge_reasoning,
+            use_prometheus=True,
+        )
+        assert len(prompt) <= 6000
+        assert "electrostatic_repulsion" in prompt
+        assert "###Score Rubrics:" in prompt
+        assert "FINAL_START" in prompt and "FINAL_END" in prompt
 
 
 if __name__ == "__main__":

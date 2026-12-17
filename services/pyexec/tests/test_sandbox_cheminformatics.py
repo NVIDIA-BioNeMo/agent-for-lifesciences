@@ -204,6 +204,22 @@ class TestRdkitCornersStayReachable:
         assert result["success"] is True, result["error"]
         assert result["result"] > 1
 
+    def test_bond_orders_from_coordinates(self):
+        # rdDetermineBonds exists only when the rdkit base image is built with
+        # RDK_BUILD_XYZ2MOL_SUPPORT=ON. It is what reads a ligand's chemistry
+        # off a PDB residue that carries hydrogens but no bond orders.
+        result = execute_code(
+            "from rdkit import Chem\n"
+            "from rdkit.Chem import AllChem, rdDetermineBonds\n"
+            f'mol = Chem.AddHs(Chem.MolFromSmiles("{PHENETHYLAMINE}"))\n'
+            "AllChem.EmbedMolecule(mol, randomSeed=7)\n"
+            "bare = Chem.MolFromXYZBlock(Chem.MolToXYZBlock(mol))\n"
+            "rdDetermineBonds.DetermineBonds(bare, charge=0)\n"
+            "result = Chem.MolToSmiles(Chem.RemoveHs(bare))"
+        )
+        assert result["success"] is True, result["error"]
+        assert result["result"] == "NCCc1ccccc1"
+
 
 class TestOpenBabelIsUsable:
     """Format conversion and protonation, the two jobs RDKit does not cover.
@@ -323,6 +339,43 @@ class TestBiotiteIsUsable:
         assert len(result["result"]) == 3
 
 
+class TestTableHandlingMatchesTheReferenceEnvironment:
+    """The two imports a results table is normally read with.
+
+    Both are in the environment this benchmark's reference agent gets, and both
+    were absent here: a run lost calls to `Import of 'csv' is not allowed in
+    sandbox` while hand-splitting the CSV an oracle had just returned.
+    """
+
+    def test_pandas_imports(self):
+        # Not pd.__version__: the sandbox refuses attributes starting with an
+        # underscore, which is a separate rule and not what this is testing.
+        result = execute_code("import pandas as pd\nresult = str(type(pd.Series))")
+        assert result["success"] is True, result["error"]
+
+    def test_a_dataframe_can_rank_candidates(self):
+        # The actual use: sort a screen on a column and read off the winner.
+        result = execute_code(
+            "import pandas as pd\n"
+            "frame = pd.DataFrame([\n"
+            "    {'smiles': 'CCO', 'herg': 0.9},\n"
+            "    {'smiles': 'CCC', 'herg': 0.2},\n"
+            "])\n"
+            "result = frame.sort_values('herg').iloc[0]['smiles']\n"
+        )
+        assert result["success"] is True, result["error"]
+        assert result["result"] == "CCC"
+
+    def test_csv_imports(self):
+        result = execute_code(
+            "import csv\n"
+            "rows = list(csv.DictReader(['smiles,herg', 'CCO,0.4']))\n"
+            "result = rows[0]['herg']\n"
+        )
+        assert result["success"] is True, result["error"]
+        assert result["result"] == "0.4"
+
+
 class TestBiotiteNetworkAndSubprocessAreNotReachable:
     def test_importing_the_database_module_is_blocked(self):
         result = execute_code("import biotite.database.rcsb\nresult = 1")
@@ -348,3 +401,47 @@ class TestBiotiteNetworkAndSubprocessAreNotReachable:
     def test_the_error_says_where_structures_come_from_instead(self):
         result = execute_code("from biotite.database import rcsb\nresult = 1")
         assert "aevom" in result["error"]
+
+
+class TestScientificParameterAndStructureWrites:
+    """Attribute writes on RDKit EmbedParameters and biotite AtomArrays are normal idioms."""
+
+    def test_rdkit_etkdg_params_random_seed_assignment(self):
+        result = execute_code(
+            "from rdkit import Chem\n"
+            "from rdkit.Chem import AllChem\n"
+            "mol = Chem.AddHs(Chem.MolFromSmiles('CCO'))\n"
+            "params = AllChem.ETKDGv3()\n"
+            "params.randomSeed = 42\n"
+            "status = AllChem.EmbedMolecule(mol, params)\n"
+            "result = int(status)"
+        )
+        assert result["success"] is True, result["error"]
+        assert result["result"] == 0
+
+    def test_biotite_atom_array_attribute_assignment(self):
+        result = execute_code(
+            "import io\n"
+            "from biotite.structure.io.pdb import PDBFile\n"
+            f"pdb = PDBFile.read(io.StringIO({DIPEPTIDE_PDB!r}))\n"
+            "atoms = pdb.get_structure(model=1)\n"
+            "atoms.chain_id = ['B'] * len(atoms)\n"
+            "result = sorted(set(atoms.chain_id.tolist()))"
+        )
+        assert result["success"] is True, result["error"]
+        assert result["result"] == ["B"]
+
+    def test_scientific_modules_and_classes_remain_read_only(self):
+        mod_res = execute_code(
+            "from rdkit.Chem import AllChem\n"
+            "AllChem.ETKDGv3 = None"
+        )
+        assert mod_res["success"] is False
+        assert "Write operations are restricted" in mod_res["error"]
+
+        cls_res = execute_code(
+            "from rdkit import Chem\n"
+            "Chem.Mol.CustomAttr = 1"
+        )
+        assert cls_res["success"] is False
+        assert "Write operations are restricted" in cls_res["error"]

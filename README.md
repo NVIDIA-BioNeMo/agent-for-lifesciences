@@ -2,12 +2,16 @@
 
 Aevom is a domain-specific harness for agentic molecular science. It lets a frontier language model execute multi-step computational chemistry and structural biology workflows while molecular data, scientific state and tool execution remain outside the model. 
 
+![Aevom answering a question about gefitinib resistance: the agent finds the double-mutant EGFR kinase structure (PDB 4I22), loads it in the 3D viewer and highlights the residues that hold gefitinib in the pocket. A follow-up asks for the complete GLP-1 receptor transmembrane complex, which the agent loads (PDB 7KI0, bound to semaglutide), selecting and explaining each chain in turn.](docs/images/aevom-demo.gif)
+
 > **Not for production use.** Aevom is research-grade reference software, a
 > developer example of building scientific agents on NVIDIA's agent stack. It has
 > no user authentication, and it runs model-generated code. Keep it off the public
 > internet and read [SECURITY.md](./SECURITY.md) before you deploy it.
 
 See [docs/architecture/](./docs/architecture/1_system_overview.md) for the system architecture.
+
+Local GPU deployments can optionally [launch and attach RFD4, Boltz-2 and OpenFold3 NIMs](docs/local-nims.md).
 
 ## Quick Start
 
@@ -582,17 +586,19 @@ There are two paths, and picking the right one matters for how fast you iterate.
 
 ### Fast inner loop (no Docker)
 
-The backend suite — roughly 780 of the repo's ~800 tests — needs no containers.
-The devcontainer image ships pytest and the backend dependencies, so run it
-directly:
+The native Python suite (~4,400 tests across `backend/`, `evals/`, `benchmarks/`,
+and `scripts/`) and the frontend suite (`187` TypeScript/Mol\* tests) need no
+containers. The devcontainer image ships pytest and the backend dependencies, so
+run them directly:
 
 ```bash
-make test-fast        # whole backend suite, ~30s
+make test-fast        # all 7 pytest.ini suites (~4,400 tests, ~25s)
+cd frontend && npm test
 ```
 
 For a single file or a single test, call `pytest` directly. The root
-[pytest.ini](pytest.ini) puts `backend/` on `sys.path`, so this works from any
-directory:
+[pytest.ini](pytest.ini) puts `backend/`, `evals/`, `benchmarks/`, and
+`scripts/` on `sys.path`, so this works from any directory:
 
 ```bash
 pytest backend/api/tests/test_registry.py
@@ -610,32 +616,43 @@ running container does not survive one.
 
 ### Full gate (containers)
 
-Before pushing, run everything:
+Before pushing changes to microservices or storage, run the container gate:
 
 ```bash
 make test
 ```
 
-The remaining three suites genuinely need their images: `vina` shells out to the
-`vina` binary, `pyexec` needs the sandbox's RDKit stack, and `training` needs
-`nemo_gym`. Each suite executes inside the container image that already ships
-its dependencies. The runner ([scripts/run-tests.sh](scripts/run-tests.sh))
-builds the test images (reusing the cache from `make build-dev`) and runs each
-suite via `docker compose -f docker-compose.test.yml run`:
+The microservice and storage suites genuinely need their images (`rdkit`, `vina`,
+`pyexec`, `admet`, `plip`, `md`, `storage`, plus `training` when the
+`aevom-training` image is present). Each suite executes inside the container
+image that already ships its dependencies. The runner
+([scripts/run-tests.sh](scripts/run-tests.sh)) builds the test images (reusing
+the cache from `make build-dev`) and runs each suite via
+`docker compose -f docker-compose.test.yml run`:
 
-| Suite      | Image            | Tests                                                      |
-| ---------- | ---------------- | ---------------------------------------------------------- |
-| `backend`  | backend          | `backend/api/tests`, `api/tools/tests`, `api/training/tests` |
-| `vina`     | vina (`cpu-final`) | `services/vina/tests`                                    |
-| `pyexec`   | pyexec           | `services/pyexec/tests`                                    |
-| `training` | `aevom-training` | `training/tests` (NeMo-Gym agent suite)                    |
+| Suite      | Image              | Tests                                                        |
+| ---------- | ------------------ | ------------------------------------------------------------ |
+| `backend`  | backend            | `backend/api/tests`, `api/tools/tests`, `api/training/tests` |
+| `rdkit`    | rdkit              | `services/rdkit/tests`                                       |
+| `vina`     | vina (`cpu-final`) | `services/vina/tests`                                        |
+| `pyexec`   | pyexec             | `services/pyexec/tests`                                      |
+| `admet`    | admet              | `services/admet/tests`                                       |
+| `plip`     | plip               | `services/plip/tests`                                        |
+| `md`       | md (`cpu-final`)   | `services/md/tests`                                          |
+| `storage`  | backend + s3       | `backend/api/storage/tests`                                  |
+| `training` | `aevom-training`   | `training/tests` (NeMo-Gym agent suite)                      |
 
 Run a single suite via its `make` target:
 
 ```bash
 make test-backend    # backend image suite
+make test-rdkit      # rdkit image suite
 make test-vina       # vina image suite
 make test-pyexec     # pyexec image suite
+make test-admet      # admet image suite
+make test-plip       # plip image suite
+make test-md         # md image suite (OpenMM CPU)
+make test-storage    # S3 blob-store integration suite
 make test-training   # NeMo-Gym suite (aevom-training image)
 ```
 
@@ -722,24 +739,34 @@ CC-BY-4.0 terms. See its [licensing overview](third_party/bionemo-agent-toolkit/
 [Apache-2.0 text](third_party/bionemo-agent-toolkit/LICENSE-APACHE-2.0), and
 [CC-BY-4.0 text](third_party/bionemo-agent-toolkit/LICENSE-CC-BY-4.0).
 
-The toolkit contains two vendored copies of Google DeepMind's science-skills,
+The toolkit contains three vendored copies of Google DeepMind's science-skills,
 each licensed under Apache-2.0:
 
-- [Plugin copy license](third_party/bionemo-agent-toolkit/plugins/bionemo-agent-toolkit/skills/complexa-binder-design/vendor/science-skills/LICENSE).
-- [Workflow copy license](third_party/bionemo-agent-toolkit/workflows/generative_protein_binder_design/complexa-binder-design/vendor/science-skills/LICENSE).
+- [Skills-tree copy license](third_party/bionemo-agent-toolkit/skills/bionemo-agent-toolkit/skills/complexa-binder-design/vendor/science-skills/LICENSE).
+- [Verified-plugin copy license](third_party/bionemo-agent-toolkit/verified-plugins/nvidia-bionemo/skills/complexa-binder-design/vendor/science-skills/LICENSE).
+- [Workflow copy license](third_party/bionemo-agent-toolkit/workflows/generative-protein-binder-design/complexa-binder-design/vendor/science-skills/LICENSE).
 
-We retain the toolkit's four per-skill Apache-2.0 license files:
+The toolkit also bundles a verbatim copy of Dr. Roland Dunbrack's
+[ipSAE](https://github.com/dunbracklab/IPSAE) (`ipsae.py`, commit
+`6174cf9e`), licensed under MIT:
 
-- [complexa-binder-design plugin license](third_party/bionemo-agent-toolkit/plugins/bionemo-agent-toolkit/skills/complexa-binder-design/LICENSE).
-- [protein-binder-design plugin license](third_party/bionemo-agent-toolkit/plugins/bionemo-agent-toolkit/skills/protein-binder-design/LICENSE).
-- [complexa-binder-design workflow license](third_party/bionemo-agent-toolkit/workflows/generative_protein_binder_design/complexa-binder-design/LICENSE).
-- [protein-binder-design workflow license](third_party/bionemo-agent-toolkit/workflows/generative_protein_binder_design/protein-binder-design/LICENSE).
+- [ipSAE license](third_party/bionemo-agent-toolkit/verified-plugins/nvidia-bionemo/skills/complexa-binder-design/vendor/ipsae/LICENSE).
+
+We retain the toolkit's six per-skill Apache-2.0 license files:
+
+- [complexa-binder-design skills-tree license](third_party/bionemo-agent-toolkit/skills/bionemo-agent-toolkit/skills/complexa-binder-design/LICENSE).
+- [protein-binder-design skills-tree license](third_party/bionemo-agent-toolkit/skills/bionemo-agent-toolkit/skills/protein-binder-design/LICENSE).
+- [complexa-binder-design verified-plugin license](third_party/bionemo-agent-toolkit/verified-plugins/nvidia-bionemo/skills/complexa-binder-design/LICENSE).
+- [protein-binder-design verified-plugin license](third_party/bionemo-agent-toolkit/verified-plugins/nvidia-bionemo/skills/protein-binder-design/LICENSE).
+- [complexa-binder-design workflow license](third_party/bionemo-agent-toolkit/workflows/generative-protein-binder-design/complexa-binder-design/LICENSE).
+- [protein-binder-design workflow license](third_party/bionemo-agent-toolkit/workflows/generative-protein-binder-design/protein-binder-design/LICENSE).
 
 These directories are self-contained skills that can be distributed or copied
 individually. Keeping their upstream license files preserves the license text
 when a skill is separated from the toolkit or Aevom; the repetition does not
-change their licensing. We also preserve the science-skills licenses and all
-upstream attribution notices.
+change their licensing. None of the science-skills or ipSAE directories are
+copied into Aevom's container images; we preserve their licenses and all
+upstream attribution notices in source checkouts.
 
 `make submodules` applies the tracked [toolkit copyright-header correction](third_party/patches/bionemo-agent-toolkit-prune-orphans-copyright.patch)
 to `.github/scripts/prune-orphans.sh`, preserving its Apache-2.0 license and

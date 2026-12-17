@@ -79,17 +79,46 @@ services:
       - VINA_SERVICE_URL=http://vina:8000
       - ADMET_SERVICE_URL=http://admet:8000
       - PLIP_SERVICE_URL=http://plip:8000
+      # Setting this is what offers the MD tools to the model.
+      - MD_SERVICE_URL=http://md:8000
+      # Setting this is what offers the GNINA CNN rescoring tool to the model.
+      - GNINA_SERVICE_URL=http://gnina:8000
+      # Session data is cleared once per stack start by `python -m api.db.reset`
+      # (the Makefile runs it), not by every backend start: reloads keep jobs.
+      - AEVOM_RESET_EPHEMERAL_ON_START=${AEVOM_RESET_EPHEMERAL_ON_START:-false}
+      # Large artifacts go to the s3 service; AEVOM_BLOB_BACKEND=db keeps
+      # everything in Postgres (Stage 1 behaviour, size caps on).
+      - AEVOM_BLOB_BACKEND=${AEVOM_BLOB_BACKEND:-s3}
+      - AEVOM_S3_ENDPOINT=${AEVOM_S3_ENDPOINT:-http://s3:8333}
+      - AEVOM_S3_BUCKET=${AEVOM_S3_BUCKET:-aevom-artifacts}
+      - AEVOM_S3_REGION=${AEVOM_S3_REGION:-us-east-1}
+      - AEVOM_S3_ACCESS_KEY=${AEVOM_S3_ACCESS_KEY:-aevom-dev}
+      - AEVOM_S3_SECRET_KEY=${AEVOM_S3_SECRET_KEY:-aevom-dev-secret-not-for-production}
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
       - AEVOM_MODEL=${AEVOM_MODEL:-nemotron-3-5-super-vl}
       - PHOENIX_COLLECTOR_ENDPOINT=http://phoenix:4317
       - REDIS_URL=redis://redis:6379/0
+      # structure_query resolves its pdb_ref and runs the MolQL here. Unset,
+      # it asks the browser instead, which can only see the one structure the
+      # viewer holds and so answers about that rather than about the ref.
+      - MOLSTAR_SERVICE_URL=${MOLSTAR_SERVICE_URL:-http://molstar-headless:8020}
       - PHOENIX_PROJECT_NAME=aevom
+      - PHOENIX_OPS_PROJECT_NAME=aevom-ops
       # Version from git tag (for feedback annotation versioning)
       - VERSION_NUMBER=${VERSION:-0.0.0-dev}
       - AEVOM_FEAT_STORAGE_ACCESS_API=${AEVOM_FEAT_STORAGE_ACCESS_API:-true}
       # TRUE offers the model the generic http_request tool (any host in
       # HTTP_TOOL_ALLOWED_HOSTS). Skill endpoint tools do not need it.
       - AEVOM_FEAT_HTTP_REQUEST_TOOL=${AEVOM_FEAT_HTTP_REQUEST_TOOL:-false}
+      # boltz2 and openfold3 align each protein chain unless the call says
+      # msa='none'; "nim" or "colabfold" (AEVOM_COLABFOLD_URL) serves the search.
+      - AEVOM_MSA_DEFAULT=${AEVOM_MSA_DEFAULT:-auto}
+      - AEVOM_MSA_BACKEND=${AEVOM_MSA_BACKEND:-nim}
+      - AEVOM_COLABFOLD_URL=${AEVOM_COLABFOLD_URL:-https://api.colabfold.com}
+      # Serve AEVOM_MSA_BACKEND from seeded cache only, and/or name a second
+      # backend for when the first has nothing.
+      - AEVOM_MSA_CACHE_ONLY=${AEVOM_MSA_CACHE_ONLY:-false}
+      - AEVOM_MSA_FALLBACK_BACKEND=${AEVOM_MSA_FALLBACK_BACKEND:-}
       # The owner cookie is Secure by default; this stack serves plain HTTP,
       # where a browser would drop a Secure cookie and every request would 401.
       - AEVOM_COOKIE_SECURE=${AEVOM_COOKIE_SECURE:-false}
@@ -120,6 +149,8 @@ services:
         condition: service_healthy
       plip:
         condition: service_healthy
+      molstar-headless:
+        condition: service_healthy
       redis:
         condition: service_healthy
       # Started, not healthy: the ensemble takes seconds to load, and no other
@@ -127,6 +158,14 @@ services:
       # it is called before the weights are in memory.
       admet:
         condition: service_started
+      # Started, not healthy: MD jobs run in the background, and the tools
+      # report an unreachable service themselves.
+      md:
+        condition: service_started
+      gnina:
+        condition: service_started
+      s3:
+        condition: service_healthy
     restart: unless-stopped
 
   postgres:
@@ -151,6 +190,11 @@ services:
     image: aevom-rdkit:latest
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - CHEMSPACE_INDEX_DIR=${CHEMSPACE_INDEX_DIR:-/data/chemspace}
+    volumes:
+      # Optional read-only mount for a self-hosted open chemical space index
+      # (built offline via scripts/build_chemspace_index.py; zero Enamine catalogs).
+      - ${AEVOM_CHEMSPACE_INDEX_DIR:-./data/chemspace}:/data/chemspace:ro
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 10s
@@ -183,7 +227,11 @@ services:
     image: aevom-vina:latest
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - VINA_GPU=false
+      # Overridable from .env. `unidock` additionally needs the gpu-final image
+      # and a GPU, which docker-compose.gpu.yml provides; asking for it here
+      # falls back to CPU Vina with a logged reason, because this image carries
+      # no unidock binary.
+      - AEVOM_DOCKING_ENGINE=${AEVOM_DOCKING_ENGINE:-vina}
       - CONFORMER_COUNT=${CONFORMER_COUNT:-50}
       - ROT_BOND_THRESHOLD=${ROT_BOND_THRESHOLD:-15}
     healthcheck:
@@ -227,6 +275,63 @@ services:
       retries: 3
     restart: unless-stopped
 
+  # S3-compatible object store for large artifacts (ADR 0002): MD trajectories
+  # and anything over AEVOM_BLOB_MIN_BYTES. Session data is ephemeral; the reset
+  # at every stack start empties the sessions/ prefix. The credentials in
+  # deploy/dev/seaweedfs-s3.json are a fixed dev identity, not a secret: they only
+  # open this container on the compose network. Published on loopback only, for
+  # `make s3-ls` or the aws CLI.
+  s3:
+    image: chrislusf/seaweedfs:4.50
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json"]
+    volumes:
+      - s3_data:/data
+      - ${HOST_PROJECT_PATH:-.}/deploy/dev/seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+    ports:
+      - "127.0.0.1:${S3_HOST_PORT:-18333}:8333"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+    restart: unless-stopped
+
+  md:
+    build:
+      context: ./services/md
+      dockerfile: Dockerfile
+      target: cpu-final # OpenMM's CPU platform; docker-compose.gpu.yml adds the GPU
+    image: aevom-md:latest
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - MD_OTLP_TRACES_ENDPOINT=${MD_OTLP_TRACES_ENDPOINT:-http://phoenix:6006/v1/traces}
+      - PHOENIX_OPS_PROJECT_NAME=${PHOENIX_OPS_PROJECT_NAME:-aevom-ops}
+    healthcheck:
+      # The image has no curl, and an exec'd check gets no micromamba activation.
+      test: ["CMD", "/opt/conda/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
+  gnina:
+    build:
+      context: ./services/gnina
+      dockerfile: Dockerfile
+      target: cpu-final # Default to CPU (--no_gpu); docker-compose.gpu.yml adds CUDA
+    image: aevom-gnina:latest
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    restart: unless-stopped
+
   molstar-headless:
     build:
       context: ./services/molstar-headless
@@ -256,7 +361,7 @@ services:
     restart: unless-stopped
 
   phoenix:
-    image: arizephoenix/phoenix:version-13.0.3
+    image: arizephoenix/phoenix:version-15.7.0
     ports:
       - "6080:6006" # Host port 6080 -> container port 6006
     environment:
@@ -274,6 +379,8 @@ networks:
 
 volumes:
   postgres_data:
+    driver: local
+  s3_data:
     driver: local
   phoenix_data:
     driver: local

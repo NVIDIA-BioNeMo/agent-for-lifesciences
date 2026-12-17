@@ -29,7 +29,7 @@ from .session import (
     SessionNotFoundError,
     ReferenceNotAllowedError,
 )
-from .routes import router as sandbox_router
+from .routes import router as sandbox_router, set_sandbox_storage_resolver
 
 __all__ = [
     "SandboxSession",
@@ -39,4 +39,5 @@ __all__ = [
     "SessionNotFoundError",
     "ReferenceNotAllowedError",
     "sandbox_router",
+    "set_sandbox_storage_resolver",
 ]

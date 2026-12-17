@@ -86,12 +86,26 @@ class TestAllowlist:
         assert {skill.id for skill in registry.list()} == {
             "example_skill",
             "fragment-assembly",
+            "lead-optimization",
+            "scaffold-hopping",
+            "pharmacophore-modeling",
+            "active-inactive-classification",
+            "del-informatics",
             "structure-selection-analysis",
+            "molecular-dynamics",
+            "python-sandbox",
+            "rfd4-proteina-nim",
             "rfdiffusion-nim",
             "proteinmpnn-nim",
             "genmol-nim",
             "boltz2-nim",
             "msa-search-nim",
+            "gnina-rescoring",
+            "gist-water-thermodynamics",
+            "electron-density-validation",
+            "open-chemical-space",
+            "vsynths-synthon-screening",
+            "sar-and-mmp",
             *LIBRARY_SKILL_IDS,
         }
 
@@ -100,6 +114,12 @@ class TestAllowlist:
         # model cannot call.
         tool_registry = ToolRegistry()
         _register_default_tools(tool_registry)
+        # RFD4 tools are contributed by a connected NIM, not the default registry.
+        from api.tools.rfd4_proteina import DesignMotifScaffoldTool, DesignProteinBinderTool
+
+        endpoint = "http://rfd4-proteina:8000/biology/ipd/rfd4-proteina/generative"
+        tool_registry.register(DesignProteinBinderTool(endpoint_url=endpoint))
+        tool_registry.register(DesignMotifScaffoldTool(endpoint_url=endpoint))
         for binding in NIM_SKILL_BINDINGS:
             for name in binding.tool_names:
                 assert name in tool_registry, (
@@ -131,6 +151,15 @@ class TestProseIsUnmodified:
         for path, content in skill.resources.items():
             on_disk = (nim_skills_root() / skill_id / path).read_text(encoding="utf-8")
             assert content == on_disk
+
+    def test_rfd4_binding_describes_dynamic_tools_and_unsupported_search(self, registry):
+        skill = registry.get("rfd4-proteina-nim")
+        assert skill.announcement.short_names == ("design_protein_binder", "design_motif_scaffold")
+        banner = skill_body_banner(skill.announcement)
+        assert "connected and enabled" in banner
+        assert "deployment's supported tasks" in banner
+        assert "Reward-guided beam search" in banner
+        assert "design_protein_binder_guided" not in banner
 
     def test_the_eval_harness_is_not_offered_as_a_resource(self, registry):
         # proteinmpnn-nim ships evals/harbor/.../instruction.md, which is test

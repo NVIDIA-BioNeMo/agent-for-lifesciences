@@ -31,11 +31,13 @@ from api.context import rehydrate_messages
 from api.conversations import reset_recorder, set_recorder
 from api.graph.state import AevomState, refresh_state_from_backends
 from api.graph.tools import set_tool_context, reset_tool_context
-from api.graph.agent import GRAPH_RECURSION_LIMIT, reset_iteration_tracking
+from api.graph.agent import GRAPH_RECURSION_LIMIT
+from api.graph.tracing import TurnTraceScope
 from api.telemetry import (
     ChatSpanContext,
     get_current_span_id,
     TokenAccumulator,
+    set_io,
     set_token_accumulator,
     get_current_chat_span,
 )
@@ -121,6 +123,7 @@ async def stream_graph(
     model_name: Optional[str] = None,
     recorder: Optional[Any] = None,
     job_manager: Optional[Any] = None,
+    compaction: Optional[dict] = None,
 ) -> AsyncIterator[dict]:
     """Run the LangGraph agent and yield SSE events for the frontend.
 
@@ -145,6 +148,10 @@ async def stream_graph(
             given, tools that opted into job tracking (``is_async == True``)
             run through it so their execution is recorded as a durable Job
             row -- see ADR 0001. Defaults to None (today's behavior).
+        compaction: The conversation's newest persisted compaction, as
+            ``ConversationStore.get_context_transcript`` returns it. Its
+            summary stands in for the turns it covers, which
+            ``conversation_history`` then no longer contains.
 
     Yields:
         SSE event dicts matching the existing frontend contract.
@@ -185,6 +192,10 @@ async def stream_graph(
     # reads whatever is seeded here; assembling it any other way is how this
     # seed came to omit candidates, exclusions and tool budgets while every
     # later call in the same turn had them.
+    from api.context.coordinator import get_session_usage_anchor
+
+    active_model_id = getattr(recorder, "model_id", None) if recorder is not None else None
+    cached_anchor = get_session_usage_anchor(session_id, model_id=active_model_id)
     initial_state: AevomState = {
         "messages": lc_messages,
         "viewer_state": {"is_empty": True, "structures": []},
@@ -195,11 +206,26 @@ async def stream_graph(
         "candidates": [],
         "exclusions": [],
         "nim_notices": [],
+        "job_notices": [],
+        "compaction": (
+            {
+                "content": compaction.get("content"),
+                "through_turn_seq": compaction.get("through_turn_seq") or 0,
+                **(
+                    {"nodes": list(compaction["nodes"])}
+                    if compaction.get("nodes")
+                    else {}
+                ),
+            }
+            if compaction
+            else {}
+        ),
         "request_id": request_id,
         "session_id": session_id,
         "total_episode_input_tokens": 0,
         "total_episode_output_tokens": 0,
         "iteration_count": 0,
+        **({"usage_anchor": cached_anchor} if cached_anchor else {}),
     }
     # Empty-shaped defaults above, updated rather than replaced: the refresh
     # omits findings and candidates when they cannot be read, since None there
@@ -225,15 +251,24 @@ async def stream_graph(
             break
 
     iteration = 0
+    agent_iterations = 0
+    total_tool_calls = 0
+    hit_iteration_limit = False
+    current_turn_chunks: list[str] = []
+    recorded_current_turn_assistant = False
     active_tool_calls: dict[str, dict] = {}
     pending_tool_ends: list[dict] = []
     outer_tool_ids: set[str] = set()
     next_event_task: asyncio.Task | None = None
 
     try:
-        async with ChatSpanContext(
-            user_message, model_name or "aevom-llm", session_id=session_id
+        async with (
+            ChatSpanContext(
+                user_message, model_name or "aevom-llm", session_id=session_id
+            ) as chat_span,
+            TurnTraceScope(chat_span, session_id=session_id) as trace_scope,
         ):
+            graph_config["configurable"]["trace_scope"] = trace_scope
             span_id = get_current_span_id()
             if span_id:
                 yield {"span_id": span_id}
@@ -312,7 +347,28 @@ async def stream_graph(
                 next_event_task = None
 
                 if event is _STREAM_EXHAUSTED:
+                    final_response = "".join(current_turn_chunks)
                     chat_span = get_current_chat_span()
+                    if chat_span:
+                        chat_span.set_attribute(
+                            "chat.total_iterations", max(agent_iterations, iteration)
+                        )
+                        chat_span.set_attribute(
+                            "chat.total_tool_calls", total_tool_calls
+                        )
+                        chat_span.set_attribute(
+                            "chat.hit_iteration_limit", hit_iteration_limit
+                        )
+                        chat_span.set_attribute(
+                            "chat.final_response", final_response
+                        )
+                        set_io(chat_span, output_value=final_response)
+                        if not final_response.strip():
+                            from opentelemetry.trace import Status, StatusCode
+
+                            chat_span.set_status(
+                                Status(StatusCode.ERROR, "empty final assistant response")
+                            )
                     if chat_span and token_acc:
                         chat_span.set_attribute(
                             "episode.total_input_tokens", token_acc.input_tokens
@@ -346,32 +402,53 @@ async def stream_graph(
                             yield {"reasoning": reasoning, "iteration": iteration}
 
                         if chunk.content and not outer_tool_ids:
+                            current_turn_chunks.append(chunk.content)
                             yield {"content": chunk.content}
 
                 # --- Force respond node complete: notify frontend ---
                 elif kind == "on_chat_model_end" and node == "force_respond":
+                    from api.graph.agent import is_empty_truncated_or_reasoning_only
+
                     output = data.get("output")
+                    if isinstance(output, AIMessage) and is_empty_truncated_or_reasoning_only(output):
+                        # force_respond_node retries immediately on empty/truncated output.
+                        current_turn_chunks.clear()
+                        continue
                     if recorder is not None and isinstance(output, AIMessage):
                         await recorder.record_assistant(
                             content=str(output.content or ""),
                             reasoning=output.additional_kwargs.get("reasoning"),
                         )
-                    yield {"hit_iteration_limit": True}
+                        recorded_current_turn_assistant = True
+                    if not hit_iteration_limit:
+                        hit_iteration_limit = True
+                        yield {"hit_iteration_limit": True}
 
                 # --- Agent node complete: check for tool calls ---
                 elif kind == "on_chat_model_end" and node == "agent":
+                    from api.graph.agent import is_empty_truncated_or_reasoning_only
+
                     output = data.get("output")
                     if output and isinstance(output, AIMessage):
+                        if is_empty_truncated_or_reasoning_only(output):
+                            # agent_node retries immediately; do not persist an empty or
+                            # truncated preamble assistant message before the recovery call.
+                            current_turn_chunks.clear()
+                            continue
                         if recorder is not None:
                             await recorder.record_assistant(
                                 content=str(output.content or ""),
                                 reasoning=output.additional_kwargs.get("reasoning"),
                                 tool_calls=output.tool_calls or None,
                             )
+                            recorded_current_turn_assistant = True
                         if output.tool_calls:
                             is_outer = not outer_tool_ids
                             if is_outer:
                                 iteration += 1
+                                current_turn_chunks.clear()
+                                recorded_current_turn_assistant = False
+                                total_tool_calls += len(output.tool_calls)
                                 if recorder is not None:
                                     recorder.iteration = iteration
 
@@ -469,6 +546,8 @@ async def stream_graph(
                                     _VIZ_ORDER = {
                                         "visualize_3d": 0,
                                         "visualize_pdb": 1,
+                                        "visualize_pharmacophore": 1,
+                                        "visualize_density": 1,
                                         "structure_query": 2,
                                     }
                                     viz_events.sort(
@@ -559,6 +638,98 @@ async def stream_graph(
                             f"outer_tool_ids={outer_tool_ids}"
                         )
 
+                # --- Tool node complete: drain any outer_tool_ids that never emitted on_tool_end/error ---
+                # Happens when the model invokes an unregistered or withheld tool:
+                # LangGraph's ToolNode returns a synthetic error ToolMessage without
+                # invoking a tool, so on_tool_end/on_tool_error never fire. Leaving
+                # that ID in outer_tool_ids would freeze `iteration`, drop all
+                # subsequent final prose, and mark the root trace ERROR.
+                elif kind == "on_chain_end" and name == "tools" and outer_tool_ids:
+                    output = data.get("output")
+                    tool_msgs: list[ToolMessage] = []
+                    if isinstance(output, dict):
+                        tool_msgs = [
+                            m for m in (output.get("messages") or [])
+                            if isinstance(m, ToolMessage)
+                        ]
+                    elif isinstance(output, list):
+                        tool_msgs = [m for m in output if isinstance(m, ToolMessage)]
+                    msg_by_id = {
+                        m.tool_call_id: m
+                        for m in tool_msgs
+                        if getattr(m, "tool_call_id", None)
+                    }
+                    for stale_id in list(outer_tool_ids):
+                        tc_info = active_tool_calls.pop(stale_id, {})
+                        tool_msg = msg_by_id.get(stale_id)
+                        tool_name = (
+                            (getattr(tool_msg, "name", None) if tool_msg else None)
+                            or tc_info.get("name")
+                            or "unknown"
+                        )
+                        raw_content = (
+                            str(tool_msg.content)
+                            if tool_msg is not None
+                            else f"Error: {tool_name} did not execute."
+                        )
+                        if recorder is not None and tool_msg is not None:
+                            await recorder.record_tool(
+                                content=raw_content,
+                                tool_call_id=stale_id,
+                                name=tool_name,
+                            )
+                        pending_tool_ends.append({
+                            "tool_call_end": {
+                                "id": stale_id,
+                                "name": tool_name,
+                                "result_ref": None,
+                                "success": "Error:" not in raw_content[:50],
+                                "output_preview": raw_content,
+                            },
+                            "iteration": iteration,
+                        })
+                        outer_tool_ids.discard(stale_id)
+
+                    if not outer_tool_ids and pending_tool_ends:
+                        while not viz_queue.empty():
+                            try:
+                                yield viz_queue.get_nowait()
+                            except asyncio.QueueEmpty:
+                                break
+                        for te in pending_tool_ends:
+                            yield te
+                        pending_tool_ends.clear()
+
+                # --- Agent / force_respond chain complete: count iterations & surface fallback text ---
+                elif kind == "on_chain_end" and name in ("agent", "force_respond") and not outer_tool_ids:
+                    if name == "agent":
+                        agent_iterations += 1
+                    output = data.get("output", {})
+                    if isinstance(output, dict):
+                        out_msgs = output.get("messages") or []
+                        last_ai = next(
+                            (m for m in reversed(out_msgs) if isinstance(m, AIMessage)),
+                            None,
+                        )
+                        if (
+                            last_ai is not None
+                            and not last_ai.tool_calls
+                            and str(last_ai.content or "").strip()
+                            and not current_turn_chunks
+                        ):
+                            fallback_text = str(last_ai.content)
+                            current_turn_chunks.append(fallback_text)
+                            if recorder is not None and not recorded_current_turn_assistant:
+                                await recorder.record_assistant(
+                                    content=fallback_text,
+                                    reasoning=last_ai.additional_kwargs.get("reasoning"),
+                                )
+                                recorded_current_turn_assistant = True
+                            yield {"content": fallback_text}
+                        if name == "force_respond" and not hit_iteration_limit:
+                            hit_iteration_limit = True
+                            yield {"hit_iteration_limit": True}
+
                 # --- Await pending ops complete: emit resolved output for deferred tools ---
                 elif kind == "on_chain_end" and name == "await_pending_ops":
                     output = data.get("output", {})
@@ -610,7 +781,6 @@ async def stream_graph(
 
         if next_event_task is not None and not next_event_task.done():
             next_event_task.cancel()
-        reset_iteration_tracking(request_id)
         reset_tool_context(tokens)
         reset_recorder(recorder_token)
         set_token_accumulator(None)

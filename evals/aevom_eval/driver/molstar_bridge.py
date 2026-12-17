@@ -15,8 +15,15 @@
 
 """Stands in for the browser so viewer-dependent tool calls can complete.
 
-``structure_query`` is the one tool that does not finish inside the backend. It
-emits an SSE ``tool_event``, registers a pending op in Redis, and blocks in
+Mostly a fallback now. ``structure_query`` runs server-side when the api has a
+``MOLSTAR_SERVICE_URL``, which the eval stack sets exactly as production does:
+the backend resolves the ``pdb_ref`` itself, answers, and emits no
+``structure_query`` event for this bridge to handle. What follows describes the
+browser path, which the backend still takes when no headless engine is
+configured, and which this bridge mirrors so such a run still completes.
+
+On that path, ``structure_query`` is the one tool that does not finish inside
+the backend. It emits an SSE ``tool_event``, registers a pending op in Redis, and blocks in
 ``_await_pending_ops_node`` until something POSTs the selection to
 ``/api/selection``. In production that something is Molstar in the user's
 browser (``frontend/src/App.tsx``). With no browser attached the op times out
@@ -34,10 +41,9 @@ browser is attached.
 Deliberately mirrored from the frontend:
 
 - The structure queried is whatever the preceding ``visualize_pdb`` or
-  ``visualize_3d`` event loaded, not whatever ``pdb_ref`` names. The browser can
-  only query what is in the viewer, and a query against a structure the user
-  cannot see would be a different measurement. Either event replaces the
-  viewer's contents, as ``loadPdb``/``loadSdf`` do.
+  ``visualize_3d`` event loaded, not whatever its ref names, because that is
+  what the browser does. It is the defect the server-side path exists to fix,
+  mirrored here only so the fallback is measured as it behaves.
 - Atoms are capped at 10,000 (``MAX_ATOMS`` in ``App.tsx``).
 - A MolQL expression that fails to compile still gets a POST, with zero atoms
   and an explanatory summary. Staying silent would leave the backend blocked for

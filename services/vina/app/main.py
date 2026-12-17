@@ -26,15 +26,29 @@ import base64
 import io
 import logging
 import os
+import threading
 from contextlib import asynccontextmanager
 
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 
 from . import conformer_client
-from .docking import get_vina_version, run_docking, run_docking_python_api
+from .constraints import Constraint, ConstraintTargetMissing
+from .constraints import apply as apply_constraints
+from .docking import (
+    DOCKING_ENGINE,
+    ENGINE_DOWNGRADED,
+    ENGINE_NOTICES,
+    VINA_GPU_ENABLED,
+    get_vina_version,
+    log_engine_status,
+    run_docking,
+    run_docking_python_api,
+)
 from .models import (
     DockAutoRequest,
+    DockLibraryRequest,
+    DockLibraryResponse,
     DockRequest,
     DockResponse,
     DockingPose,
@@ -47,8 +61,8 @@ from .models import (
     ProbeGridResponse,
     VinaInfoResponse,
 )
-from .pipeline import run_auto_dock
-from .preparation import prepare_ligand, prepare_receptor
+from .pipeline import run_auto_dock, run_library_dock
+from .preparation import prepare_ligand, prepare_receptor, prepare_receptor_flex
 from .probe_grid import run_probe_grid
 
 # =============================================================================
@@ -87,6 +101,11 @@ _health_initialized = False
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # Named here rather than at import, which is where the engine is actually
+    # resolved: this module imports .docking above its logging.basicConfig
+    # call, so anything logged during that import misses the configured
+    # handlers entirely.
+    log_engine_status(logger)
     yield
     await asyncio.to_thread(conformer_client.shutdown)
 
@@ -122,7 +141,11 @@ async def health():
 async def info():
     """Get Vina service information including version and GPU status."""
     version, gpu_available = get_vina_version()
-    gpu_enabled = os.environ.get("VINA_GPU", "false").lower() == "true"
+    # Read the engine the docking module actually resolved, rather than
+    # re-reading the environment. Two independent readers could disagree --
+    # /info would report CPU Vina while docking ran Uni-Dock, or the reverse --
+    # and the only symptom would be a wrong answer in a status endpoint.
+    gpu_enabled = VINA_GPU_ENABLED
 
     if gpu_enabled and gpu_available:
         gpu_backend = "unidock"
@@ -136,6 +159,9 @@ async def info():
         gpu_available=gpu_available,
         gpu_enabled=gpu_enabled,
         gpu_backend=gpu_backend,
+        engine=DOCKING_ENGINE,
+        engine_downgraded=ENGINE_DOWNGRADED,
+        engine_notices=list(ENGINE_NOTICES),
     )
 
 
@@ -168,12 +194,22 @@ async def prepare_receptor_endpoint(request: PrepareReceptorRequest):
     if not request.pdb_content or not request.pdb_content.strip():
         return PrepareReceptorResponse(success=False, error="PDB content is empty")
 
-    pdbqt, num_atoms, error = prepare_receptor(
-        pdb_content=request.pdb_content,
-        remove_water=request.remove_water,
-        remove_heteroatoms=request.remove_heteroatoms,
-        ph=request.ph,
-    )
+    if request.flex_residues:
+        pdbqt, flex_pdbqt, num_atoms, error = prepare_receptor_flex(
+            pdb_content=request.pdb_content,
+            flex_residues=request.flex_residues,
+            remove_water=request.remove_water,
+            remove_heteroatoms=request.remove_heteroatoms,
+            ph=request.ph,
+        )
+    else:
+        flex_pdbqt = None
+        pdbqt, num_atoms, error = prepare_receptor(
+            pdb_content=request.pdb_content,
+            remove_water=request.remove_water,
+            remove_heteroatoms=request.remove_heteroatoms,
+            ph=request.ph,
+        )
 
     if error:
         logger.error(f"Receptor preparation failed: {error}")
@@ -184,6 +220,7 @@ async def prepare_receptor_endpoint(request: PrepareReceptorRequest):
     return PrepareReceptorResponse(
         success=True,
         pdbqt=pdbqt,
+        flex_pdbqt=flex_pdbqt,
         num_atoms=num_atoms,
     )
 
@@ -220,6 +257,9 @@ async def prepare_ligand_endpoint(request: PrepareLigandRequest):
         smiles=request.smiles,
         add_hydrogens=request.add_hydrogens,
         ph=request.ph,
+        ionize=request.ionize,
+        hydrate=request.hydrate,
+        seed=request.seed,
     )
 
     if error:
@@ -242,6 +282,42 @@ async def prepare_ligand_endpoint(request: PrepareLigandRequest):
 # =============================================================================
 # Docking Endpoint
 # =============================================================================
+
+
+def _constrain(poses, receptor_text, request, best_affinity):
+    """Apply the request's pose constraints, if it carries any.
+
+    ``best_affinity`` follows pose 1 rather than staying with the globally
+    best score. Under ``rank`` those differ, and the affinity a caller acts
+    on has to be the affinity of the pose it is being handed -- a selectivity
+    delta built from one pose's score and another pose's coordinates would be
+    the kind of mismatch nothing downstream could detect.
+    """
+    if not getattr(request, "pose_constraints", None):
+        return poses, best_affinity
+    constraints = [
+        Constraint(
+            residue_number=c.residue_number,
+            atom_names=tuple(n.strip().upper() for n in c.atom_names),
+            chain=c.chain,
+            residue_name=(c.residue_name or "").strip().upper() or None,
+            max_distance=c.max_distance,
+            ligand_elements=tuple(e.strip().upper() for e in c.ligand_elements),
+            label=c.label,
+        )
+        for c in request.pose_constraints
+    ]
+    poses = apply_constraints(
+        poses, receptor_text, constraints, request.constraint_mode
+    )
+    met = sum(1 for p in poses if p.satisfies_constraints)
+    logger.info(
+        "Pose constraints (%s): %d of %d poses satisfied %d constraint(s)",
+        request.constraint_mode, met, len(poses), len(constraints),
+    )
+    if poses:
+        best_affinity = poses[0].affinity
+    return poses, best_affinity
 
 
 @app.post("/dock", response_model=DockResponse)
@@ -278,6 +354,7 @@ async def dock_endpoint(request: DockRequest):
     if not request.ligand_pdbqt or not request.ligand_pdbqt.strip():
         return DockResponse(success=False, error="Ligand PDBQT is empty")
 
+    effective_scoring = "ad4" if request.hydrate else request.scoring
     # Try command-line docking first
     # Run in thread pool to avoid blocking the async event loop (health checks)
     success, poses, best_affinity, exec_time, gpu_used, error = await asyncio.to_thread(
@@ -290,13 +367,24 @@ async def dock_endpoint(request: DockRequest):
         num_modes=request.num_modes,
         energy_range=request.energy_range,
         score_mode=request.score_mode,
+        flex_pdbqt=request.flex_pdbqt,
+        scoring=effective_scoring,
+        hydrate=request.hydrate,
+        seed=request.seed,
+        search_mode=request.search_mode,
     )
 
     # If CLI fails, try Python API as fallback. Search mode only: the Python
     # bindings expose optimize() and score() rather than the CLI's flags, and a
     # fallback that silently re-searched would return a pose the caller did not
     # ask for.
-    if not success and request.score_mode == "search" and "not found" in (error or "").lower():
+    if (
+        not success
+        and request.score_mode == "search"
+        and effective_scoring == "vina"
+        and not request.flex_pdbqt
+        and "not found" in (error or "").lower()
+    ):
         logger.info("CLI docking failed, trying Python API...")
         (
             success,
@@ -325,6 +413,13 @@ async def dock_endpoint(request: DockRequest):
             error=error,
         )
 
+    try:
+        poses, best_affinity = _constrain(
+            poses, request.receptor_pdbqt, request, best_affinity
+        )
+    except ConstraintTargetMissing as exc:
+        return DockResponse(success=False, error=str(exc))
+
     logger.info(
         f"Docking complete: {len(poses)} poses, "
         f"best={best_affinity:.2f} kcal/mol, "
@@ -333,6 +428,14 @@ async def dock_endpoint(request: DockRequest):
 
     return DockResponse(
         success=True,
+        engine="unidock" if gpu_used else "vina",
+        scoring_function=effective_scoring,
+        seed=request.seed if request.seed > 0 else None,
+        search_mode=request.search_mode if gpu_used else None,
+        effective_exhaustiveness=(
+            None if gpu_used or request.score_mode != "search" else request.exhaustiveness
+        ),
+        hydrated=request.hydrate,
         gpu_accelerated=gpu_used,
         execution_time_ms=exec_time,
         poses=poses,
@@ -372,7 +475,7 @@ async def dock_auto_endpoint(request: DockAutoRequest):
     logger.info(
         f"Auto-dock: center=({request.center_x}, {request.center_y}, {request.center_z}), "
         f"conformers={request.num_conformers}, rot_threshold={request.rot_bond_threshold}, "
-        f"score_mode={request.score_mode}"
+        f"score_mode={request.score_mode}, remove_water={request.remove_water}"
     )
 
     if not request.receptor_pdb or not request.receptor_pdb.strip():
@@ -381,6 +484,7 @@ async def dock_auto_endpoint(request: DockAutoRequest):
     if not request.ligand_sdf or not request.ligand_sdf.strip():
         return DockResponse(success=False, error="Ligand SDF content is empty")
 
+    effective_search_mode = request.search_mode or request.search_preset
     result = await asyncio.to_thread(
         run_auto_dock,
         receptor_pdb=request.receptor_pdb,
@@ -393,16 +497,45 @@ async def dock_auto_endpoint(request: DockAutoRequest):
         num_conformers=request.num_conformers,
         rot_bond_threshold=request.rot_bond_threshold,
         score_mode=request.score_mode,
+        remove_water=request.remove_water,
+        remove_heteroatoms=request.remove_heteroatoms,
+        ph=request.ph,
+        ionize=request.ionize,
+        enumerate_states=request.enumerate_states,
+        max_states=request.max_states,
+        seed=request.seed,
+        scoring=request.scoring,
+        hydrate=request.hydrate,
+        flex_residues=request.flex_residues,
+        search_mode=effective_search_mode,
     )
 
     poses = [DockingPose(**p) for p in result.get("poses", [])]
+    best_affinity = result.get("best_affinity")
+    try:
+        poses, best_affinity = _constrain(
+            poses, request.receptor_pdb, request, best_affinity
+        )
+    except ConstraintTargetMissing as exc:
+        return DockResponse(success=False, error=str(exc))
 
+    winning_smiles = poses[0].docked_smiles if poses else result.get("docked_smiles")
+    winning_charge = poses[0].formal_charge if poses else result.get("formal_charge")
     return DockResponse(
         success=result["success"],
+        engine=result.get("engine") or DOCKING_ENGINE,
+        scoring_function=result.get("scoring_function", "ad4" if request.hydrate else request.scoring),
+        seed=result.get("seed"),
+        search_mode=result.get("search_mode"),
+        effective_exhaustiveness=result.get("effective_exhaustiveness"),
+        hydrated=result.get("hydrated", request.hydrate),
+        flex_residues=result.get("flex_residues", []),
+        docked_smiles=winning_smiles,
+        formal_charge=winning_charge,
         gpu_accelerated=result.get("gpu_accelerated", False),
         execution_time_ms=result.get("execution_time_ms", 0),
         poses=poses,
-        best_affinity=result.get("best_affinity"),
+        best_affinity=best_affinity,
         error=result.get("error"),
         docking_mode=result.get("docking_mode", "unknown"),
         conformers_generated=result.get("conformers_generated", 0),
@@ -498,3 +631,118 @@ async def probe_grid_endpoint(request: ProbeGridRequest):
     )
 
     return ProbeGridResponse(success=True, **payload)
+
+
+@app.post("/dock-library", response_model=DockLibraryResponse)
+async def dock_library_endpoint(request: DockLibraryRequest, raw_request: Request):
+    """Dock many different ligands into one receptor in one engine call.
+
+    The batch counterpart of ``/dock-auto``, and the endpoint a library screen
+    should use. ``/dock-auto`` prepares the receptor and invokes the engine per
+    request, so a GPU search submits a ``--gpu_batch`` of exactly one ligand
+    and pays the setup cost for every compound. Here the receptor is prepared
+    once and the whole library goes into a single invocation.
+
+    Flexible docking only, for every ligand regardless of rotatable-bond
+    count: the conformer-ensemble branch that ``/dock-auto`` takes for floppy
+    ligands would multiply a library by fifty. Each result carries its
+    ``rotatable_bonds`` so a caller can send the floppy tail through
+    ``/dock-auto`` separately if the ensemble treatment is wanted.
+
+    Failures are named rather than omitted.
+    """
+    names = [entry.name for entry in request.ligands]
+    if len(set(names)) != len(names):
+        duplicates = sorted({n for n in names if names.count(n) > 1})
+        return DockLibraryResponse(
+            success=False,
+            requested=len(names),
+            error=(
+                "Ligand names must be unique within a request; results are keyed "
+                f"on them. Repeated: {', '.join(duplicates[:5])}"
+            ),
+        )
+    if not request.receptor_pdb.strip():
+        return DockLibraryResponse(
+            success=False, requested=len(names), error="Receptor content is empty"
+        )
+
+    logger.info(
+        f"Library dock: {len(names)} ligand(s), "
+        f"centre=({request.center_x}, {request.center_y}, {request.center_z}), "
+        f"box={request.size_x}x{request.size_y}x{request.size_z}, "
+        f"remove_water={request.remove_water}"
+    )
+
+    effective_search_mode = request.search_mode or request.search_preset
+    cancel_event = threading.Event()
+
+    async def _watch_disconnect() -> None:
+        while not cancel_event.is_set():
+            if await raw_request.is_disconnected():
+                logger.warning(
+                    "HTTP client disconnected during /dock-library (%d ligand(s)); cancelling engine",
+                    len(names),
+                )
+                cancel_event.set()
+                return
+            await asyncio.sleep(1.0)
+
+    watcher = asyncio.create_task(_watch_disconnect())
+    try:
+        result = await asyncio.to_thread(
+            run_library_dock,
+            receptor_pdb=request.receptor_pdb,
+            ligands=[{"name": e.name, "sdf": e.sdf, "smiles": e.smiles} for e in request.ligands],
+            center=(request.center_x, request.center_y, request.center_z),
+            size=(request.size_x, request.size_y, request.size_z),
+            exhaustiveness=request.exhaustiveness,
+            num_modes=request.num_modes,
+            energy_range=request.energy_range,
+            remove_water=request.remove_water,
+            remove_heteroatoms=request.remove_heteroatoms,
+            timeout=request.timeout_s,
+            ph=request.ph,
+            ionize=request.ionize,
+            enumerate_states=request.enumerate_states,
+            max_states=request.max_states,
+            seed=request.seed,
+            scoring=request.scoring,
+            hydrate=request.hydrate,
+            flex_residues=request.flex_residues,
+            search_mode=effective_search_mode,
+            cancel_event=cancel_event,
+        )
+    finally:
+        watcher.cancel()
+        try:
+            await watcher
+        except asyncio.CancelledError:
+            pass
+
+    if not result.get("success"):
+        return DockLibraryResponse(
+            success=False,
+            requested=len(names),
+            engine=result.get("engine") or DOCKING_ENGINE,
+            error=result.get("error"),
+            execution_time_ms=result.get("execution_time_ms", 0),
+        )
+
+    return DockLibraryResponse(
+        success=True,
+        results=result["results"],
+        errors=result["errors"],
+        docked=result["docked"],
+        requested=result["requested"],
+        engine=result.get("engine") or DOCKING_ENGINE,
+        scoring_function=result.get("scoring_function", "ad4" if request.hydrate else request.scoring),
+        seed=result.get("seed"),
+        search_mode=result.get("search_mode"),
+        effective_exhaustiveness=result.get("effective_exhaustiveness"),
+        hydrated=result.get("hydrated", request.hydrate),
+        flex_residues=result.get("flex_residues", []),
+        gpu_accelerated=result.get("gpu_accelerated", False),
+        execution_time_ms=result.get("execution_time_ms", 0),
+        docking_mode=result.get("docking_mode"),
+    )

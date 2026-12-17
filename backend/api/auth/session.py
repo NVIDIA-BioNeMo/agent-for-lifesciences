@@ -35,8 +35,16 @@ async def open_owned_session(
     token is set as an HttpOnly cookie for the browser and returned for
     scripts, which send it back as ``Authorization: Bearer``.
     """
-    token = owner_token_from(request) or mint_owner_token()
     session_id = str(uuid.uuid4())
+    token = await claim_session(request, response, ownership, session_id)
+    return {"session_id": session_id, "owner_token": token}
+
+
+async def claim_session(
+    request: Request, response: Response, ownership: SessionOwnership, session_id: str
+) -> str:
+    """Bind the new ``session_id`` to the caller's owner token, minting one if needed."""
+    token = owner_token_from(request) or mint_owner_token()
     await ownership.bind(session_id, token)
     set_owner_cookie(response, token, owner_ttl_seconds())
-    return {"session_id": session_id, "owner_token": token}
+    return token

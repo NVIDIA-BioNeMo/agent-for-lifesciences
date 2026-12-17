@@ -29,13 +29,20 @@ import pytest
 from fastapi import HTTPException
 
 from api.artifacts import routes
-from api.artifacts.infer import infer_data_type, type_from_content, type_from_filename
+from api.artifacts.infer import (
+    EXTENSION_TYPES,
+    infer_data_type,
+    type_from_content,
+    type_from_filename,
+)
 from api.artifacts.routes import ArtifactUpload, SeedArtifactsRequest
 from api.artifacts.submissions import build_submission_metadata
 from api.storage.datatypes import DataType
 from api.storage.memory import InMemoryDataArtifactRepository
 from api.storage.scoped import SessionScopedStorage
+from api.storage.sdf_index import SdfIndexError, SdfIndexUnavailableError, parse_manifest
 from api.storage.service import DataStorageService
+from api.tests.test_sdf_records import LIBRARY, FakeIndexer, record_text
 
 SESSION = "11111111-2222-3333-4444-555555555555"
 
@@ -69,9 +76,17 @@ class FakeDbSession:
 
 
 @pytest.fixture
-def storage(monkeypatch):
+def indexer(monkeypatch):
+    """Stand in for the RDKit service's SDF indexing."""
+    fake = FakeIndexer()
+    monkeypatch.setattr(routes, "index_sdf", fake)
+    return fake
+
+
+@pytest.fixture
+def storage(monkeypatch, indexer):
     """Point the routes at in-memory storage."""
-    service = DataStorageService(repository=InMemoryDataArtifactRepository())
+    service = DataStorageService(repository=InMemoryDataArtifactRepository(), sdf_indexer=indexer)
     monkeypatch.setattr(
         routes,
         "scoped_storage",
@@ -299,6 +314,76 @@ class TestSeeding:
                 )
             )
         assert await storage.list_artifacts(session_id=SESSION) == []
+
+
+@pytest.mark.asyncio
+class TestSdfIndexingAtUpload:
+    async def test_a_multi_record_sdf_is_stored_once_with_its_manifest(self, storage):
+        response = await seed(upload(filename="ligands.sdf", content=LIBRARY.decode()))
+
+        item = response.artifacts[0]
+        assert item.num_records == 3
+        assert item.description == "Uploaded ligands.sdf (3 records)"
+        artifacts = await storage.list_artifacts(session_id=SESSION)
+        assert {a["data_type"] for a in artifacts} == {"sdf", "csv"}
+
+        parent = next(a for a in artifacts if a["reference"] == item.reference)
+        assert parent["metadata"]["num_records"] == 3
+        assert parent["metadata"]["manifest_ref"] == item.manifest_ref
+        manifest = await storage.retrieve(item.manifest_ref, session_id=SESSION)
+        assert [row["name"] for row in parse_manifest(manifest)] == ["ethanol", "benzene", "aspirin"]
+        assert await storage.retrieve(f"{item.reference}:2", session_id=SESSION) == record_text("benzene").encode()
+
+    async def test_a_single_record_sdf_gets_a_count_and_no_manifest(self, storage):
+        response = await seed(upload(filename="ligand.sdf", content=SDF_TEXT))
+        item = response.artifacts[0]
+        assert (item.num_records, item.manifest_ref) == (1, None)
+        assert item.description == "Uploaded ligand.sdf"
+        assert len(await storage.list_artifacts(session_id=SESSION)) == 1
+
+    async def test_an_unreachable_indexer_stores_the_file_unindexed(self, storage, indexer):
+        indexer.fail = SdfIndexUnavailableError("down")
+        response = await seed(upload(filename="ligands.sdf", content=LIBRARY.decode()))
+        item = response.artifacts[0]
+        assert item.num_records is None
+        assert await storage.retrieve(item.reference, session_id=SESSION) == LIBRARY
+
+    async def test_an_unreadable_sdf_rejects_the_batch(self, storage, indexer):
+        indexer.fail = SdfIndexError("Unexpected content after the last record.")
+        with pytest.raises(HTTPException) as exc:
+            await seed(
+                SeedArtifactsRequest(
+                    artifacts=[
+                        ArtifactUpload(filename="receptor.pdb", content=PDB_TEXT),
+                        ArtifactUpload(filename="ligands.sdf", content=LIBRARY.decode()),
+                    ]
+                )
+            )
+        assert exc.value.status_code == 400
+        assert "ligands.sdf" in exc.value.detail
+        assert await storage.list_artifacts(session_id=SESSION) == []
+
+    async def test_other_types_are_not_sent_for_indexing(self, storage, indexer):
+        await seed(upload(filename="receptor.pdb", content=PDB_TEXT))
+        assert indexer.calls == 0
+
+
+class TestUploadConfig:
+    """The browser's file picker is built from this, so it must match the route."""
+
+    def test_every_inferable_extension_is_offered(self):
+        assert set(routes.upload_config()["extensions"]) == set(EXTENSION_TYPES)
+        for core in ("sdf", "csv", "pdb", "cif", "mmcif"):
+            assert core in routes.upload_config()["extensions"]
+
+    def test_limits_follow_the_enforced_ceilings(self, monkeypatch):
+        monkeypatch.setattr(routes, "MAX_ARTIFACT_BYTES", 10)
+        monkeypatch.setattr(routes, "MAX_REQUEST_BYTES", 20)
+        monkeypatch.setattr(routes, "MAX_ARTIFACTS_PER_REQUEST", 3)
+        config = routes.upload_config()
+        assert config["max_file_bytes"] == 10
+        assert config["max_request_bytes"] == 20
+        assert config["max_files_per_request"] == 3
 
 
 class TestSessionIdValidation:

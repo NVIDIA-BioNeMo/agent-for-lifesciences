@@ -41,13 +41,25 @@ from .datatypes import (
     is_text_type,
 )
 from .memory import InMemoryDataArtifactRepository
+from .tmpfs import TmpfsArtifactRepository
+from .records import (
+    REFERENCE_PATTERN,
+    MultiRecordError,
+    first_record_note,
+    retrieve_molecule,
+    retrieve_molecule_with_metadata,
+    sdf_record_smiles,
+)
 from .repository import DataArtifactRepository
 from .scoped import SessionScopedStorage, artifact_owner, scoped_storage
 from .service import (
     ArtifactNotFoundError,
+    ArtifactTooLargeError,
     DataStorageError,
     DataStorageService,
     InvalidReferenceError,
+    RecordIndexError,
+    RecordIndexUnavailableError,
     format_storage_message,
     generate_reference_id,
 )
@@ -56,9 +68,19 @@ __all__ = [
     "DataStorageService",
     "DataStorageError",
     "ArtifactNotFoundError",
+    "ArtifactTooLargeError",
     "InvalidReferenceError",
+    "RecordIndexError",
+    "RecordIndexUnavailableError",
+    "MultiRecordError",
+    "REFERENCE_PATTERN",
+    "first_record_note",
+    "retrieve_molecule",
+    "retrieve_molecule_with_metadata",
+    "sdf_record_smiles",
     "DataArtifactRepository",
     "InMemoryDataArtifactRepository",
+    "TmpfsArtifactRepository",
     "SessionScopedStorage",
     "artifact_owner",
     "scoped_storage",

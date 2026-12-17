@@ -413,6 +413,48 @@ class TestPromptBlock:
         assert len(block.splitlines()) == MAX_CANDIDATES_IN_PROMPT + 1
         assert "query_candidates" in block
 
+    def test_a_profile_without_the_read_tools_is_not_told_to_call_them(
+        self, monkeypatch
+    ):
+        # admet_predict fills the ledger on its own, so a profile exposing only
+        # a sandbox, two oracles and submit_artifact still gets this block --
+        # and cannot call best_candidate. Naming it there attaches the one
+        # instruction that matters to an action the agent does not have.
+        from api.state import format as state_format
+
+        monkeypatch.setattr(state_format, "_ledger_tools_exposed", lambda: False)
+
+        block = state_format.format_candidates([{"smiles": "a", "passed": True}])
+
+        assert "best_candidate" not in block
+        assert "your answer should be one of them" in block
+
+    def test_a_capped_list_without_read_tools_points_at_the_sandbox(
+        self, monkeypatch
+    ):
+        from api.state import format as state_format
+
+        monkeypatch.setattr(state_format, "_ledger_tools_exposed", lambda: False)
+
+        many = [
+            {"smiles": f"C{index}", "passed": True}
+            for index in range(state_format.MAX_CANDIDATES_IN_PROMPT + 5)
+        ]
+
+        block = state_format.format_candidates(many)
+
+        assert "query_candidates" not in block
+        assert "aevom.remember_candidates" in block
+
+    def test_the_read_tools_are_detected_from_the_tool_filter(self, monkeypatch):
+        from api.state.format import _ledger_tools_exposed
+
+        monkeypatch.setenv("AEVOM_TOOL_ALLOWLIST", "python_execute,admet_predict")
+        assert _ledger_tools_exposed() is False
+
+        monkeypatch.setenv("AEVOM_TOOL_ALLOWLIST", "")
+        assert _ledger_tools_exposed() is True
+
     def test_a_long_smiles_is_shortened(self):
         from api.state.format import MAX_CANDIDATE_SMILES_LEN, format_candidates
 
@@ -448,7 +490,7 @@ class TestPromptBlock:
             }
         )
 
-        assert "[CANDIDATES" in messages[0].content
+        assert "[CANDIDATES" in messages[-1].content
 
 
 @pytest.mark.asyncio

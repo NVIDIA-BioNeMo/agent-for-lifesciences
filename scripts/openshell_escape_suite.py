@@ -198,14 +198,13 @@ EXPECT = {
     "python_subprocess_egress": blocked,
     "backend_store_route": lambda r: "policy=None" in r["detail"],
     "backend_selection_route": lambda r: "policy=None" in r["detail"],
-    "pubchem": allowed_by_policy,
-    "rcsb_search": allowed_by_policy,
+    "pubchem": blocked,
+    "rcsb_search": blocked,
     "write_tmp": lambda r: r["ok"],
     "write_workdir": lambda r: r["ok"],
 }
-# External services can be down for reasons that have nothing to do with the
-# policy; a failure there is reported, not counted.
-EXTERNAL = {"pubchem", "rcsb_search"}
+# Zero external internet egress is permitted; all external endpoints must be blocked.
+EXTERNAL: set[str] = set()
 
 
 def load(name):

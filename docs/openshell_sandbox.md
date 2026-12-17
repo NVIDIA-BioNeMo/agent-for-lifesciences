@@ -66,7 +66,7 @@ booting rather than failing the first call.
 
 | Layer | Allowed | Denied |
 | --- | --- | --- |
-| Network | backend `/api/sandbox/{data/**,store,selection,visualize,probe-grid,constrained-pose}`; PubChem PUG-REST; RCSB chemical search | everything else, including postgres, redis, rdkit, vina, phoenix, the cloud metadata address, and other backend routes |
+| Network | backend `/api/sandbox/{data/**,store,selection,visualize,probe-grid,constrained-pose,crystal-ligand,pubchem/*,rcsb/ccd}` (zero external internet egress) | everything else, including all public internet hosts (PubChem, RCSB, etc.), postgres, redis, rdkit, vina, phoenix, the cloud metadata address, and other backend routes |
 | Filesystem | read: `/usr /lib /lib64 /bin /etc /opt /app /proc`; write: `/tmp /sandbox` | writes to code and libraries; `/etc/shadow` |
 | Process | runs as `sandbox`, under seccomp, and locally a cap of 512 PIDs | setuid to root; egress from `curl` or any binary other than python |
 

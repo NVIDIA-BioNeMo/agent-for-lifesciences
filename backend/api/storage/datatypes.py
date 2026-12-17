@@ -67,6 +67,17 @@ class DataType(str, Enum):
     # --- Structural / app types ---
     SELECTION = "selection"
     DESIGN_SPEC = "design_spec"
+    PHARMACOPHORE = "pharmacophore"
+
+    # --- Molecular dynamics ---
+    DCD = "dcd"
+    XTC = "xtc"
+    OPENMM_STATE = "openmm_state"
+
+    # --- Crystallography & volumetric density maps ---
+    MTZ = "mtz"
+    CCP4 = "ccp4"
+    DX = "dx"
 
     # --- Generic types ---
     JSON = "json"
@@ -172,6 +183,16 @@ DATA_TYPE_INFO: dict[DataType, DataTypeInfo] = {
         DataType.DESIGN_SPEC, "design specification", "application/json",
         heavy=False,
     ),
+    # A 3D pharmacophore: typed feature points with tolerances, the excluded
+    # volumes around them, and the receptor frame they are expressed in. Small
+    # and immutable for the same reason a design spec is, and carrying its frame
+    # for a reason specific to it -- two models built on two crystals are 25 A
+    # apart, so a comparison that forgets the frame returns a confident number
+    # about nothing.
+    DataType.PHARMACOPHORE: DataTypeInfo(
+        DataType.PHARMACOPHORE, "3D pharmacophore model", "application/json",
+        heavy=False,
+    ),
     DataType.JSON: DataTypeInfo(
         DataType.JSON, "JSON data", "application/json", heavy=False,
     ),
@@ -197,6 +218,56 @@ DATA_TYPE_INFO: dict[DataType, DataTypeInfo] = {
         "PNG image",
         "image/png",
         is_text=False,
+        heavy=False,
+    ),
+    # MD trajectory coordinates (one frame per record, float32), paired with a
+    # pdb topology. Binary, and not heavy: it is never inlined anywhere for the
+    # detector to ref-wrap. Capped in size until ADR 0002's blob store exists.
+    DataType.DCD: DataTypeInfo(
+        DataType.DCD,
+        "MD trajectory (DCD)",
+        "application/octet-stream",
+        is_text=False,
+        heavy=False,
+    ),
+    # Compressed MD trajectory coordinates (GROMACS XTC), paired with a pdb
+    # topology; MDsm writes it in chunks. Binary, not heavy, always a blob.
+    DataType.XTC: DataTypeInfo(
+        DataType.XTC,
+        "MD trajectory (XTC)",
+        "application/octet-stream",
+        is_text=False,
+        heavy=False,
+    ),
+    # An OpenMM State (positions, velocities, box) serialized as XML: where an
+    # equilibrated system stands, for a later run to continue from. Always in
+    # the blob store; not heavy, since nothing inlines it.
+    DataType.OPENMM_STATE: DataTypeInfo(
+        DataType.OPENMM_STATE,
+        "OpenMM simulation state (XML)",
+        "application/xml",
+        heavy=False,
+    ),
+    DataType.MTZ: DataTypeInfo(
+        DataType.MTZ,
+        "crystallographic structure factors (MTZ)",
+        "application/octet-stream",
+        is_text=False,
+        heavy=False,
+    ),
+    DataType.CCP4: DataTypeInfo(
+        DataType.CCP4,
+        "3D volumetric density map (CCP4/MRC)",
+        "application/octet-stream",
+        is_text=False,
+        heavy=False,
+        aliases=("mrc", "map"),
+    ),
+    DataType.DX: DataTypeInfo(
+        DataType.DX,
+        "3D scalar grid (OpenDX)",
+        "text/plain",
+        is_text=True,
         heavy=False,
     ),
     # Overflow from a tool response that exceeded its context budget. Not

@@ -187,7 +187,7 @@ async def refresh_storage_state(redis_client, storage: "DataStorageService", ses
         session_id: Browser session ID for Redis key scoping.
     """
     try:
-        artifacts_data = await storage.list_artifacts(limit=50)
+        artifacts_data = await storage.list_artifacts(limit=250)
         
         artifacts = []
         for data in artifacts_data:

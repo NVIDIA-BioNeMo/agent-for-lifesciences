@@ -165,20 +165,39 @@ class TestResidueTemplates:
             assert not templated.acceptor[i]
 
     def test_guanidinium_nitrogens_lose_their_perceived_acceptor_role(
-        self, templated, perceived
+        self, receptor_pdbqt, templated
     ):
         # Arginine is protonated at pH 7.4 and its nitrogen lone pairs are
         # delocalised across the guanidinium, so NH1 and NH2 donate only.
-        # Perception marks them acceptors as well, which would put a spurious
-        # acceptor-probe well against the most common cationic residue in a
-        # pocket.
+        # Even when an external PDBQT marks NH1/NH2 as acceptors (NA) -- as
+        # unpatched OpenBabel does on charged PDBs -- the residue template must
+        # strip the spurious acceptor role so no false acceptor-probe well sits
+        # against the most common cationic residue in a pocket.
         indices = atoms_named(templated, "ARG", "NH1") + atoms_named(
             templated, "ARG", "NH2"
         )
         assert indices, "fixture has no arginine"
         for i in indices:
-            assert perceived.acceptor[i], "perception no longer needs correcting"
             assert templated.donor[i] and not templated.acceptor[i]
+
+        # Force ARG NH1/NH2 lines to AutoDock type NA to verify template override
+        # directly, independent of whether prepare_receptor itself emits N or NA.
+        na_lines = []
+        for line in receptor_pdbqt.splitlines():
+            if (
+                line.startswith(("ATOM", "HETATM"))
+                and line[17:20].strip() == "ARG"
+                and line[12:16].strip() in ("NH1", "NH2")
+            ):
+                line = f"{line[:77]}NA"
+            na_lines.append(line)
+        corrupted_pdbqt = "\n".join(na_lines) + "\n"
+
+        perceived_na = build_receptor(corrupted_pdbqt, use_templates=False)
+        templated_na = build_receptor(corrupted_pdbqt, use_templates=True)
+        for i in indices:
+            assert perceived_na.acceptor[i]
+            assert templated_na.donor[i] and not templated_na.acceptor[i]
 
     def test_the_template_actually_corrects_perception(self, templated, perceived):
         # Guards against the templates silently agreeing with perception, which

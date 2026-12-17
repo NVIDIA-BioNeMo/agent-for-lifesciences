@@ -76,6 +76,8 @@ class NIMServerConfig:
     info: Optional[NIMInfo] = None
     confirmed: bool = False
     registered_at: float = field(default_factory=time.time)
+    auto_connected: bool = False
+    connection_status: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize for Redis storage."""
@@ -140,6 +142,8 @@ class NIMServerConfig:
             "model_version": self.info.model_version if self.info else None,
             "description": self.info.description if self.info else None,
             "ready": self.info.ready if self.info else False,
+            "auto_connected": self.auto_connected,
+            "connection_status": self.connection_status,
             "tasks": self.info.tasks if self.info else [],
             "adapter": adapter.key if adapter else None,
             "adapter_label": adapter.label if adapter else None,
@@ -192,7 +196,7 @@ class NIMSessionStore:
             json.dumps({sid: cfg.to_dict() for sid, cfg in configs.items()}),
             ex=int(self._session_ttl),
         )
-        self._refresh_overrides(session_id, configs)
+        self._refresh_overrides(session_id, await self._with_defaults(session_id, configs))
 
     def _refresh_overrides(
         self, session_id: str, configs: dict[str, NIMServerConfig]
@@ -252,12 +256,34 @@ class NIMSessionStore:
         )
         return config
 
+    async def _with_defaults(self, session_id: str, configs: dict[str, NIMServerConfig]) -> dict[str, NIMServerConfig]:
+        from .autoconnect import local_nims
+
+        if not local_nims.servers:
+            return configs
+        redis = await self._get_redis()
+        dismissed = set(json.loads(await redis.get(f"nim-dismissed:{session_id}") or "[]"))
+        manual_urls = {config.url for config in configs.values()}
+        defaults = {key: config for key, config in local_nims.servers.items()
+                    if key not in dismissed and config.url not in manual_urls}
+        return {**defaults, **configs}
+
     async def remove_server(self, session_id: str, server_id: str) -> bool:
-        """Remove a registration. Returns False if it was not there."""
+        """Remove a registration, dismissing deployment defaults for this session."""
+        from .autoconnect import local_nims
+
         configs = await self._load(session_id)
-        if server_id not in configs:
+        effective = await self._with_defaults(session_id, configs)
+        if server_id not in effective:
             return False
-        del configs[server_id]
+        removed_url = effective[server_id].url
+        suppressed = [key for key, config in local_nims.servers.items() if config.url == removed_url]
+        if suppressed:
+            redis = await self._get_redis()
+            dismissed = set(json.loads(await redis.get(f"nim-dismissed:{session_id}") or "[]"))
+            dismissed.update(suppressed)
+            await redis.set(f"nim-dismissed:{session_id}", json.dumps(sorted(dismissed)), ex=int(self._session_ttl))
+        configs.pop(server_id, None)
         await self._save(session_id, configs)
         logger.info("Removed NIM %s from session %s", server_id, session_id)
         return True
@@ -278,7 +304,7 @@ class NIMSessionStore:
 
     async def get_servers(self, session_id: str) -> list[NIMServerConfig]:
         """Every NIM registered for this session."""
-        configs = await self._load(session_id)
+        configs = await self._with_defaults(session_id, await self._load(session_id))
         # Reading is also when a pod that has never seen this session learns
         # about its endpoint overrides, so refresh them here too.
         self._refresh_overrides(session_id, configs)
@@ -299,7 +325,7 @@ class NIMSessionStore:
                     config.name, config.id,
                 )
                 continue
-            if config.info is None:
+            if config.info is None or (config.auto_connected and not config.info.ready):
                 continue
             adapter = get_adapter(config.info.model_id)
             endpoint = config.endpoint
@@ -333,6 +359,7 @@ class NIMSessionStore:
         """Forget a session's registrations entirely."""
         redis = await self._get_redis()
         await redis.delete(_redis_key(session_id))
+        await redis.delete(f"nim-dismissed:{session_id}")
         clear_session(session_id)
 
 

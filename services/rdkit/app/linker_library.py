@@ -335,6 +335,62 @@ LINKER_LIBRARY: tuple[Linker, ...] = (
         rigid=True,
         note="Twelve-atom directional span; check molecular weight before using",
     ),
+    Linker(
+        name="benzyl_phenyl",
+        smiles="[*:1]c1ccc(Cc2ccc([*:2])cc2)cc1",
+        family="composite",
+        rigid=False,
+        note="Bent diarylmethane ~9-10 A span; 2 RB, good for hydrophobic tunnels",
+    ),
+    Linker(
+        name="phenoxy_phenyl",
+        smiles="[*:1]c1ccc(Oc2ccc([*:2])cc2)cc1",
+        family="composite",
+        rigid=False,
+        note="Diphenyl ether ~9-10 A span; 2 RB, H-bond acceptor oxygen hinge",
+    ),
+    Linker(
+        name="bis_amide_phenyl",
+        smiles="[*:1]NC(=O)c1ccc(C(=O)N[*:2])cc1",
+        family="composite",
+        rigid=True,
+        note="Terephthalamide ~10-11 A rigid span with dual H-bond donor/acceptor pairs",
+    ),
+    Linker(
+        name="amide_benzyl_amide",
+        smiles="[*:1]C(=O)NCc1ccc(NC(=O)[*:2])cc1",
+        family="composite",
+        rigid=False,
+        note="Flexible-joint bis-amide ~10-11 A span for non-collinear exit vectors",
+    ),
+    Linker(
+        name="aminopyrimidine_phenyl",
+        smiles="[*:1]c1ccc(Nc2nccc([*:2])n2)cc1",
+        family="heteroaryl",
+        rigid=True,
+        note="Kinase-hinge aminopyrimidine-phenyl ~9-10 A rigid H-bond donor/acceptor bridge",
+    ),
+    Linker(
+        name="pyrrolopyrimidine",
+        smiles="[*:1]c1c[nH]c2ncnc(N[*:2])c12",
+        family="heteroaryl",
+        rigid=True,
+        note="Bicyclic hinge-binding core ~6.5-7.5 A span with donor-acceptor motif",
+    ),
+    Linker(
+        name="indoline_urea",
+        smiles="[*:1]c1ccc2c(c1)CCN2C(=O)N[*:2]",
+        family="composite",
+        rigid=True,
+        note="Bicyclic indoline-urea ~8-9 A rigid pharmacophore bridge (type-II kinase motif)",
+    ),
+    Linker(
+        name="piperazino_phenyl",
+        smiles="[*:1]N1CCN(c2ccc([*:2])cc2)CC1",
+        family="composite",
+        rigid=True,
+        note="Chair-locked aryl-piperazine ~8-9 A soluble rigid bridge",
+    ),
 )
 
 LINKERS_BY_NAME: dict[str, Linker] = {entry.name: entry for entry in LINKER_LIBRARY}

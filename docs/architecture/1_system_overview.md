@@ -87,7 +87,7 @@ flowchart TB
 | **admet**    | `services/admet/Dockerfile`                       | 8000 (internal) | --                                   | `curl /ready`         |
 | **plip**     | `services/plip/Dockerfile`                        | 8000 (internal) | --                                   | `curl /health`        |
 | **redis**    | `redis:7-alpine`                                  | 6379            | --                                   | `redis-cli ping`      |
-| **phoenix**  | `arizephoenix/phoenix:version-13.0.3`             | 6080:6006       | `phoenix_data`                       | --                    |
+| **phoenix**  | `arizephoenix/phoenix:version-15.7.0`             | 6080:6006       | `phoenix_data`                       | --                    |
 
 The Compose service is `backend`, the image it builds is `aevom-api:latest`. The
 image name matches the registry and the Helm chart; the service name is what the

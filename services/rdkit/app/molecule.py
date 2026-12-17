@@ -89,27 +89,74 @@ def smiles_to_image_bytes(
         return None, f"Failed to generate image: {str(e)}"
 
 
-def get_molecule_info(smiles: str) -> Tuple[Optional[dict], Optional[str]]:
-    """Get basic information about a molecule.
-    
+def _looks_like_mol_block(text: str) -> bool:
+    """Return True if ``text`` looks like an SDF / V2000 / V3000 MOL block."""
+    if not text or "\n" not in text:
+        return False
+    return ("V2000" in text or "V3000" in text) and "M  END" in text
+
+
+def _mol_from_sdf_or_molblock(sdf_text: str) -> Tuple[Optional[Chem.Mol], Optional[str]]:
+    """Parse the first valid RDKit Mol from an SDF or MOL block string."""
+    if not sdf_text or not sdf_text.strip():
+        return None, "SDF content is empty"
+    candidates = [sdf_text]
+    # Defensive recovery if a caller accidentally .strip()'d the blank title
+    # line (line 1) of a V2000/V3000 header, shifting the counts line up.
+    lines = sdf_text.splitlines()
+    if len(lines) >= 3 and ("V2000" in lines[2] or "V3000" in lines[2]):
+        candidates.append("\n" + sdf_text)
+    for text in candidates:
+        mol = Chem.MolFromMolBlock(text, sanitize=True, removeHs=True)
+        if mol is not None:
+            return mol, None
+        suppl = Chem.SDMolSupplier()
+        suppl.SetData(text, sanitize=True, removeHs=True)
+        for m in suppl:
+            if m is not None:
+                return m, None
+    return None, "Invalid SDF/MOL structure: could not parse molecule"
+
+
+def get_molecule_info(
+    smiles: Optional[str] = None,
+    *,
+    sdf: Optional[str] = None,
+) -> Tuple[Optional[dict], Optional[str]]:
+    """Get basic information about a molecule from SMILES or SDF/MOL block.
+
     Args:
-        smiles: SMILES string of the molecule.
-        
+        smiles: SMILES string of the molecule (or a MOL/SDF block, auto-detected).
+        sdf: Optional SDF / MOL block string (first molecule record is used).
+
     Returns:
         Tuple of (info_dict, error_message).
     """
-    # Validate SMILES
-    is_valid, error = validate_smiles(smiles)
-    if not is_valid:
-        return None, error
-    
-    mol = Chem.MolFromSmiles(smiles)
-    
+    mol: Optional[Chem.Mol] = None
+    canonical_input: str = ""
+
+    if sdf is not None:
+        mol, err = _mol_from_sdf_or_molblock(sdf)
+        if err or mol is None:
+            return None, err or "Invalid SDF structure"
+        canonical_input = Chem.MolToSmiles(mol)
+    elif smiles is not None and _looks_like_mol_block(smiles):
+        mol, err = _mol_from_sdf_or_molblock(smiles)
+        if err or mol is None:
+            return None, err or "Invalid SDF structure"
+        canonical_input = Chem.MolToSmiles(mol)
+    else:
+        is_valid, error = validate_smiles(smiles or "")
+        if not is_valid:
+            return None, error
+        mol = Chem.MolFromSmiles(smiles or "")
+        canonical_input = (smiles or "").strip()
+
     from rdkit.Chem import Descriptors, rdMolDescriptors
-    
+
     try:
         info = {
-            "smiles": smiles,
+            "smiles": canonical_input,
             "canonical_smiles": Chem.MolToSmiles(mol),
             "molecular_formula": rdMolDescriptors.CalcMolFormula(mol),
             "molecular_weight": round(Descriptors.MolWt(mol), 2),

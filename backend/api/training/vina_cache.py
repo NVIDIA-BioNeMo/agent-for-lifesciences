@@ -44,6 +44,7 @@ is expected to fall back to the real Vina service.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -230,6 +231,21 @@ def build_vina_cache(
 _VINA_HELPERS = VinaDockTool()
 
 
+def _assemble_cached_complex_sync(
+    docked_pdbqt_path: Path,
+    receptor_pdb_content: str,
+) -> tuple[str, str]:
+    """Read cached PDBQT from disk and assemble receptor+ligand PDB off-loop."""
+    pdbqt_content = docked_pdbqt_path.read_text()
+    ligand_residue = _VINA_HELPERS._parse_pdbqt_ligand(pdbqt_content)
+    complex_pdb = _VINA_HELPERS._combine_receptor_ligand_pdb(
+        receptor_pdb=receptor_pdb_content,
+        ligand_residue=ligand_residue,
+        ligand_chain_id="Z",
+    )
+    return complex_pdb, ligand_residue.resname
+
+
 async def build_cached_vina_result(
     entry: VinaCacheEntry,
     arguments: dict[str, Any],
@@ -260,7 +276,9 @@ async def build_cached_vina_result(
     """
     t0 = time.time()
 
-    receptor_pdb_ref = arguments.get("receptor_pdb_ref", "")
+    receptor_pdb_ref = (arguments.get("receptor_pdb_ref") or "").strip()
+    if not receptor_pdb_ref:
+        raise ValueError("receptor_pdb_ref is required")
     ligand_sdf_ref = arguments.get("ligand_sdf_ref", "")
     center_x = arguments.get("center_x")
     center_y = arguments.get("center_y")
@@ -274,13 +292,12 @@ async def build_cached_vina_result(
     receptor_bytes = await storage.retrieve(receptor_pdb_ref)
     receptor_pdb_content = receptor_bytes.decode("utf-8")
 
-    pdbqt_content = entry.docked_pdbqt_path.read_text()
-
-    ligand_residue = _VINA_HELPERS._parse_pdbqt_ligand(pdbqt_content)
-    complex_pdb = _VINA_HELPERS._combine_receptor_ligand_pdb(
-        receptor_pdb=receptor_pdb_content,
-        ligand_residue=ligand_residue,
-        ligand_chain_id="Z",
+    # Offload blocking disk I/O (Lustre read_text) and CPU PDB assembly so
+    # cache hits never stall the single-process resource server event loop.
+    complex_pdb, lig_resname = await asyncio.to_thread(
+        _assemble_cached_complex_sync,
+        entry.docked_pdbqt_path,
+        receptor_pdb_content,
     )
 
     elapsed_ms = int((time.time() - t0) * 1000)
@@ -319,7 +336,6 @@ async def build_cached_vina_result(
         accepting_tools=["visualize_pdb"],
     )
 
-    lig_resname = ligand_residue.resname
     best_affinity = entry.cached_affinity
     message += (
         f"\n\nDocking Results:\n"

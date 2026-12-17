@@ -25,30 +25,24 @@ ARG VERSION=0.0.0-dev
 # Stage 1: Build React frontend
 FROM node:20-alpine AS builder
 
-# Pass the version to frontend build
-ARG VERSION
-
 WORKDIR /app
 
 # Copy package files and install dependencies
 COPY frontend/package.json frontend/package-lock.json* ./
 RUN npm ci
 
-# Copy source and build with version injected
+# Copy source and build with version injected. The ARG is declared here, not at
+# the top of the stage: VERSION changes on every commit, and declared above
+# `npm ci` it reinstalled every node module each time.
 COPY frontend/ .
+ARG VERSION
 ENV VERSION=${VERSION}
 RUN npm run build
 
 # Stage 2: Runtime with FastAPI
 FROM python:3.11-slim
 
-# Accept the version arg again for runtime
-ARG VERSION
-
 WORKDIR /app
-
-# Set environment variable for backend access
-ENV VERSION_NUMBER=${VERSION}
 
 # Install Python dependencies
 COPY backend/requirements.txt ./requirements.txt
@@ -90,6 +84,12 @@ COPY --from=builder /app/dist ./static
 # mount, Kubernetes with the aevom-prompts ConfigMap. Last so a prompt edit only
 # invalidates this layer.
 COPY prompts.md /prompts.md
+
+# The version, for the backend to report. Last, and the ARG with it: VERSION is
+# `git describe`, which changes on every commit, and declared before the pip
+# install it made every commit reinstall every dependency.
+ARG VERSION
+ENV VERSION_NUMBER=${VERSION}
 
 # Expose port
 EXPOSE 8000

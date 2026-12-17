@@ -26,6 +26,7 @@ def stored_keys_block(names: list[str]) -> str:
     """
     if not names:
         return ""
+    names = sorted(names)
     tool = (
         "call http_request or the skill's tool"
         if http_request_tool_enabled()

@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncGenerator, Optional
 
-import httpx
+import openai
 from openai import OpenAI
 from opentelemetry.trace import Status, StatusCode
 
@@ -35,7 +35,12 @@ from api.context import (
     record_budget_on_span,
     record_estimate_error,
 )
-from api.telemetry import get_tracer, get_current_iteration_span, get_current_chat_span
+from api.telemetry import (
+    active_tracer,
+    record_llm_request_openinference,
+    record_llm_response_openinference,
+    resolve_parent_context,
+)
 from .config import PROVIDER_ANTHROPIC, PROVIDER_OPENAI, ModelConfig, get_active_model
 from .template_loader import get_template_loader
 
@@ -49,7 +54,9 @@ logger = logging.getLogger(__name__)
 # a first token.
 LLM_CONNECT_TIMEOUT_S = float(os.getenv("AEVOM_LLM_CONNECT_TIMEOUT", "30"))
 LLM_READ_TIMEOUT_S = float(os.getenv("AEVOM_LLM_READ_TIMEOUT", "600"))
-LLM_TIMEOUT = httpx.Timeout(
+# The SDK's own Timeout type: openai>=3.61 moved from httpx to httpx2 and
+# rejects an httpx.Timeout object from the other HTTP stack.
+LLM_TIMEOUT = openai.Timeout(
     connect=LLM_CONNECT_TIMEOUT_S,
     read=LLM_READ_TIMEOUT_S,
     write=LLM_READ_TIMEOUT_S,
@@ -95,6 +102,30 @@ class CompletionResponse:
     completion_tokens: int = 0
 
 
+class StreamError(Exception):
+    """Error reported in-band inside an already-open LLM response stream.
+
+    Raised by Aevom's stream adapters instead of synthesizing provider SDK
+    ``APIError`` instances, whose constructors expect a live HTTP request
+    object. ``status_code`` carries the HTTP-equivalent code used by the
+    retry loop in ``api.graph.llm`` (``None`` when the error is terminal).
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        error_type: Optional[str] = None,
+        body: Any = None,
+    ):
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+        self.error_type = error_type
+        self.body = body
+
+
 def _get_api_key(key_file: str) -> str:
     """Read API key from mounted secret file.
 
@@ -130,6 +161,29 @@ def _get_api_key(key_file: str) -> str:
     if not key:
         raise RuntimeError(f"API key file is empty: {key_file}")
     return key
+
+
+def _cached_prompt_tokens(usage: Any) -> int:
+    """Prompt tokens the provider served from its prefix cache, 0 if unreported.
+
+    vLLM, NIM and OpenAI-compatible gateways report these under
+    ``prompt_tokens_details.cached_tokens`` when prefix caching is on. It is the
+    number that shows whether keeping the prompt prefix stable is paying off.
+    """
+    details = getattr(usage, "prompt_tokens_details", None)
+    if details is None and isinstance(usage, dict):
+        details = usage.get("prompt_tokens_details")
+    if details is None:
+        return 0
+    cached = (
+        details.get("cached_tokens")
+        if isinstance(details, dict)
+        else getattr(details, "cached_tokens", None)
+    )
+    try:
+        return int(cached or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def render_system_prompt(
@@ -232,6 +286,7 @@ class LLMClient:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         parent_span: Optional[Any] = None,
+        disable_thinking: bool = False,
     ) -> CompletionResponse:
         """Make a non-streaming completion request.
         
@@ -250,14 +305,9 @@ class LLMClient:
         Returns:
             CompletionResponse with content and tool calls.
         """
-        from opentelemetry import trace
-        
-        tracer = get_tracer()
-        # Use explicit parent_span if provided (for thread pool contexts),
-        # otherwise try to get from ContextVars
-        parent = parent_span or get_current_iteration_span() or get_current_chat_span()
-        context = trace.set_span_in_context(parent) if parent else None
-        
+        tracer = active_tracer()
+        context = resolve_parent_context(parent_span)
+
         with tracer.start_as_current_span("llm.complete", context=context) as span:
             # For Gemini 3 (requires_thought_signatures), lock temperature at config value
             # Temperature must be 1.0 for reasoning engine stability
@@ -281,6 +331,12 @@ class LLMClient:
             span.set_attribute("llm.max_tokens", max_tokens or self.config.max_tokens)
             if tools:
                 span.set_attribute("llm.tools_count", len(tools))
+            record_llm_request_openinference(
+                span,
+                model_name=self.config.name,
+                messages=messages,
+                tools=tools,
+            )
             
             kwargs: dict[str, Any] = {
                 "model": self.config.name,
@@ -302,7 +358,9 @@ class LLMClient:
                 kwargs["tools"] = tools
                 kwargs["tool_choice"] = "auto"
             
-            extra_body = self.config.get_extra_body()
+            extra_body = self.config.get_extra_body(
+                enable_thinking=False if disable_thinking else None
+            )
             if extra_body:
                 kwargs["extra_body"] = extra_body
             
@@ -325,6 +383,10 @@ class LLMClient:
 
                 span.set_attribute("llm.usage.input_tokens", prompt_tok)
                 span.set_attribute("llm.usage.output_tokens", completion_tok)
+                span.set_attribute(
+                    "llm.usage.cache_read_tokens",
+                    _cached_prompt_tokens(usage) if usage else 0,
+                )
                 record_estimate_error(span, budget.estimated_tokens, prompt_tok)
 
                 from api.telemetry import get_token_counter, get_token_accumulator
@@ -423,14 +485,28 @@ class LLMClient:
                     span.set_attribute("llm.tool_calls_count", len(tool_calls))
                     tool_names = [tc["function"]["name"] for tc in tool_calls]
                     span.set_attribute("llm.tool_calls", ",".join(tool_names))
-                
+
+                finish_reason = response.choices[0].finish_reason
+                if finish_reason:
+                    span.set_attribute("llm.finish_reason", finish_reason)
+
+                record_llm_response_openinference(
+                    span,
+                    content=message.content,
+                    reasoning=reasoning,
+                    tool_calls=tool_calls,
+                    prompt_tokens=prompt_tok,
+                    completion_tokens=completion_tok,
+                    cache_read=_cached_prompt_tokens(usage) if usage else 0,
+                )
+
                 span.set_status(Status(StatusCode.OK))
                 
                 return CompletionResponse(
                     content=message.content,
                     reasoning=reasoning,
                     tool_calls=tool_calls,
-                    finish_reason=response.choices[0].finish_reason,
+                    finish_reason=finish_reason,
                     provider_specific_fields=provider_specific_fields,
                     prompt_tokens=prompt_tok,
                     completion_tokens=completion_tok,
@@ -469,13 +545,8 @@ class LLMClient:
         Returns:
             StreamingResponse iterator yielding StreamChunks.
         """
-        from opentelemetry import trace
-        
-        tracer = get_tracer()
-        # Use explicit parent_span if provided (for thread pool contexts),
-        # otherwise try to get from ContextVars
-        parent = parent_span or get_current_iteration_span() or get_current_chat_span()
-        context = trace.set_span_in_context(parent) if parent else None
+        tracer = active_tracer()
+        context = resolve_parent_context(parent_span)
         
         # For Gemini 3 (requires_thought_signatures), lock temperature at config value
         if self.config.requires_thought_signatures:
@@ -498,6 +569,12 @@ class LLMClient:
         span.set_attribute("llm.max_tokens", max_tokens or self.config.max_tokens)
         if tools:
             span.set_attribute("llm.tools_count", len(tools))
+        record_llm_request_openinference(
+            span,
+            model_name=self.config.name,
+            messages=messages,
+            tools=tools,
+        )
         
         kwargs: dict[str, Any] = {
             "model": self.config.name,
@@ -617,6 +694,7 @@ class StreamingResponse:
         # Token usage (populated from final streaming chunk)
         self._usage_prompt_tokens = 0
         self._usage_completion_tokens = 0
+        self._usage_cached_tokens = 0
         self._estimated_prompt_tokens = estimated_prompt_tokens
         # Think-tag streaming state: reasoning arrives before </think> in content
         self._think_in_reasoning: bool = content_has_think_tags
@@ -625,6 +703,12 @@ class StreamingResponse:
         # Counts events actually delivered by the provider. Zero means the body
         # ended empty, which is a serving failure rather than an empty answer.
         self._chunk_count = 0
+        self._finish_reason: Optional[str] = None
+
+    @property
+    def finish_reason(self) -> Optional[str]:
+        """Finish reason reported by the provider on the terminal choice chunk."""
+        return self._finish_reason
     
     def __iter__(self):
         """Iterate over stream chunks."""
@@ -655,12 +739,15 @@ class StreamingResponse:
         if usage:
             self._usage_prompt_tokens = getattr(usage, "prompt_tokens", 0) or 0
             self._usage_completion_tokens = getattr(usage, "completion_tokens", 0) or 0
+            self._usage_cached_tokens = _cached_prompt_tokens(usage)
 
         if not chunk.choices:
             return StreamChunk()
         
         delta = chunk.choices[0].delta
         finish_reason = chunk.choices[0].finish_reason
+        if finish_reason:
+            self._finish_reason = finish_reason
         
         # Extract reasoning content if available
         reasoning = None
@@ -818,17 +905,29 @@ class StreamingResponse:
             full_content = "".join(self._content_chunks) if self._content_chunks else ""
             self._span.set_attribute("llm.raw.content", full_content)
             
+            ordered_tcs: list[dict[str, Any]] = []
             if self._tool_call_buffer:
+                ordered_tcs = [
+                    self._tool_call_buffer[idx]
+                    for idx in sorted(self._tool_call_buffer)
+                ]
                 raw_tool_calls = json.dumps([{
                     "id": tc["id"],
                     "function": {
                         "name": tc["function"]["name"],
                         "arguments": tc["function"]["arguments"]
                     }
-                } for tc in self._tool_call_buffer.values()])
+                } for tc in ordered_tcs])
                 self._span.set_attribute("llm.raw.tool_calls", raw_tool_calls)
-                self._span.set_attribute("llm.tool_calls_count", len(self._tool_call_buffer))
+                self._span.set_attribute("llm.tool_calls_count", len(ordered_tcs))
+                tool_names = [tc["function"]["name"] for tc in ordered_tcs if tc["function"].get("name")]
+                if tool_names:
+                    self._span.set_attribute("llm.tool_calls", ",".join(tool_names))
+
+            if self._finish_reason:
+                self._span.set_attribute("llm.finish_reason", self._finish_reason)
             
+            full_reasoning: Optional[str] = None
             if self._has_reasoning:
                 full_reasoning = "".join(self._reasoning_content)
                 self._span.set_attribute("llm.raw.reasoning", full_reasoning)
@@ -842,8 +941,18 @@ class StreamingResponse:
             # Token usage
             self._span.set_attribute("llm.usage.input_tokens", self._usage_prompt_tokens)
             self._span.set_attribute("llm.usage.output_tokens", self._usage_completion_tokens)
+            self._span.set_attribute("llm.usage.cache_read_tokens", self._usage_cached_tokens)
             record_estimate_error(
                 self._span, self._estimated_prompt_tokens, self._usage_prompt_tokens
+            )
+            record_llm_response_openinference(
+                self._span,
+                content=full_content or None,
+                reasoning=full_reasoning,
+                tool_calls=ordered_tcs,
+                prompt_tokens=self._usage_prompt_tokens,
+                completion_tokens=self._usage_completion_tokens,
+                cache_read=self._usage_cached_tokens,
             )
 
             from api.telemetry import get_token_counter, get_token_accumulator

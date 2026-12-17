@@ -25,6 +25,7 @@
  * - Visual highlighting and representation management
  */
 
+export * from './density';
 export * from './molqlErrors';
 export * from './pickSet';
 export * from './queries';

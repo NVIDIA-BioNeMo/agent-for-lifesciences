@@ -52,7 +52,7 @@ import tempfile
 import time
 from pathlib import Path
 
-os.environ.setdefault("VINA_GPU", "true")
+os.environ.setdefault("AEVOM_DOCKING_ENGINE", "unidock")
 SERVICE_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SERVICE_DIR))
 
@@ -164,7 +164,13 @@ def main() -> int:
     report["parent"]["pid"] = os.getpid()
     report["parent"]["executable"] = sys.executable
     report["parent"]["env"] = {
-        k: os.environ.get(k) for k in ("LD_LIBRARY_PATH", "PYTHONPATH", "CUDA_VISIBLE_DEVICES", "VINA_GPU")
+        k: os.environ.get(k)
+        for k in (
+            "LD_LIBRARY_PATH",
+            "PYTHONPATH",
+            "CUDA_VISIBLE_DEVICES",
+            "AEVOM_DOCKING_ENGINE",
+        )
     }
     for var in ("LD_LIBRARY_PATH", "PYTHONPATH"):
         checks.check(
@@ -172,7 +178,10 @@ def main() -> int:
             str(worker_prefix) not in (os.environ.get(var) or ""),
             os.environ.get(var),
         )
-    checks.check("docking runs on the GPU binary (VINA_GPU)", docking.VINA_GPU_ENABLED)
+    checks.check(
+        f"docking runs on the GPU binary (engine={docking.DOCKING_ENGINE})",
+        docking.VINA_GPU_ENABLED,
+    )
 
     # -- readiness --------------------------------------------------------
     try:

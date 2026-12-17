@@ -28,11 +28,11 @@ from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
 from api.telemetry import (
-    get_tracer,
-    get_current_iteration_span,
-    get_current_chat_span,
+    active_tracer,
+    resolve_parent_context,
     set_io,
     set_last_tool_span_id,
+    set_session_id,
     set_span_kind,
     should_skip_tool_spans,
 )
@@ -43,6 +43,7 @@ from .base import (
     CHARS_PER_TOKEN,
     DEFAULT_MAX_RESPONSE_TOKENS,
     INVALID_ARGUMENTS,
+    BackgroundTool,
     BaseTool,
     ContentType,
     DataIOCategory,
@@ -90,9 +91,16 @@ def nim_tools_unavailable() -> bool:
 
 # Tools that read the ledger rather than adding to it. Recording a search as a
 # finding makes it findable by the next search, so the ledger fills with echoes
-# of itself and the session log fills with them too.
+# of itself and the session log fills with them too. Skill loads are reading
+# instructions, not measuring anything, and each one cost a session-log line.
 _NOT_FINDINGS = frozenset(
-    {"search_session_history", "query_candidates", "best_candidate"}
+    {
+        "search_session_history",
+        "query_candidates",
+        "best_candidate",
+        "load_skill",
+        "load_skill_resource",
+    }
 )
 
 
@@ -202,7 +210,8 @@ class ToolRegistry:
             self.withheld.append(tool.name)
             logger.info(f"Withheld tool: {tool.name} (AEVOM_TOOL_ALLOWLIST/AEVOM_TOOL_DENYLIST)")
             return
-        if isinstance(tool, NvidiaApiTool) and nim_tools_unavailable():
+        from api.nim.autoconnect import selected_local_tools
+        if isinstance(tool, NvidiaApiTool) and nim_tools_unavailable() and tool.name not in selected_local_tools():
             self.withheld.append(tool.name)
             self.unavailable.append(tool.name)
             logger.info(f"Withheld tool: {tool.name} (no NVIDIA API key)")
@@ -279,7 +288,10 @@ class ToolRegistry:
         else:
             schemas.extend(self._permitted(skill_schemas))
 
-        return schemas
+        # Sorted so the tool block -- the first and largest part of every prompt
+        # -- is byte-identical from call to call and session to session, which
+        # is what lets a provider's prefix cache reuse it.
+        return sorted(schemas, key=lambda s: (s.get("function") or {}).get("name") or "")
 
     def _permitted(self, schemas: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Drop schemas for tools the filter withholds.
@@ -375,9 +387,8 @@ class ToolRegistry:
                 job_manager=job_manager,
             )
 
-        tracer = get_tracer()
-        parent = get_current_iteration_span() or get_current_chat_span()
-        context = trace.set_span_in_context(parent) if parent else None
+        tracer = active_tracer()
+        context = resolve_parent_context()
 
         span = tracer.start_span(f"tool.{tool_name}", context=context)
         # Record the live span_id in a ContextVar so the training resource
@@ -447,7 +458,8 @@ class ToolRegistry:
             return None
 
         overflow_ref: Optional[str] = None
-        if storage is not None:
+        store_overflow = getattr(tool, "store_overflow_artifact", True)
+        if storage is not None and store_overflow:
             try:
                 overflow_ref = await storage.store(
                     "text",
@@ -590,6 +602,7 @@ class ToolRegistry:
             # mode; see internal_docs/docs/training_scaling_curve.md.
             if session_id:
                 span.set_attribute("tool.session_id", session_id)
+                set_session_id(span, session_id)
             if request_id:
                 span.set_attribute("tool.request_id", request_id)
             for key, value in arguments.items():
@@ -597,6 +610,28 @@ class ToolRegistry:
                 if len(str_value) > 500:
                     str_value = str_value[:500] + "...[truncated]"
                 span.set_attribute(f"tool.arg.{key}", str_value)
+
+        # A direct call may be the first access to this session on this worker.
+        # Refresh selected local predictor routes before resolving the endpoint.
+        from api.nim.adapters import all_adapters
+        local_routable = set()
+        for adapter in all_adapters():
+            local_routable.update(name for name, _ in adapter.serves_builtin_tools)
+        if session_id and tool_name in local_routable:
+            from api.nim.autoconnect import local_nims
+            if local_nims.servers:
+                from api.nim import get_nim_session_store
+                try:
+                    servers = await get_nim_session_store().get_servers(session_id)
+                except Exception:
+                    logger.exception("Could not load local NIM routing")
+                    return ToolResult.error("Could not load local NIM connections. Please retry.")
+                from api.nim.overrides import get_endpoint_override
+                override = get_endpoint_override(session_id, tool_name)
+                if override:
+                    selected = next((server for server in servers if server.id == override.server_id), None)
+                    if selected and selected.auto_connected and not selected.info.ready:
+                        return ToolResult.error(f"{selected.name} is not ready. Please retry shortly.")
 
         # First check builtin tools
         tool = self.get(tool_name)
@@ -762,7 +797,16 @@ class ToolRegistry:
         try:
             job_id: Optional[str] = None
             job_status: Optional[str] = None
-            if job_manager is not None and tool.is_async:
+            if isinstance(tool, BackgroundTool):
+                # Background jobs need somewhere durable to live and something
+                # to poll them; only the chat app's JobManager provides both.
+                if job_manager is None:
+                    result = await tool.execute(arguments)
+                else:
+                    result, job_id, job_status = await job_manager.submit_background(
+                        tool, arguments, session_id=session_id, request_id=request_id
+                    )
+            elif job_manager is not None and tool.is_async:
                 # ADR 0001: route job-tracking-opted-in tools through
                 # JobManager so the call is recorded as a durable Job row.
                 # Default (job_manager=None) path below is unchanged.
@@ -1110,6 +1154,13 @@ def _register_default_tools(registry: ToolRegistry) -> None:
     except Exception as e:
         logger.warning(f"Failed to register structure conversion tool: {e}")
 
+    try:
+        from .binder_quality import ScreenBinderCandidatesTool
+
+        registry.register(ScreenBinderCandidatesTool())
+    except Exception as e:
+        logger.warning(f"Failed to register binder screening tool: {e}")
+
     # Register the protein design NIMs (NVIDIA IPD APIs). These two chain:
     # RFDiffusion generates a backbone, ProteinMPNN puts a sequence on it. Their
     # usage guidance lives in the bound skills; see api.skills.binding.
@@ -1213,13 +1264,76 @@ def _register_default_tools(registry: ToolRegistry) -> None:
     except Exception as e:
         logger.warning(f"Failed to register ADMET prediction tool: {e}")
 
-    # Register interaction profiling tool (requires plip container service)
+    # Register interaction profiling tool (requires plip container service).
+    # align_to_reference is the other half of the same question: plip says which
+    # reference contacts are missing, align says how far each one was from
+    # landing, which is what decides whether the fix is a longer linker or a
+    # different scaffold.
     try:
+        from .align_to_reference import AlignToReferenceTool
         from .plip import PlipInteractionsTool
 
         registry.register(PlipInteractionsTool())
+        registry.register(AlignToReferenceTool())
     except Exception as e:
         logger.warning(f"Failed to register PLIP interactions tool: {e}")
+
+    # Register molecular dynamics tools only where an md service is deployed.
+    # MD runs as background jobs, so outside the chat app (training, evals,
+    # Helm until the cluster has GPUs) the model is better off never seeing
+    # MD tools it cannot use. Background job management tools (job_status,
+    # job_cancel) are registered unconditionally below whenever any
+    # BackgroundTool (such as dock_library or md_*) is registered.
+    try:
+        from .md import MDEquilibrateTool, MDSimulateTool, MDGetDefaultsTool, md_service_url
+        from .md_analysis import MdGistTool, MdGistCompareTool, MdInteractionsTool
+
+        if md_service_url():
+            registry.register(MDEquilibrateTool())
+            registry.register(MDSimulateTool())
+            registry.register(MDGetDefaultsTool())
+            registry.register(MdGistTool())
+            registry.register(MdGistCompareTool())
+            registry.register(MdInteractionsTool())
+    except Exception as e:
+        logger.warning(f"Failed to register MD tools: {e}")
+
+    try:
+        from .density import CompareParalogPocketsTool, ValidateDensityTool, VisualizeDensityTool
+
+        registry.register(ValidateDensityTool())
+        registry.register(VisualizeDensityTool())
+        registry.register(CompareParalogPocketsTool())
+    except Exception as e:
+        logger.warning(f"Failed to register density/paralog visualization tools: {e}")
+
+    try:
+        from .chemspace_federated import EspsimScoreTool, SearchLocalChemspaceTool, SearchZincPubchemTool
+        from .vsynths import SynthonScreenTool
+
+        registry.register(EspsimScoreTool())
+        registry.register(SearchZincPubchemTool())
+        registry.register(SearchLocalChemspaceTool())
+        registry.register(SynthonScreenTool())
+    except Exception as e:
+        logger.warning(f"Failed to register open chemical space / ESP-Sim / V-SYNTHES tools: {e}")
+
+    try:
+        from .sar_cheminf import (
+            MmpAnalyzeTool,
+            PredictSarModelTool,
+            RgroupDecomposeTool,
+            SelectDiverseCompoundsTool,
+            TrainSarModelTool,
+        )
+
+        registry.register(TrainSarModelTool())
+        registry.register(PredictSarModelTool())
+        registry.register(MmpAnalyzeTool())
+        registry.register(RgroupDecomposeTool())
+        registry.register(SelectDiverseCompoundsTool())
+    except Exception as e:
+        logger.warning(f"Failed to register SAR ML / cheminformatics tools: {e}")
 
     # Register Vina docking tool (requires vina container service)
     try:
@@ -1237,15 +1351,82 @@ def _register_default_tools(registry: ToolRegistry) -> None:
     except Exception as e:
         logger.warning(f"Failed to register probe grid tool: {e}")
 
-    # Register pose-preserving fragment assembly (rdkit container service)
+    # Register conserved-water selection from an MD hydration map (in-process).
     try:
+        from .conserved_waters import ConservedWatersTool
+
+        registry.register(ConservedWatersTool())
+    except Exception as e:
+        logger.warning(f"Failed to register conserved waters tool: {e}")
+
+    # The crystallographic route to the same waters, and the receptor step both
+    # routes end in (in-process).
+    try:
+        from .crystal_waters import CrystalWatersTool
+        from .prepare_receptor import PrepareReceptorTool
+
+        registry.register(CrystalWatersTool())
+        registry.register(PrepareReceptorTool())
+    except Exception as e:
+        logger.warning(f"Failed to register crystal waters / prepare receptor tools: {e}")
+
+    # Docking a library in one call, and the pharmacophore built from its poses.
+    # dock_library is the input half: vina_dock takes one ligand, so a
+    # pharmacophore over a thousand compounds is otherwise a thousand calls.
+    try:
+        from .dock_library import DockLibraryTool
+        from .pharmacophore_tools import (
+            PharmacophoreCompareTool,
+            PharmacophoreModelTool,
+            PharmacophoreScreenTool,
+            VisualizePharmacophoreTool,
+        )
+
+        registry.register(DockLibraryTool())
+        registry.register(PharmacophoreModelTool())
+        registry.register(PharmacophoreCompareTool())
+        registry.register(PharmacophoreScreenTool())
+        registry.register(VisualizePharmacophoreTool())
+    except Exception as e:
+        logger.warning(f"Failed to register docking library / pharmacophore tools: {e}")
+
+    # GNINA CNN rescoring (gated on GNINA_SERVICE_URL) and multi-conformer / altloc
+    # ensemble docking (works with Vina alone and auto-upgrades when GNINA is configured).
+    try:
+        from .gnina import EnsembleDockTool, GninaDockTool, GninaRescoreTool, gnina_service_url
+
+        from .pose_validation import PoseValidateTool
+
+        registry.register(PoseValidateTool())
+        registry.register(EnsembleDockTool())
+        if gnina_service_url():
+            registry.register(GninaRescoreTool())
+            registry.register(GninaDockTool())
+    except Exception as e:
+        logger.warning(f"Failed to register GNINA / ensemble docking tools: {e}")
+
+    # Register pose-preserving fragment assembly (rdkit container service).
+    # carve_ligand is the input half of the same loop: it turns a bound ligand
+    # into the posed fragments the other two consume.
+    try:
+        from .carve_ligand import CarveLigandTool
         from .fragment_exit_vectors import FragmentExitVectorsTool
         from .fragment_link import FragmentLinkTool
 
+        registry.register(CarveLigandTool())
         registry.register(FragmentExitVectorsTool())
         registry.register(FragmentLinkTool())
     except Exception as e:
         logger.warning(f"Failed to register fragment linking tools: {e}")
+
+    # A ligand residue as an MD-ready SDF (rdkit container service), so a crystal
+    # ligand without a CCD entry never needs a SMILES written by the model.
+    try:
+        from .crystal_ligand import PrepareCrystalLigandTool
+
+        registry.register(PrepareCrystalLigandTool())
+    except Exception as e:
+        logger.warning(f"Failed to register prepare_crystal_ligand: {e}")
 
     # Register RCSB PDB tools for structure retrieval
     try:
@@ -1274,6 +1455,19 @@ def _register_default_tools(registry: ToolRegistry) -> None:
     except Exception as e:
         logger.warning(f"Failed to register PubChem/CCD tools: {e}")
 
+    # Register ChEMBL bioactivity lookup, labeled-set SAR ranking, and DEL informatics tools
+    try:
+        from .chembl import ChEMBLSearchTool
+        from .del_informatics import DelAnalyzeTool, DelCurateTool
+        from .sar_ranking import RankByLabeledActivesTool
+
+        registry.register(ChEMBLSearchTool())
+        registry.register(RankByLabeledActivesTool())
+        registry.register(DelCurateTool())
+        registry.register(DelAnalyzeTool())
+    except Exception as e:
+        logger.warning(f"Failed to register ChEMBL / SAR / DEL tools: {e}")
+
     # Register skill disclosure tools (progressive disclosure: Level 2 / 3)
     try:
         from api.skills.tools import LoadSkillResourceTool, LoadSkillTool
@@ -1290,6 +1484,26 @@ def _register_default_tools(registry: ToolRegistry) -> None:
         registry.register(SubmitArtifactTool())
     except Exception as e:
         logger.warning(f"Failed to register submit_artifact tool: {e}")
+
+    # Register the browser download tool (local; the browser fetches the file)
+    try:
+        from .download_to_browser import DownloadToBrowserTool
+
+        registry.register(DownloadToBrowserTool())
+    except Exception as e:
+        logger.warning(f"Failed to register download_to_browser tool: {e}")
+
+    # Register background job status/cancel tools whenever any BackgroundTool
+    # (e.g. dock_library, md_equilibrate, md_simulate) is registered, independent
+    # of whether MD_SERVICE_URL is configured.
+    try:
+        if any(isinstance(t, BackgroundTool) for t in registry._tools.values()):
+            from .md import JobCancelTool, JobStatusTool
+
+            registry.register(JobStatusTool())
+            registry.register(JobCancelTool())
+    except Exception as e:
+        logger.warning(f"Failed to register background job management tools: {e}")
 
     # Register the HTTP request tool (authenticated external API calls)
     from .http_common import http_request_tool_enabled

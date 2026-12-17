@@ -418,9 +418,15 @@ export function getBoundingBox(
  * - Entity types (polymer, ligand, water)
  * - Atom and residue counts
  */
+export interface StructureLabelEntry {
+  label: string;
+  format: string;
+  metadata?: Record<string, unknown>;
+}
+
 export function getViewerState(
   plugin: PluginUIContext,
-  structureLabels: Map<string, { label: string; format: string }>,
+  structureLabels: Map<string, StructureLabelEntry>,
   picks?: { residueCount: number; description: string }
 ): ViewerStateInfo {
   const structures = getAllStructures(plugin);
@@ -495,7 +501,10 @@ export function getViewerState(
       hasWater,
       // Queries, selections and picks all address the first structure only
       // (see getStructure). Say so, so the model does not assume otherwise.
-      metadata: { selectable: structureInfos.length === 0 },
+      metadata: {
+        selectable: structureInfos.length === 0,
+        ...(labelInfo.metadata || {}),
+      },
     });
   }
 

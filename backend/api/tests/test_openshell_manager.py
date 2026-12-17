@@ -311,6 +311,39 @@ class TestSparePool:
         manager = make(spare_pool=5, max_active=2)
         assert await manager.refill() == 2
 
+    @pytest.mark.asyncio
+    async def test_after_a_deploy_spares_of_the_old_image_are_retired_not_handed_out(self):
+        # The pool lives in Redis, which outlives a deploy; the new api must not
+        # give a new session a sandbox still running the old sandbox code.
+        redis, gateway = FakeRedis(), FakeGateway()
+        old = make(redis=redis, gateway=gateway, spare_pool=1, image="pyexec-sandbox:old")
+        await old.refill()
+        await settle(old)
+        [stale] = redis.lists[SPARES_KEY]
+
+        new = make(redis=redis, gateway=gateway, spare_pool=1, image="pyexec-sandbox:new")
+        assert await new.refill() == 1
+        await settle(new)
+        endpoint = await new.get_endpoint("s1")
+
+        assert stale in gateway.deleted
+        assert endpoint.name != stale
+        assert (await new._get_record(endpoint.name))["image"] == "pyexec-sandbox:new"
+
+    @pytest.mark.asyncio
+    async def test_a_stale_spare_reached_before_any_refill_is_skipped(self):
+        redis, gateway = FakeRedis(), FakeGateway()
+        old = make(redis=redis, gateway=gateway, spare_pool=1, image="pyexec-sandbox:old")
+        await old.refill()
+        await settle(old)
+        [stale] = redis.lists[SPARES_KEY]
+
+        new = make(redis=redis, gateway=gateway, spare_pool=0, image="pyexec-sandbox:new")
+        endpoint = await new.get_endpoint("s1")
+
+        assert endpoint.name != stale and endpoint.cold_start is True
+        assert stale in gateway.deleted
+
 
 class TestClaim:
     @pytest.mark.asyncio
@@ -573,3 +606,125 @@ class TestSettings:
         endpoint = manager._endpoint("x", record, cold=False, wait_ms=0)
         assert endpoint.base_url == "https://default--x.sandboxes.example"
         assert endpoint.headers == {}
+
+    def test_default_workers_and_spare_pool_tuned_for_low_cold_start(self):
+        defaults = OpenShellSettings()
+        assert defaults.pyexec_workers == 1
+        assert defaults.spare_pool == 4
+
+    @pytest.mark.asyncio
+    async def test_claim_reclaims_spare_when_returning_session_record_expired(self):
+        manager = make(spare_pool=1)
+        await manager.refill()
+        await settle(manager)
+        first = await manager.get_endpoint("returning")
+        await settle(manager)
+
+        # Simulate sandbox record expiring while session_key still pointed at it.
+        await manager._redis.delete(sandbox_key(first.name))
+        reclaimed = await manager.claim("returning")
+        assert reclaimed is not None
+        assert reclaimed != first.name
+
+    @pytest.mark.asyncio
+    async def test_provision_telemetry_splits_purpose_and_timing_fields(self, monkeypatch):
+        recorded_spans: list[tuple[str, dict]] = []
+
+        class _FakeSpan:
+            def __init__(self, name):
+                self.name = name
+                self.attrs = {}
+                self.status = None
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                recorded_spans.append((self.name, dict(self.attrs)))
+                return False
+
+            def set_attribute(self, k, v):
+                self.attrs[k] = v
+
+            def set_status(self, st):
+                self.status = st
+
+        class _FakeTracer:
+            def start_as_current_span(self, name):
+                return _FakeSpan(name)
+
+        import api.sandbox.openshell_manager as osm
+
+        monkeypatch.setattr(osm, "_get_tracer", lambda: _FakeTracer())
+
+        # 1. Spare provisioning -> sandbox.purpose == "spare_provision"
+        mgr_spare = make(spare_pool=1)
+        await mgr_spare.refill()
+        await settle(mgr_spare)
+
+        # 2. Session cold start -> sandbox.purpose == "session_cold_start"
+        mgr_cold = make(spare_pool=0)
+        await mgr_cold.get_endpoint("cold_sess")
+        await settle(mgr_cold)
+
+        wait_spans = [attrs for name, attrs in recorded_spans if name == "openshell.sandbox.wait_ready"]
+        assert len(wait_spans) == 2
+        purposes = {a["sandbox.purpose"] for a in wait_spans}
+        assert purposes == {"spare_provision", "session_cold_start"}
+        for attrs in wait_spans:
+            assert "sandbox.create_ms" in attrs
+            assert "sandbox.wait_ready_ms" in attrs
+            assert "sandbox.health_ms" in attrs
+            assert "sandbox.ready_ms" in attrs
+
+    @pytest.mark.asyncio
+    async def test_evict_session_sandbox_clears_binding_and_claims_fresh_spare(self):
+        manager = make(spare_pool=2)
+        await manager.refill()
+        await settle(manager)
+
+        ep1 = await manager.get_endpoint("sess-412")
+        await settle(manager)
+        assert await manager._redis.get(session_key("sess-412")) == ep1.name
+
+        await manager.evict_session_sandbox("sess-412", ep1.name, reason="HTTP 412")
+        await settle(manager)
+        assert await manager._redis.get(session_key("sess-412")) is None
+        assert await manager._get_record(ep1.name) is None
+
+        ep2 = await manager.get_endpoint("sess-412")
+        await settle(manager)
+        assert ep2.name != ep1.name
+
+    @pytest.mark.asyncio
+    async def test_python_execute_retries_once_on_openshell_412(self, monkeypatch):
+        import httpx
+        from api.tools.python_exec import PythonExecuteTool
+
+        manager = make(spare_pool=2)
+        await manager.refill()
+        await settle(manager)
+
+        monkeypatch.setattr("api.tools.python_exec.openshell_enabled", lambda: True)
+        monkeypatch.setattr("api.tools.python_exec.get_openshell_manager", lambda: manager)
+
+        tool = PythonExecuteTool()
+        seen_hosts: list[str] = []
+
+        async def _fake_call_service(endpoint, method="POST", json_data=None, timeout=None, retries=0, **route):
+            host = (route.get("headers") or {}).get("Host") or route.get("base_url") or ""
+            seen_hosts.append(host)
+            if len(seen_hosts) == 1:
+                req = httpx.Request("POST", f"{route['base_url']}/execute")
+                resp = httpx.Response(412, request=req)
+                raise httpx.HTTPStatusError("Precondition Failed", request=req, response=resp)
+            return {"success": True, "output": "recovered", "result": 42}
+
+        monkeypatch.setattr(tool, "_call_service", _fake_call_service)
+        res = await tool.execute({"code": "result = 42", "use_latest_selection": False})
+        await settle(manager)
+        assert res.content_type.value == "text", res.data
+        assert "recovered" in res.data
+        assert len(seen_hosts) == 2
+        assert seen_hosts[0] != seen_hosts[1]
+

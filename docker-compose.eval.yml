@@ -71,9 +71,25 @@ services:
       VINA_SERVICE_URL: http://vina:8000
       ADMET_SERVICE_URL: http://admet:8000
       PLIP_SERVICE_URL: http://plip:8000
+      MD_SERVICE_URL: http://md:8000
+      GNINA_SERVICE_URL: http://gnina:8000
+      # Large artifacts in the s3 service below, as production keeps them in its
+      # bundled SeaweedFS.
+      AEVOM_BLOB_BACKEND: s3
+      AEVOM_S3_ENDPOINT: http://s3:8333
+      AEVOM_S3_BUCKET: aevom-artifacts
+      AEVOM_S3_REGION: us-east-1
+      AEVOM_BLOB_TOTAL_MAX_BYTES: "68719476736"
+      # Production reads these from the aevom-s3 Secret; here they are the dev
+      # identity in deploy/dev/seaweedfs-s3.json.
+      AEVOM_S3_ACCESS_KEY: aevom-dev
+      AEVOM_S3_SECRET_KEY: aevom-dev-secret-not-for-production
       REDIS_URL: redis://redis:6379/0
       SANDBOX_BACKEND_URL: http://aevom-api:8000
       AEVOM_FEAT_STORAGE_ACCESS_API: "false"
+      # As in the chart: pods never clear session data on start. Each eval run
+      # starts from a fresh volume (make eval-clean), so it needs no reset.
+      AEVOM_RESET_EPHEMERAL_ON_START: "false"
       AEVOM_FEAT_HTTP_REQUEST_TOOL: "false"
       FEAT_ROSALIND: "false"
       # Off, matching values.yaml rather than production: production's relay and
@@ -88,11 +104,15 @@ services:
       SMTP_PORT: "587"
       SMTP_STARTTLS: "true"
       SMTP_USERNAME: ""
+      # structure_query runs its MolQL here, against the pdb_ref it names,
+      # exactly as production does.
+      MOLSTAR_SERVICE_URL: "http://molstar-headless:8020"
       # --- from deploy/helm/aevom/values.yaml (`apiEnv`, literal env not ConfigMap)
       DATABASE_URL: postgresql+asyncpg://aevom:${POSTGRES_PASSWORD:-aevom_eval_password}@postgres:5432/aevom
       NVIDIA_API_KEY_FILE: /run/secrets/nvidia_api_key
       PHOENIX_COLLECTOR_ENDPOINT: http://phoenix:4317
       PHOENIX_PROJECT_NAME: aevom
+      PHOENIX_OPS_PROJECT_NAME: aevom-ops
       PHOENIX_PORT: "6006"
       # --- eval-only: tool cache mode (off => live tools, production behaviour)
       AEVOM_TOOL_CACHE_MODE: ${AEVOM_TOOL_CACHE_MODE:-off}
@@ -101,6 +121,13 @@ services:
       # unlimited, which is production's default; a benchmark harness that has
       # to respect an oracle-call limit sets it here.
       AEVOM_TOOL_BUDGETS: ${AEVOM_TOOL_BUDGETS:-}
+      # Folding tools align each protein chain by default. A training rollout
+      # that cannot afford a search per new sequence sets AEVOM_MSA_DEFAULT=none.
+      AEVOM_MSA_DEFAULT: ${AEVOM_MSA_DEFAULT:-auto}
+      AEVOM_MSA_BACKEND: ${AEVOM_MSA_BACKEND:-nim}
+      AEVOM_COLABFOLD_URL: ${AEVOM_COLABFOLD_URL:-https://api.colabfold.com}
+      AEVOM_MSA_CACHE_ONLY: ${AEVOM_MSA_CACHE_ONLY:-false}
+      AEVOM_MSA_FALLBACK_BACKEND: ${AEVOM_MSA_FALLBACK_BACKEND:-}
     volumes:
       - type: bind
         source: ${HOST_PROJECT_PATH:-.}/API_KEY_NV
@@ -173,6 +200,12 @@ services:
         condition: service_healthy
       plip:
         condition: service_healthy
+      md:
+        condition: service_healthy
+      gnina:
+        condition: service_healthy
+      s3:
+        condition: service_healthy
 
   postgres:
     image: postgres:16-alpine
@@ -221,7 +254,7 @@ services:
     image: ${AEVOM_VINA_IMAGE:-aevom-vina:latest}
     environment:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
-      VINA_GPU: "false"
+      AEVOM_DOCKING_ENGINE: ${AEVOM_DOCKING_ENGINE:-vina}
       CONFORMER_COUNT: ${CONFORMER_COUNT:-50}
       ROT_BOND_THRESHOLD: ${ROT_BOND_THRESHOLD:-15}
     healthcheck:
@@ -258,8 +291,54 @@ services:
       retries: 5
       start_period: 30s
 
+  # The CPU image: the eval host has no GPU for it. Production runs md-gpu.
+  md:
+    image: ${AEVOM_MD_IMAGE:-aevom-md:latest}
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      MD_OTLP_TRACES_ENDPOINT: http://phoenix:6006/v1/traces
+      PHOENIX_OPS_PROJECT_NAME: aevom-ops
+    healthcheck:
+      # The image has no curl, and an exec'd check gets no micromamba activation.
+      test: ["CMD", "/opt/conda/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  # The CPU image: the eval host has no GPU for it. Production runs gnina-gpu.
+  gnina:
+    image: ${AEVOM_GNINA_IMAGE:-aevom-gnina:latest}
+    environment:
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  s3:
+    image: chrislusf/seaweedfs:4.50
+    command: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json"]
+    volumes:
+      # create_host_path:false, as for prompts.md: otherwise a daemon that cannot
+      # see the source makes a directory there, and SeaweedFS exits 255 on it.
+      - type: bind
+        source: ${HOST_PROJECT_PATH:-.}/deploy/dev/seaweedfs-s3.json
+        target: /etc/seaweedfs/s3.json
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
   phoenix:
-    image: arizephoenix/phoenix:version-13.0.3
+    image: arizephoenix/phoenix:version-15.7.0
     environment:
       PHOENIX_WORKING_DIR: /phoenix_data
     volumes:

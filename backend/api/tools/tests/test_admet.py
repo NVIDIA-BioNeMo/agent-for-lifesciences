@@ -30,6 +30,7 @@ import io
 import pytest
 
 from api.storage import DataStorageService, InMemoryDataArtifactRepository
+from api.tools import budget
 from api.tools.admet import MAX_MOLECULES, MAX_RENDERED_ROWS, AdmetPredictTool
 from api.tools.base import ContentType
 
@@ -462,6 +463,216 @@ class TestMetadata:
             "PPBR_AZ",
         ]
         assert result.metadata["predictions"]["CCO"]["hERG"] == pytest.approx(0.1)
+
+
+@pytest.mark.asyncio
+class TestTheScreenNote:
+    """How big the screen is, not how big this call was.
+
+    The old rule fired only below twenty molecules in one call, which is why
+    batches of twenty to forty passed silently -- against several hundred
+    enumerated analogues, repeated four times, and then a conclusion that the
+    task was infeasible with two thirds of the oracle budget unspent.
+    """
+
+    @pytest.fixture
+    def ledger(self, monkeypatch):
+        def configure(distinct: int):
+            async def fake_load():
+                return [{"smiles": f"C{index}"} for index in range(distinct)]
+
+            monkeypatch.setattr(
+                "api.tools.candidates.load_candidates", fake_load
+            )
+
+        return configure
+
+    @pytest.fixture
+    def calls_left(self, monkeypatch):
+        def configure(remaining: int):
+            async def fake_state(_session_id, _tool_name):
+                return budget.Verdict(
+                    allowed=True,
+                    state=budget.BudgetState(
+                        tool_name="admet_predict", limit=15, used=15 - remaining
+                    ),
+                )
+
+            monkeypatch.setattr(budget, "current_state", fake_state)
+
+        return configure
+
+    async def test_a_respectable_batch_on_a_small_screen_is_still_flagged(
+        self, tool, ledger
+    ):
+        # 30 molecules is not a "small batch", and a 30-molecule screen is still
+        # too small to contain an answer.
+        ledger(30)
+        stub(tool, response([f"C{i}" for i in range(30)]))
+
+        result = await tool.execute({"smiles": [f"C{i}" for i in range(30)]})
+
+        assert "too small to contain an answer" in result.data
+
+    async def test_the_cumulative_count_is_what_is_reported(self, tool, ledger):
+        # Four calls of twenty-five is the shape that used to pass silently.
+        ledger(75)
+        stub(tool, response([f"C{i}" for i in range(25)]))
+
+        result = await tool.execute({"smiles": [f"C{i}" for i in range(25)]})
+
+        assert "75 distinct molecules this session" in result.data
+
+    async def test_a_full_batch_on_a_full_screen_is_silent(self, tool, ledger):
+        ledger(250)
+        stub(tool, response([f"C{i}" for i in range(30)]))
+
+        result = await tool.execute({"smiles": [f"C{i}" for i in range(30)]})
+
+        assert "too small" not in result.data
+        assert "for the same cost" not in result.data
+
+    async def test_a_handful_is_still_told_so(self, tool, ledger):
+        ledger(250)
+        stub(tool, response(["CCO", "CCC"]))
+
+        result = await tool.execute({"smiles": ["CCO", "CCC"]})
+
+        assert "Scored 2 molecule(s) here" in result.data
+        assert "for the same cost" in result.data
+
+    async def test_the_note_names_the_remaining_budget(
+        self, tool, ledger, calls_left
+    ):
+        ledger(10)
+        calls_left(11)
+        stub(tool, response(["CCO"]))
+
+        result = await tool.execute({"smiles": ["CCO"]})
+
+        assert "11 call(s) of this oracle left" in result.data
+
+    async def test_an_unreadable_ledger_falls_back_to_this_call(
+        self, tool, monkeypatch
+    ):
+        async def boom():
+            raise RuntimeError("no ledger here")
+
+        monkeypatch.setattr("api.tools.candidates.load_candidates", boom)
+        stub(tool, response(["CCO"]))
+
+        result = await tool.execute({"smiles": ["CCO"]})
+
+        assert result.content_type is ContentType.TEXT
+        assert "Scored 1 molecule(s) here" in result.data
+
+
+class TestValuePrecision:
+    """Three significant figures lost a task; six is what the table needs.
+
+    A brief is scored on whether a property moved by at least a stated amount,
+    and the agent computes that movement from this table. Rounded to three
+    figures, an Ames value of 0.348979 against a baseline of 0.4488 reads as an
+    improvement of exactly 0.100 against a 0.1 threshold -- and the real figure,
+    0.0998, is the one the grader used to fail it.
+    """
+
+    def test_a_value_keeps_six_significant_figures(self):
+        assert AdmetPredictTool._format_value(0.3489790052175522) == "0.348979"
+
+    def test_the_difference_that_was_lost_is_now_visible(self):
+        candidate = float(AdmetPredictTool._format_value(0.3489790052175522))
+        assert 0.4488 - candidate < 0.1
+
+    def test_large_and_tiny_values_stay_readable(self):
+        assert AdmetPredictTool._format_value(0.00001234) == "1.234e-05"
+        assert AdmetPredictTool._format_value(1234567.0) == "1.235e+06"
+        assert AdmetPredictTool._format_value(46.30699) == "46.307"
+
+    def test_a_missing_value_is_a_dash(self):
+        assert AdmetPredictTool._format_value(None) == "-"
+        assert AdmetPredictTool._format_value("") == "-"
+
+
+class TestBaselineDeltas:
+    """What a brief actually sets thresholds on."""
+
+    @pytest.mark.asyncio
+    async def test_a_batch_gets_a_change_table(self, tool):
+        stub(tool, response(["CCO", "CCC"]))
+
+        result = await tool.execute(
+            {"smiles": ["CCO", "CCC"], "baselines": {"hERG": 0.2}}
+        )
+
+        assert "Change from baseline" in result.data
+        # 0.1 - 0.2 and 0.11 - 0.2, at full precision.
+        assert "-0.1" in result.data
+        assert "-0.09" in result.data
+
+    @pytest.mark.asyncio
+    async def test_one_molecule_gets_a_change_list(self, tool):
+        stub(tool, response(["CCO"]))
+
+        result = await tool.execute({"smiles": ["CCO"], "baselines": {"hERG": 0.2}})
+
+        assert "Change from baseline" in result.data
+        assert "hERG blocking: 0.1 vs 0.2 (-0.1)" in result.data
+
+    @pytest.mark.asyncio
+    async def test_the_change_table_warns_about_direction(self, tool):
+        stub(tool, response(["CCO", "CCC"]))
+        result = await tool.execute(
+            {"smiles": ["CCO", "CCC"], "baselines": {"hERG": 0.2}}
+        )
+        assert "permits any decrease" in result.data
+
+    @pytest.mark.asyncio
+    async def test_no_baselines_means_no_change_table(self, tool):
+        stub(tool, response(["CCO", "CCC"]))
+        result = await tool.execute({"smiles": ["CCO", "CCC"]})
+        assert "Change from baseline" not in result.data
+
+    @pytest.mark.asyncio
+    async def test_an_unmatched_baseline_is_reported_not_dropped(self, tool):
+        stub(tool, response(["CCO"]))
+
+        result = await tool.execute(
+            {"smiles": ["CCO"], "baselines": {"hERG": 0.2, "qed": 0.8}}
+        )
+
+        assert "No column matched these baselines" in result.data
+        assert "qed" in result.data
+
+    @pytest.mark.asyncio
+    async def test_a_non_object_baseline_is_refused(self, tool):
+        stub(tool, response(["CCO"]))
+        result = await tool.execute({"smiles": ["CCO"], "baselines": [0.2]})
+        assert result.content_type is ContentType.ERROR
+
+    def test_brief_style_names_match_the_result_columns(self):
+        # A brief says "herg" and "ppb"; the ensemble says "hERG" and "PPBR_AZ".
+        matched, unmatched = AdmetPredictTool._match_baselines(
+            {"herg": 0.4, "ppb": 95.0, "bbb": 0.9},
+            ["hERG", "PPBR_AZ", "BBB_Martins"],
+        )
+        assert matched == {"hERG": 0.4, "PPBR_AZ": 95.0, "BBB_Martins": 0.9}
+        assert unmatched == []
+
+    def test_an_ambiguous_prefix_is_not_guessed(self):
+        matched, unmatched = AdmetPredictTool._match_baselines(
+            {"clearance": 39.0},
+            ["Clearance_Hepatocyte_AZ", "Clearance_Microsome_AZ"],
+        )
+        assert matched == {}
+        assert unmatched == ["clearance"]
+
+    def test_a_non_numeric_baseline_is_reported(self):
+        matched, unmatched = AdmetPredictTool._match_baselines(
+            {"hERG": "low"}, ["hERG"]
+        )
+        assert matched == {}
+        assert unmatched == ["hERG"]
 
 
 class TestSchema:

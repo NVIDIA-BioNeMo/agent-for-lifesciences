@@ -119,3 +119,21 @@ test('showResidues is showAtoms with no atoms', async () => {
   const { plugin } = fakePlugin(structure);
   assert.equal(showResidues(plugin, [{ chain: 'A', seq: 1 }, { chain: 'B', seq: 2 }]), 2);
 });
+
+test('residuesByLabelQuery and showAtoms select author-addressed mmCIF water and ligand', async () => {
+  const structure = await loadStructure(CIF);
+  const { plugin } = fakePlugin(structure);
+  // In fixture.ts: HOH has label_asym_id=D, label_seq_id=0, auth_asym_id=E, auth_seq_id=301;
+  // LIG has label_asym_id=C, label_seq_id=0, auth_asym_id=D, auth_seq_id=101.
+  const counts = showAtoms(
+    plugin,
+    [
+      { chain: 'E', seq: 301, numbering: 'auth', entityType: 'water' },
+      { chain: 'D', seq: 101, numbering: 'auth', entityType: 'non-polymer' },
+    ],
+    [],
+    { focus: false }
+  );
+  assert.deepEqual(counts, { residues: 2, atoms: 0 });
+});
+

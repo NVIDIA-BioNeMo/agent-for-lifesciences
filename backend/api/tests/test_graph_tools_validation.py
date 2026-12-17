@@ -173,6 +173,88 @@ async def test_validation_passes_when_pdb_ref_loaded(
     assert event["tool_event"]["type"] == "structure_query"
 
 
+_ALIGN_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "align_to_reference",
+        "description": "test",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "candidate_ref": {"type": "string"},
+                "reference_ref": {"type": "string"},
+            },
+            "required": ["candidate_ref", "reference_ref"],
+        },
+    },
+}
+
+
+def _patched_viewer_state_write(monkeypatch):
+    """Stub the viewer-state record, which needs Redis and is not under test."""
+    import api.tools.viewer_state as vs_mod
+
+    monkeypatch.setattr(vs_mod, "add_visualization_to_state", AsyncMock())
+
+
+def _align_result(roles=None) -> ToolResult:
+    event = {
+        "type": "visualize_pdb",
+        "pdb": "ATOM      1  CA  ALA A   1\nEND\n",
+        "format": "pdb",
+        "label": "candidate on reference",
+    }
+    if roles is not None:
+        event["roles"] = roles
+    return ToolResult(
+        content_type=ContentType.DATA_REFERENCE,
+        data="pdb_overlay",
+        metadata={"message": "aligned", "visualization_events": [event]},
+    )
+
+
+@pytest.mark.asyncio
+async def test_roles_reach_the_viewer_from_a_visualization_event(
+    ctx_tokens, viz_queue, monkeypatch
+):
+    """A tool-emitted overlay must be able to colour its chains apart.
+
+    The PDB_3D branch has always passed `roles` through. The
+    `visualization_events` branch did not, so `align_to_reference` -- whose
+    whole output is two ligands in one pocket -- would have rendered both in
+    one colour, which is the one thing that overlay exists not to do.
+    """
+    roles = {"target": ["A", "R"], "binder": ["L"]}
+    fake_registry = MagicMock()
+    fake_registry.execute = AsyncMock(return_value=_align_result(roles))
+    _patched_registry(monkeypatch, fake_registry)
+    _patched_viewer_state_write(monkeypatch)
+
+    wrapper = _make_tool_wrapper("align_to_reference", _ALIGN_SCHEMA)
+    await wrapper.coroutine(candidate_ref="pdb_a", reference_ref="pdb_b")
+
+    event = (await viz_queue.get())["tool_event"]
+    assert event["type"] == "visualize_pdb"
+    assert event["roles"] == roles
+
+
+@pytest.mark.asyncio
+async def test_an_event_without_roles_is_still_queued(
+    ctx_tokens, viz_queue, monkeypatch
+):
+    """Every other tool emitting one of these sends no roles; keep it working."""
+    fake_registry = MagicMock()
+    fake_registry.execute = AsyncMock(return_value=_align_result())
+    _patched_registry(monkeypatch, fake_registry)
+    _patched_viewer_state_write(monkeypatch)
+
+    wrapper = _make_tool_wrapper("align_to_reference", _ALIGN_SCHEMA)
+    await wrapper.coroutine(candidate_ref="pdb_a", reference_ref="pdb_b")
+
+    event = (await viz_queue.get())["tool_event"]
+    assert "roles" not in event
+
+
 @pytest.mark.asyncio
 async def test_validation_skipped_when_viewer_has_no_known_refs(
     ctx_tokens, viz_queue, monkeypatch
@@ -197,3 +279,170 @@ async def test_validation_skipped_when_viewer_has_no_known_refs(
     await wrapper.coroutine(pdb_ref="pdb_anything", molql="(x)")
 
     assert not viz_queue.empty()
+
+
+def _job_status_result(job_id="job-1", mode="live") -> ToolResult:
+    return ToolResult.text("MDeq job job-1: running.", metadata={
+        "job_id": job_id, "status": "running",
+        "visualization_events": [{"type": "visualize_trajectory", "job_id": job_id, "mode": mode}],
+    })
+
+
+_JOB_STATUS_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "job_status",
+        "description": "test",
+        "parameters": {
+            "type": "object",
+            "properties": {"job_id": {"type": "string"}, "show": {"type": "string"}},
+            "required": ["job_id"],
+        },
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_a_trajectory_event_for_this_sessions_job_reaches_the_viewer(
+    ctx_tokens, viz_queue, monkeypatch
+):
+    import api.graph.tools as graph_tools
+
+    seen = []
+
+    async def owned(job_id, session_id):
+        seen.append((job_id, session_id))
+        return True
+
+    monkeypatch.setattr(graph_tools, "_job_in_session", owned)
+    fake_registry = MagicMock()
+    fake_registry.execute = AsyncMock(return_value=_job_status_result())
+    _patched_registry(monkeypatch, fake_registry)
+
+    wrapper = _make_tool_wrapper("job_status", _JOB_STATUS_SCHEMA)
+    await wrapper.coroutine(job_id="job-1", show="live")
+
+    event = (await viz_queue.get())["tool_event"]
+    assert event == {"type": "visualize_trajectory", "job_id": "job-1", "mode": "live"}
+    assert seen == [("job-1", "sess_test")]
+
+
+@pytest.mark.asyncio
+async def test_a_trajectory_event_for_another_sessions_job_is_dropped(
+    ctx_tokens, viz_queue, monkeypatch
+):
+    import api.graph.tools as graph_tools
+
+    monkeypatch.setattr(graph_tools, "_job_in_session", AsyncMock(return_value=False))
+    fake_registry = MagicMock()
+    fake_registry.execute = AsyncMock(return_value=_job_status_result())
+    _patched_registry(monkeypatch, fake_registry)
+
+    wrapper = _make_tool_wrapper("job_status", _JOB_STATUS_SCHEMA)
+    await wrapper.coroutine(job_id="job-1", show="live")
+
+    assert viz_queue.empty()
+
+
+_DOWNLOAD_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "download_to_browser",
+        "description": "test",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "artifact_ref": {"type": "string"},
+                "filename": {"type": "string"},
+            },
+            "required": ["artifact_ref"],
+        },
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_a_download_event_reaches_the_browser_with_its_session(
+    ctx_tokens, viz_queue, monkeypatch
+):
+    """The browser builds the download URL from this session, so it must ride along."""
+    result = ToolResult.text(
+        "sent",
+        metadata={
+            "visualization_events": [
+                {
+                    "type": "download_artifact",
+                    "reference": "sdf_ab12cd34:2",
+                    "filename": "best_sdf_ab12cd34_2.sdf",
+                    "stem": "best",
+                }
+            ]
+        },
+    )
+    fake_registry = MagicMock()
+    fake_registry.execute = AsyncMock(return_value=result)
+    _patched_registry(monkeypatch, fake_registry)
+
+    wrapper = _make_tool_wrapper("download_to_browser", _DOWNLOAD_SCHEMA)
+    await wrapper.coroutine(artifact_ref="sdf_ab12cd34:2", filename="best")
+
+    event = (await viz_queue.get())["tool_event"]
+    assert event == {
+        "type": "download_artifact",
+        "reference": "sdf_ab12cd34:2",
+        "filename": "best_sdf_ab12cd34_2.sdf",
+        "session_id": "sess_test",
+        "stem": "best",
+    }
+
+
+_PHARMACOPHORE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "visualize_pharmacophore",
+        "description": "test",
+        "parameters": {
+            "type": "object",
+            "properties": {"model_ref": {"type": "string"}},
+            "required": ["model_ref"],
+        },
+    },
+}
+
+
+@pytest.mark.asyncio
+async def test_a_pharmacophore_scene_reaches_the_viewer_whole(
+    ctx_tokens, viz_queue, monkeypatch
+):
+    """The scene is the frontend's whole input, so it passes through untouched,
+    and the viewer state records the receptor so structure_query can find it."""
+    import api.tools.viewer_state as vs_mod
+
+    scene = {
+        "type": "visualize_pharmacophore",
+        "label": "Pharmacophore: pdb_r",
+        "model_ref": "pharmacophore_ab12",
+        "receptor": {"pdb": "ATOM      1  CA  ALA A   1\nEND\n", "format": "pdb",
+                     "ref": "pdb_r", "chain": "A"},
+        "features": [{"index": 0, "family": "donor", "role": "model",
+                      "position": [0.0, 0.0, 0.0], "radius_a": 1.2, "residues": []}],
+        "excluded_volumes": [],
+        "ligands": [{"ref": "sdf_p:3"}],
+    }
+    record = AsyncMock()
+    monkeypatch.setattr(vs_mod, "add_visualization_to_state", record)
+    fake_registry = MagicMock()
+    fake_registry.execute = AsyncMock(
+        return_value=ToolResult.text("shown", metadata={"visualization_events": [scene]})
+    )
+    _patched_registry(monkeypatch, fake_registry)
+
+    wrapper = _make_tool_wrapper("visualize_pharmacophore", _PHARMACOPHORE_SCHEMA)
+    await wrapper.coroutine(model_ref="pharmacophore_ab12")
+
+    event = (await viz_queue.get())["tool_event"]
+    assert event == scene
+    kwargs = record.await_args.kwargs
+    assert kwargs["pdb_ref"] == "pdb_r"
+    assert kwargs["structure_type"] == "complex"
+    assert kwargs["metadata"]["ligands"] == ["sdf_p:3"]

@@ -202,7 +202,13 @@ class ConformerWorkerClient:
             self._ensure_started()
             return dict(self._ready)
 
-    def generate(self, mol: Chem.Mol, num_conformers: int, max_mmff_iters: int) -> WorkerResult:
+    def generate(
+        self,
+        mol: Chem.Mol,
+        num_conformers: int,
+        max_mmff_iters: int,
+        seed: Optional[int] = 42,
+    ) -> WorkerResult:
         template = _Template(mol)
         request_id = uuid.uuid4().hex
         request = {
@@ -212,6 +218,8 @@ class ConformerWorkerClient:
             "num_conformers": int(num_conformers),
             "max_mmff_iters": int(max_mmff_iters),
         }
+        if seed is not None and int(seed) > 0:
+            request["seed"] = int(seed)
         with self._acquire(self.config.request_timeout_s):
             self._ensure_started()
             pid = self._proc.pid

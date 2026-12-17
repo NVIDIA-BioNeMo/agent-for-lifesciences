@@ -48,7 +48,6 @@ case "$MACHINE" in
         MICROMAMBA_SHA256="$MICROMAMBA_SHA256_AARCH64"
         CONDA_COMPILER_SUFFIX=linux-aarch64
         SYSTEM_LIB_DIR=aarch64-linux-gnu
-        CUDA_VERSION="$CUDA_VERSION_AARCH64"
         ;;
     *) echo "[build_env] ERROR: unsupported architecture $MACHINE" >&2; exit 1 ;;
 esac
@@ -63,6 +62,23 @@ INFO_DIR="$WORKER_PREFIX/share/aevom-conformer-worker"
 
 log() { echo "[build_env] $*" >&2; }
 die() { echo "[build_env] ERROR: $*" >&2; exit 1; }
+
+# scikit-build 0.x generates headers under _skbuild/, while 1.x uses
+# build/temp.*/_skbuild/. Search only those generated trees, and reject
+# ambiguous results rather than validating an arbitrary header.
+find_generated_versions_header() {
+    local source_root="$1" header
+    local -a headers=()
+    while IFS= read -r -d '' header; do
+        headers+=("$header")
+    done < <(find "$source_root" -type f -name versions.h \
+        \( -path "$source_root/_skbuild/*" -o -path "$source_root/build/*/_skbuild/*" \) -print0)
+    if [ "${#headers[@]}" -ne 1 ]; then
+        printf '[build_env] ERROR: expected one generated versions.h in a supported build directory, found %s\n' "${#headers[@]}" >&2
+        return 1
+    fi
+    printf '%s\n' "${headers[0]}"
+}
 
 # ---------------------------------------------------------------------------
 log "micromamba $MICROMAMBA_VERSION"
@@ -80,7 +96,7 @@ log "build prefix $BUILD_PREFIX"
     eigen expat numpy \
     "cuda-version=${CUDA_VERSION}" cuda-nvcc cuda-cudart-dev cuda-nvtx-dev cuda-cccl libcurand-dev \
     "gcc_${CONDA_COMPILER_SUFFIX}=${GCC_VERSION}" "gxx_${CONDA_COMPILER_SUFFIX}=${GCC_VERSION}" \
-    cmake make "scikit-build>=0.18" setuptools wheel pip patchelf
+    cmake make "scikit-build=${SCIKIT_BUILD_VERSION}" setuptools wheel pip patchelf
 # RDKit's CMake config names a static expat that conda-forge does not ship.
 [ -e "$BUILD_PREFIX/lib/libexpat.a" ] || ar rcs "$BUILD_PREFIX/lib/libexpat.a"
 
@@ -108,8 +124,7 @@ WHEEL=$(ls "$WHEELS"/nvmolkit-"$NVMOLKIT_VERSION"-*.whl 2>/dev/null || ls "$WHEE
 log "built $(basename "$WHEEL")"
 
 # The RDKit version compiled into nvMolKit must be the runtime one.
-VERSIONS_H=$(find "$SRC/_skbuild" -name versions.h | head -1)
-[ -n "$VERSIONS_H" ] || die "generated versions.h not found"
+VERSIONS_H=$(find_generated_versions_header "$SRC")
 compiled=$(awk '/#define RDKIT_VERSION_(MAJOR|MINOR|PATCH) /{printf "%s.", $3}' "$VERSIONS_H")
 compiled="${compiled%.}"
 IFS=. read -r want_major want_minor want_patch <<<"$RDKIT_VERSION"
@@ -244,6 +259,7 @@ cat >"$INFO_DIR/build-info.json" <<JSON
   "pins_sha256": "$PINS_SHA",
   "nvmolkit_ref": "$NVMOLKIT_REF",
   "nvmolkit_version": "$NVMOLKIT_VERSION",
+  "scikit_build_version": "$SCIKIT_BUILD_VERSION",
   "nvmolkit_cuda_target_mode": "$NVMOLKIT_CUDA_TARGET_MODE",
   "rdkit_version": "$RDKIT_VERSION",
   "rdkit_build": "$RDKIT_BUILD",

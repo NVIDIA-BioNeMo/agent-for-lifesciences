@@ -48,7 +48,17 @@ spec:
                 configMapKeyRef:
                   name: aevom-config
                   key: LOG_LEVEL
-          # No volumes. Depictions are returned inline as bytes and stored as
+            {{- if and .Values.rdkit.chemspace .Values.rdkit.chemspace.enabled }}
+            - name: CHEMSPACE_INDEX_DIR
+              value: {{ .Values.rdkit.chemspace.mountPath | default "/data/chemspace" | quote }}
+            {{- end }}
+          {{- if and .Values.rdkit.chemspace .Values.rdkit.chemspace.enabled }}
+          volumeMounts:
+            - name: chemspace-index
+              mountPath: {{ .Values.rdkit.chemspace.mountPath | default "/data/chemspace" }}
+              readOnly: true
+          {{- end }}
+          # No writable volumes. Depictions are returned inline as bytes and stored as
           # `png` artifacts by the api -- with an HPA in front of this
           # Deployment, a PNG on pod-local disk is unreadable by every other
           # replica.
@@ -68,6 +78,20 @@ spec:
             timeoutSeconds: 3
           resources:
             {{- toYaml .Values.rdkit.resources | nindent 12 }}
+      {{- if and .Values.rdkit.chemspace .Values.rdkit.chemspace.enabled }}
+      volumes:
+        - name: chemspace-index
+          {{- if .Values.rdkit.chemspace.existingClaim }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.rdkit.chemspace.existingClaim | quote }}
+          {{- else if .Values.rdkit.chemspace.hostPath }}
+          hostPath:
+            path: {{ .Values.rdkit.chemspace.hostPath | quote }}
+            type: Directory
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service

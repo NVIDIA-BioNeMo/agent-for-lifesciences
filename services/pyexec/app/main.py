@@ -31,6 +31,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
+from .bwrap_sandbox import execute_code_bwrap
 from .sandbox import execute_code, SandboxContext
 
 logging.basicConfig(
@@ -96,6 +97,7 @@ _backpressure_warn_count: int = 0
 # backend's sandbox pool treats that as ready.
 _WARMUP_MODULES = (
     "numpy",
+    "pandas",
     "scipy",
     "scipy.spatial",
     "sklearn",
@@ -104,7 +106,6 @@ _WARMUP_MODULES = (
     "rdkit.Chem.Descriptors",
     "Bio.PDB",
     "biotite.structure",
-    "pubchempy",
     "safe",
 )
 
@@ -326,7 +327,9 @@ async def execute(request: ExecuteRequest, http_request: Request) -> ExecuteResp
                 f"Sandbox context enabled with {len(sandbox_ctx.allowed_refs)} allowed refs"
             )
 
-        result = execute_code(
+        backend_mode = os.environ.get("PYEXEC_SANDBOX_BACKEND", "restricted").strip().lower()
+        runner = execute_code_bwrap if backend_mode == "bwrap" else execute_code
+        result = runner(
             code=request.code,
             context=request.context,
             timeout_seconds=request.timeout_seconds,
@@ -429,6 +432,13 @@ async def info():
         libraries["numpy"] = np.__version__
     except ImportError:
         libraries["numpy"] = None
+
+    # Check pandas
+    try:
+        import pandas as pd
+        libraries["pandas"] = pd.__version__
+    except ImportError:
+        libraries["pandas"] = None
     
     # Check scipy
     try:
@@ -472,13 +482,6 @@ async def info():
     except ImportError:
         libraries["biotite"] = None
 
-    # Check pubchempy
-    try:
-        import pubchempy
-        libraries["pubchempy"] = pubchempy.__version__
-    except ImportError:
-        libraries["pubchempy"] = None
-
     # Check safe-mol (SAFE fragment notation)
     try:
         import importlib.metadata
@@ -509,15 +512,27 @@ async def info():
         },
         "aevom_functions": [
             "aevom.load(ref) - Load any stored data by reference",
-            "aevom.load_pdb(ref) - Load PDB as string",
+            "aevom.load_json(ref) - Load a stored JSON artifact as a Python dict/list",
+            "aevom.load_df(ref, **kwargs) - Load a stored CSV, TSV, or JSON table directly into a pandas DataFrame",
+            "aevom.load_table(ref) - Load a stored CSV as a list of row dicts with numbers parsed",
+            "aevom.load_pdb(ref) - Load PDB or mmCIF text as string",
             "aevom.load_sdf(ref) - Load SDF as string",
-            "aevom.load_coords(ref) - Extract coordinates as numpy array",
+            "aevom.load_coords(ref) - Extract coordinates (PDB, mmCIF, SDF, selection) as numpy array",
             "aevom.load_rdkit_mol(ref) - Load SDF as RDKit Mol object",
-            "aevom.load_pdb_structure(ref) - Load PDB with full atom info",
+            "aevom.load_pdb_structure(ref) - Load PDB or mmCIF with full atom info",
+            "aevom.three_to_one(resname) - Convert 3-letter amino-acid code to 1-letter",
+            "aevom.inspect_pose(complex_ref, ligand_chain=..., ligand_sdf_ref=...) - Quantitative visual pose inspection (SASA burial, unsatisfied buried polars, backbone/sidechain H-bonds, mismatches, twisted amides, clashes, MMFF strain)",
+            "aevom.pocket_profile(structure_ref, center_or_ligand_ref, radius=6.0) - Pocket lining residues, buried/backbone polar anchors, metals/waters, and open growth rays",
+            "aevom.corridor_residues(structure_ref, point_a, point_b, radius=4.5) - Steric walls and polar H-bond partners along a linker corridor",
+            "aevom.pose_drift(complex_ref, reference_refs, pocket_ref=...) - CA-aligned fragment/MCS pose RMSD and multi-pose consensus spread",
+            "aevom.chain_sequences(ref) - One-letter sequence per protein chain, with author residue numbers",
+            "aevom.remember_candidates(rows) / aevom.recall_candidates(ref) - Carry a screen across calls, since nothing else persists",
             "aevom.load_selection(ref) - Load a selection dict; .residues() lists residues with author and label numbering",
             "aevom.store_selection(structure_ref, residues, chain, name) - Make a selection from residue numbers, return its reference",
             "aevom.load_safe(ref) - Load SAFE fragment notation as string",
             "aevom.store(type, content, metadata) - Store data, return reference",
+            "aevom.store_json(obj, metadata, description) - Store a JSON object and return a json_* reference",
+            "aevom.store_csv(df_or_rows, metadata, description) - Store a pandas DataFrame, CSV string, or list of row dicts",
             "aevom.store_sdf(content, metadata) - Store SDF data",
             "aevom.store_pdb(content, metadata) - Store PDB data",
             "aevom.store_smiles(smiles, metadata) - Store SMILES string",
@@ -529,9 +544,14 @@ async def info():
             "aevom.mol_to_sdf(mol) - Convert RDKit Mol to SDF string",
             "aevom.mol_from_sdf(sdf) - Parse SDF to RDKit Mol",
             "aevom.mol_from_smiles(smiles) - Create RDKit Mol from SMILES",
+            "aevom.sanitize_mol(mol) - Sanitize edited Mol/RWMol and initialize RingInfo",
             "aevom.canonical_smiles(mol) - Get canonical SMILES",
             "aevom.embed_mol_3d(mol) - Generate 3D coordinates",
             "aevom.sa_score(mol_or_smiles) - Synthetic accessibility, 1 (easy) to 10",
+            "aevom.describe_molecule(mol_or_smiles) - The groups actually present, to catch a structure that is not the one you meant",
+            "aevom.diagnose_smiles(smiles) - Say what is wrong with a string RDKit refused",
+            "aevom.check_criteria(mol_or_smiles, criteria, reference) - Check a molecule against the bounds, tolerances and thresholds a task states; returns per-criterion margins",
+            "aevom.enumerate_analogs(lead, r_groups, similarity_min) - Single-edit analogues, built by RDKit rather than written by hand",
             "aevom.lookup_ccd_code(name) - Look up PDB CCD code for molecule (e.g., 'imatinib' -> 'STI')",
             "aevom.search_pubchem(name) - Search PubChem by name, returns {cid, isomeric_smiles, inchi, ...}",
             "aevom.get_pubchem_properties(cid) - Get MW, TPSA, h_bond_donor_count, etc.",

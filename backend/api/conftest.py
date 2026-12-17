@@ -33,5 +33,32 @@ def _no_phoenix_export():
 
     if not telemetry._initialized:
         telemetry._tracer = trace.NoOpTracer()
+        telemetry._ops_tracer = trace.NoOpTracer()
         telemetry._initialized = True
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_automatic_msa(monkeypatch):
+    """Fold single-sequence unless a test asks for msa='auto'.
+
+    The deployment default is 'auto', which makes every boltz2 and openfold3
+    call search for an alignment first. A test that has not opted in would send
+    that search to its mock transport and assert on the wrong request.
+    """
+    from api.msa import clear_memory_cache
+
+    monkeypatch.setenv("AEVOM_MSA_DEFAULT", "none")
+    clear_memory_cache()
+    yield
+    clear_memory_cache()
+
+
+@pytest.fixture(autouse=True)
+def _instant_retries(monkeypatch):
+    """Back off without waiting, so a test that meets a 429 does not sleep out the schedule."""
+
+    async def no_wait(seconds):
+        return None
+
+    monkeypatch.setattr("api.retry._sleep", no_wait)

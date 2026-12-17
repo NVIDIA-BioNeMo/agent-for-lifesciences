@@ -59,6 +59,11 @@ COPY requirements.txt .
 RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
     pip install --no-cache-dir --no-index --find-links=/wheels -r requirements.txt
 
+# matplotlib renders off-screen and caches fonts under MPLCONFIGDIR, which has
+# to be writable by whoever runs the code (Dockerfile.openshell overrides it).
+ENV MPLBACKEND=Agg \
+    MPLCONFIGDIR=/tmp/matplotlib
+
 # Copy application code
 COPY app/ ./app/
 

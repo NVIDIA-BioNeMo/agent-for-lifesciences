@@ -58,7 +58,9 @@ process:
 
 network_policies:
   # Callbacks from the in-sandbox `aevom` client to the backend's sandbox API.
-  # The X-Sandbox-Session capability token is still checked by the backend.
+  # The X-Sandbox-Session capability token is checked by the backend on every
+  # route. External lookups (PubChem, RCSB CCD) are proxied through these
+  # authenticated backend routes so sandboxes have zero public internet egress.
   aevom_backend:
     name: aevom-sandbox-callbacks
     endpoints:
@@ -73,34 +75,10 @@ network_policies:
           - allow: { method: POST, path: /api/sandbox/visualize }
           - allow: { method: POST, path: /api/sandbox/probe-grid }
           - allow: { method: POST, path: /api/sandbox/constrained-pose }
-    binaries:
-      - { path: /usr/local/bin/python3* }
-
-  # PubChem PUG-REST, used by pubchempy (importable by sandboxed code) and the
-  # aevom.search_pubchem / get_pubchem_properties / download_pubchem_sdf helpers.
-  # pubchempy switches to POST for long identifier lists.
-  pubchem:
-    name: pubchem-pug-rest
-    endpoints:
-      - host: pubchem.ncbi.nlm.nih.gov
-        port: 443
-        protocol: rest
-        enforcement: enforce
-        rules:
-          - allow: { method: GET, path: /rest/pug/** }
-          - allow: { method: POST, path: /rest/pug/** }
-    binaries:
-      - { path: /usr/local/bin/python3* }
-
-  # RCSB chemical component search, used by aevom.lookup_ccd_code.
-  rcsb_search:
-    name: rcsb-search
-    endpoints:
-      - host: search.rcsb.org
-        port: 443
-        protocol: rest
-        enforcement: enforce
-        rules:
-          - allow: { method: POST, path: /rcsbsearch/v2/query }
+          - allow: { method: POST, path: /api/sandbox/crystal-ligand }
+          - allow: { method: POST, path: /api/sandbox/pubchem/search }
+          - allow: { method: POST, path: /api/sandbox/pubchem/properties }
+          - allow: { method: POST, path: /api/sandbox/pubchem/sdf }
+          - allow: { method: POST, path: /api/sandbox/rcsb/ccd }
     binaries:
       - { path: /usr/local/bin/python3* }

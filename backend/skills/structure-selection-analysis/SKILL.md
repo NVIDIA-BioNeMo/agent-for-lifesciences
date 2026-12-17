@@ -36,6 +36,11 @@ loop.
    -> "Selected 67 atoms across 13 residues. Reference: selection_def678"
 ```
 
+`fetch_and_clean_pdb` defaults to the complete biological assembly (flattening
+crystallographic multi-`MODEL` copies to unique chains such as `A, B` so
+interface contacts are preserved). Pass `assembly_mode="first_model"` or
+`chains=["A"]` when you want to inspect a single subunit only.
+
 MolQL idioms (see the `structure_query` schema for the full cheatsheet):
 
 - Shell around a **specific residue**: `(sel.atom.include-surroundings (sel.atom.res (and (= atom.chain A) (= atom.resno 44))) :radius 5 :as-whole-residues true)`

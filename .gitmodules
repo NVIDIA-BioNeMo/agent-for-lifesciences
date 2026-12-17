@@ -20,9 +20,7 @@
 # skills are live documents; an unpinned bump could rewrite the instructions the
 # model follows without any change landing in this repo.
 #
-# Currently at 23d4835 (main, 2026-08-07) rather than the v0.1.0 tag: since that
-# tag the msa-search skill gained its parallel-download and database-profile
-# guidance, and the other two bound skills are unchanged.
+# Pinned at f53daaa (main, 2026-12-04), including the latest upstream NIM skills.
 #
 # The same commit is written out in third_party/bionemo-agent-toolkit.commit,
 # which is what `make submodules` downloads when there is no .git (a source

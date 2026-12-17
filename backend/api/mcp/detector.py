@@ -753,6 +753,30 @@ if _unknown:
     )
 
 
+# A string parameter capped below this many characters cannot hold a molecule,
+# structure or sequence, whatever its name or description says.
+_MAX_LEN_FOR_LIGHT_STRING = 20
+
+
+def _is_constrained_string(param_schema: dict[str, Any]) -> bool:
+    """Whether a string parameter's schema rules out heavy data.
+
+    A parameter limited to a fixed set of values (``enum``) or to a handful of
+    characters (``maxLength``) is a label, a code or a flag -- for example a
+    one-letter residue code or a ``"dna"``/``"rna"`` switch. Its name or
+    description may still match a heavy-type pattern, so the schema constraint
+    takes precedence.
+    """
+    if "enum" in param_schema:
+        return True
+    max_length = param_schema.get("maxLength")
+    return (
+        isinstance(max_length, int)
+        and not isinstance(max_length, bool)
+        and max_length < _MAX_LEN_FOR_LIGHT_STRING
+    )
+
+
 class BaseDetector(ABC):
     """Abstract base for heavy data type detectors.
 
@@ -841,6 +865,9 @@ class RegexDetector(BaseDetector):
             # Only consider string-type parameters (heavy data is always text)
             param_type = param_schema.get("type", "")
             if param_type != "string":
+                continue
+
+            if _is_constrained_string(param_schema):
                 continue
 
             param_desc = param_schema.get("description", "")

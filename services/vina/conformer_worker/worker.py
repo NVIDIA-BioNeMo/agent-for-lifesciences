@@ -154,9 +154,13 @@ class Worker:
             "torch": version("torch"),
         }
 
-    def _run_nvmolkit(self, mol, num_conformers: int, max_iters: int) -> tuple[int, list[float]]:
+    def _run_nvmolkit(
+        self, mol, num_conformers: int, max_iters: int, seed: int | None = None
+    ) -> tuple[int, list[float]]:
         params = self.rdDistGeom.ETKDGv3()
         params.useRandomCoords = True  # required by nvMolKit
+        if seed is not None and int(seed) > 0:
+            params.randomSeed = int(seed)
         self.embed(
             molecules=[mol],
             params=params,
@@ -178,6 +182,7 @@ class Worker:
             raise ValueError("molblock must be a non-empty string")
         num = request.get("num_conformers")
         iters = request.get("max_mmff_iters")
+        seed = request.get("seed")
         if not isinstance(num, int) or not 1 <= num <= MAX_CONFORMERS:
             raise ValueError(f"num_conformers must be an integer in [1, {MAX_CONFORMERS}]")
         if not isinstance(iters, int) or not 1 <= iters <= MAX_MMFF_ITERS:
@@ -193,7 +198,7 @@ class Worker:
 
         start = time.monotonic()
         try:
-            n_embedded, energies = self._run_nvmolkit(mol, num, iters)
+            n_embedded, energies = self._run_nvmolkit(mol, num, iters, seed=seed)
         except Exception as exc:
             raise WorkerFatal(f"nvMolKit raised {type(exc).__name__}: {exc}") from exc
         nvmolkit_completed = n_embedded > 0

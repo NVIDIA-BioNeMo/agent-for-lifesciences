@@ -24,7 +24,7 @@ Trigger: "Predict structure", "fold this sequence", "show complex of X and Y"
 import logging
 from typing import Annotated, Any, Literal, Optional
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -34,11 +34,11 @@ from typing_extensions import TypedDict
 logger = logging.getLogger(__name__)
 
 WORKFLOW_DESCRIPTION = (
-    "Run an AI structure prediction workflow using OpenFold3. Fetches the protein "
-    "sequence from UniProt, optionally runs MSA search for better predictions, "
-    "optionally looks up ligand CCD codes, runs OpenFold3 to predict the 3D "
-    "structure, and visualizes the result. Use this when the user asks to predict, "
-    "fold, or model a protein structure or protein-ligand complex."
+    "Run an AI structure prediction workflow using Boltz-2 (default) or OpenFold3. "
+    "Fetches the protein sequence from UniProt, aligns homologous sequences (MSA) "
+    "for higher prediction quality, predicts the 3D protein or protein-ligand "
+    "complex structure, and visualizes the result. Use this when the user asks to "
+    "predict, fold, or model a protein structure or protein-ligand complex."
 )
 
 
@@ -59,25 +59,23 @@ STRUCTURE_PREDICTION_SYSTEM = """You are executing the Structure Prediction work
 Your task is to predict a 3D structure and visualize it.
 
 Choose the predictor first:
-- openfold3: structure only, ligands identified by CCD code. The default.
-- boltz2: structure plus an optional binding affinity estimate, ligands given as
-  SMILES or CCD. Use it when the ligand has no CCD code, or when the request also
-  asks how tightly the ligand binds.
+- boltz2 (DEFAULT): primary predictor for single proteins, multi-chain assemblies,
+  and protein-ligand complexes (with optional binding affinity estimation). Takes
+  SMILES or 1-3 char CCD codes directly without needing a CCD lookup.
+- openfold3: optional alternative when OpenFold3 is explicitly requested or for a
+  4-5 char CCD cofactor.
 
 Steps:
 1. Use fetch_protein_sequence(gene_name=...) to get the protein sequence reference
-2. Use msa_search(sequence_ref=...) to generate a multiple sequence alignment — this significantly improves prediction quality
-3. If a ligand is involved, use lookup_ccd_code(molecule_name="...") to get the CCD code
-4. Call the predictor with the msa_ref:
-   - Single protein: openfold3(sequence_ref="...", msa_ref="...")
-   - Protein-ligand: openfold3(molecules=[{type: "protein", sequence_ref: "..."}, {type: "ligand", ccd_codes: "..."}], msa_ref="...")
-   - Novel ligand or affinity wanted: boltz2(polymers=[{molecule_type: "protein", sequence_ref: "..."}], ligands=[{smiles: "...", predict_affinity: true}], msa_ref="...")
-5. Call visualize_pdb with the resulting reference
-6. Summarize the prediction result
+2. If a named small molecule is involved, call search_pubchem(name="...") to get its SMILES
+3. Call boltz2 (MSA is searched and cached automatically per protein chain unless msa_ref is supplied):
+   - Single protein: boltz2(sequence_ref="...")
+   - Protein-ligand: boltz2(polymers=[{"molecule_type": "protein", "sequence_ref": "..."}], ligands=[{"smiles": "...", "predict_affinity": true}])
+   - Explicit OpenFold3 request: openfold3(sequence_ref="...") or openfold3(molecules=[...])
+4. Call visualize_pdb with the resulting reference (`visualize_pdb` reads both mmCIF and PDB directly)
+5. Summarize the prediction result and confidence metrics (pLDDT, pTM, ipTM)
 
 IMPORTANT: Always complete visualization. Do not stop after prediction.
-IMPORTANT: Always run msa_search before predicting, for higher quality predictions.
-OpenFold3 prefers CCD codes over SMILES for ligands.
 Boltz-2 returns an mmcif reference. visualize_pdb accepts it directly; use
 convert_structure only when a downstream tool needs PDB.
 A Boltz-2 pIC50 is a model estimate for ranking, not a measured affinity.
@@ -89,13 +87,14 @@ def build_structure_prediction_graph(
     tools: list[Any],
 ) -> Any:
     """Build the structure prediction subgraph."""
-    from api.graph.state_modifier import inject_state_into_prompt
+    from api.graph.workflows import build_workflow_assembler
 
     relevant_names = {
         "fetch_protein_sequence",
+        "search_pubchem",
         "msa_search",
-        "openfold3",
         "boltz2",
+        "openfold3",
         "convert_structure",
         "visualize_pdb",
         "lookup_ccd_code",
@@ -105,37 +104,10 @@ def build_structure_prediction_graph(
         workflow_tools = tools
 
     llm_with_tools = llm.bind_tools(workflow_tools)
+    assemble = build_workflow_assembler(llm, llm_with_tools, STRUCTURE_PREDICTION_SYSTEM)
 
     async def agent_node(state: StructurePredictionState) -> dict:
-        viewer = state.get("viewer_state") or {}
-        storage = state.get("storage_state") or {}
-        selections = state.get("selections") or []
-        findings = state.get("findings") or []
-
-        augmented = inject_state_into_prompt(
-            STRUCTURE_PREDICTION_SYSTEM,
-            viewer,
-            storage,
-            selections,
-            findings=findings,
-            tool_budgets=state.get("tool_budgets") or [],
-            candidates=state.get("candidates") or [],
-            exclusions=state.get("exclusions") or [],
-        )
-
-        messages = list(state["messages"])
-        result_messages = []
-        system_replaced = False
-        for msg in messages:
-            if isinstance(msg, SystemMessage) and not system_replaced:
-                result_messages.append(SystemMessage(content=augmented))
-                system_replaced = True
-            else:
-                result_messages.append(msg)
-        if not system_replaced:
-            result_messages.insert(0, SystemMessage(content=augmented))
-
-        response = await llm_with_tools.ainvoke(result_messages)
+        response = await llm_with_tools.ainvoke(assemble(state))
         return {"messages": [response]}
 
     def should_continue(state: StructurePredictionState) -> Literal["tools", "__end__"]:

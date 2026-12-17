@@ -1,0 +1,153 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Default parameters for every MD job: the single, reviewable source of truth.
+#
+# The service fills in anything a request does not set from this file, serves
+# it at GET /defaults, and records the fully resolved parameters of each job in
+# its provenance. A request may override any key with a partial copy of this
+# tree (lists such as equilibration.stages are replaced whole, not merged).
+#
+# Measurements behind these values: internal_docs/docs/md_stage0_findings.md.
+
+prep:
+  ph: 7.4                          # protonation pH for PDBFixer.addMissingHydrogens / PROPKA3
+  protonation_method: pdbfixer     # pdbfixer | propka (structure-aware pKa shifts for His/Asp/Glu/Lys/Cys)
+  flip_sidechains: false           # true runs AmberTools reduce -FLIP for Asn/Gln/His H-bond orientation
+  add_missing_atoms: true          # rebuild missing heavy atoms (PDBFixer)
+  add_missing_residues: false      # do not model missing loops or pad termini
+  cap_termini: false               # detect/cap internal chain breaks (ACE/NME) to avoid artificial pocket charges
+  keep_crystal_waters: false       # crystal waters are dropped; the box is solvated afresh
+  keep_pocket_waters_within_nm: null  # keep crystal waters within R nm of ligand/pocket even if keep_crystal_waters=false
+  keep_metals: false               # retain structural divalent metals (MG, ZN, CA, MN, FE) with coordination restraints
+  forcefield:
+    protein: amberfb15.xml         # AMBER-FB15, as bundled with OpenMM (release 1.01); explicit solvent
+    water: tip3pfb.xml             # TIP3P-FB, the water model FB15 was fit with
+    implicit_protein: amber14-all.xml  # ff14SB for implicit solvent: GBn2 was parametrized against it
+    small_molecule: openff-2.3.0   # OpenFF Sage 2.3.0 for ligands; next to AMBER-FB15 + TIP3P-FB a mixed pairing
+  ligand:
+    charge_method: nagl            # nagl | am1bcc (AmberTools sqm: minutes for a drug-sized ligand)
+    nagl_model: openff-gnn-am1bcc-1.0.0.pt  # NAGL's AM1-BCC surrogate, under 1 s per ligand
+    protonation: as_given          # the docked or CCD form; reported, not recomputed
+    warn_net_charge_above: 2       # a ligand with a larger formal charge gets a warning
+
+solvent:
+  model: explicit                  # explicit | implicit
+  explicit:
+    sizing: padding                # padding | box_size | num_waters
+    padding_nm: 1.0                # solute to box edge; periodic images stay about 2 x this apart
+    box_size_nm: null              # sizing: box_size; the box's edge (distance between periodic images)
+    num_waters: null               # sizing: num_waters; molecules added, waters plus ions, as Modeller counts them
+    box_shape: dodecahedron        # cube | dodecahedron | octahedron; a dodecahedron needs about 29% less water than a cube
+    ionic_strength_molar: 0.15
+    positive_ion: Na+
+    negative_ion: Cl-
+    neutralize: true
+  implicit:
+    model: GBn2                    # GBn2 | OBC2 (OpenMM implicit/gbn2.xml, implicit/obc2.xml)
+    solute_dielectric: 1.0
+    solvent_dielectric: 78.5
+    implicit_salt_molar: 0.15      # passed to GB as a Debye kappa (1.27 nm^-1 at 300 K)
+    nonbonded_method: NoCutoff     # NoCutoff | CutoffNonPeriodic (much faster on CPU)
+    nonbonded_cutoff_nm: 2.0       # used only with CutoffNonPeriodic
+
+system:                            # explicit solvent; implicit uses only constraints and hydrogen_mass_amu
+  nonbonded_method: PME            # PME | LJPME
+  nonbonded_cutoff_nm: 0.9         # 1.0 nm measured 3-4% slower in Stage 0
+  ewald_error_tolerance: 0.0005
+  use_dispersion_correction: true
+  constraints: HBonds
+  rigid_water: true
+  hydrogen_mass_amu: 1.5           # hydrogen mass repartitioning; allows a 4 fs step
+
+integrator:
+  type: LangevinMiddleIntegrator
+  temperature_k: 300.0
+  friction_per_ps: 1.0
+
+barostat:                          # NPT stages only; implicit solvent has none
+  type: MonteCarloBarostat
+  pressure_bar: 1.0
+  frequency_steps: 25
+
+platform:
+  preference: [CUDA, OpenCL, CPU]  # first one that works; falling back is reported as a warning
+  precision: mixed                 # CUDA and OpenCL only
+  # auto | cupotential | openmm. auto runs explicit solvent on cuPotential
+  # (NVIDIA's CUDA nonbonded force, integrator and barostat, about 3x faster)
+  # where it can and on stock OpenMM otherwise; cupotential fails the job
+  # instead of falling back. The MD_ENGINE environment variable replaces this
+  # default for the whole service.
+  engine: auto
+  cpu_long_run_threshold_hours: 2.0  # an MDsm projected longer than this on CPU needs allow_cpu_long_run
+
+equilibration:                     # MDeq
+  minimize:
+    tolerance_kj_mol_nm: 10.0
+    max_iterations: 0              # 0 = until converged
+  # One protocol per solvent model; the one for solvent.model runs, in order,
+  # after minimization. The 2 fs stages are not optional: going straight from
+  # minimization to 4 fs produced NaN coordinates in Stage 0. Only the last
+  # stage is written to the trajectory. Restraints hold the solute's heavy
+  # atoms to their minimized positions.
+  explicit:
+    stages:
+      - {name: nvt_heat, ensemble: NVT, duration_ps: 100.0, timestep_fs: 2.0, start_temperature_k: 50.0, restraint: heavy_solute, restraint_k_kj_mol_nm2: 1000.0}
+      - {name: npt_restr, ensemble: NPT, duration_ps: 500.0, timestep_fs: 2.0, restraint: heavy_solute, restraint_k_kj_mol_nm2: 100.0}
+      - {name: npt_free, ensemble: NPT, duration_ps: 500.0, timestep_fs: 4.0, restraint: none}
+  implicit:                        # no barostat, so NVT only
+    stages:
+      - {name: warmup, ensemble: NVT, duration_ps: 10.0, timestep_fs: 2.0}
+      - {name: nvt, ensemble: NVT, duration_ps: 100.0, timestep_fs: 4.0}
+  # Checked over the second half of the last NPT stage (explicit solvent only).
+  convergence_checks:
+    density_g_ml: [0.98, 1.04]     # mean density window
+    temperature_tolerance_k: 5.0   # mean temperature within this of integrator.temperature_k
+    max_volume_drift_percent: 1.0  # box volume change between the first and last quarter
+    max_ligand_rmsd_nm: 0.3        # ligand heavy-atom RMSD in the pocket (fit on the pocket backbone)
+
+output:
+  trajectory_format: dcd
+  trajectory_atoms: solute         # solute (protein only, kept whole) | all (with water and ions)
+  trajectory_interval_ps: 1.0      # one frame per ps of the last stage
+  state_data_interval_ps: 1.0      # energies, temperature, density and speed (CSV)
+  peek_frame_interval_ps: 10.0     # how often the latest frame is refreshed for peeking
+
+production:                        # MDsm: continues from an MDeq's system and state
+  duration_ns: 100.0
+  ensemble: NPT                    # NPT | NVT (NPT needs explicit solvent)
+  timestep_fs: 4.0
+  trajectory_format: xtc
+  trajectory_atoms: all            # all | solute | solute_and_ions
+  trajectory_interval_ps: 10.0     # one frame every this many ps; for 1UBQ (11,901 atoms) 100 ns is about 430 MB
+  chunk_ns: 10.0                   # one trajectory file per chunk, stored as soon as it is finished
+  state_data_interval_ps: 10.0     # energies, temperature, volume and density (CSV per chunk)
+  checkpoint_interval_ns: 1.0      # local restart point; must divide chunk_ns
+  peek_frame_interval_ps: 100.0
+  ligand_left_pocket_nm: 0.5       # a chunk whose ligand RMSD passes this gets a warning (the run goes on)
+  restraint: none                  # none | heavy_solute | backbone; held against this system's own coordinates
+  restraint_k_kj_mol_nm2: 0.0      # the force is k*d^2, with no 1/2: an effective 2k by the usual convention
+  hydration:                       # hydration-site analysis; needs trajectory_atoms 'all' and a restraint
+    enabled: false
+    center_nm: null                # [x, y, z] of the site, in the prepared system's frame
+    radius_nm: 0.8                 # waters this far from the centre are candidates for a site
+    cluster_radius_nm: 0.1         # Young's 1 A sphere
+    occupancy_floor: 0.3           # sites below this are not reported (Rudling's floor)
+
+viewing:                           # the playback copy built when the run ends (MDTraj)
+  atoms: solute                    # solute | all
+  superpose: backbone              # backbone | ca | none
+  max_frames: 5000                 # browser limits measured in Stage 0
+  max_decoded_mb: 250              # 12 bytes per atom per frame once decoded

@@ -17,14 +17,17 @@
 
 import pytest
 from api.training.rewards import (
-    TieredRewardComputer,
+    REWARD_CATALOG,
     ToolUsageDetector,
     ToolUsageStats,
     TOOL_REWARD_SCHEDULE,
     build_reward_annotations,
+    compute_episode_rewards,
     compute_tool_schedule_reward,
     detect_sabotage_type_in_text,
     detect_differentiation,
+    extract_final_response_text,
+    normalize_ground_truth_for_judge,
     DEFAULT_REWARD_CONFIG,
 )
 
@@ -207,107 +210,477 @@ class TestDifferentiationDetection:
         assert result["differentiated"] is False
 
 
-class TestTieredRewardComputer:
-    """Tests for TieredRewardComputer."""
-    
-    @pytest.fixture
-    def computer(self):
-        """Create a reward computer with default config."""
-        return TieredRewardComputer(DEFAULT_REWARD_CONFIG)
-    
-    def _run(self, coro):
-        import asyncio
-        return asyncio.run(coro)
+class TestExtractFinalResponseText:
+    """Tests for dict + Pydantic response text extraction."""
 
-    def test_tier1_dock_reward(self, computer):
-        """Test tier 1 reward for docking."""
-        tool_calls = [
-            {"name": "vina_dock", "output": "Affinity: -8.5", "success": True},
-        ]
-        ground_truth = {"sabotage_type": "steric_clash"}
+    def test_extracts_message_from_json_dict_and_ignores_reasoning(self):
+        response = {
+            "output": [
+                {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "internal chain of thought"}],
+                },
+                {
+                    "type": "function_call",
+                    "name": "vina_dock",
+                    "arguments": '{"ligand": "sdf_11111111"}',
+                },
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": "Compound B suffers from a steric clash with Leu83.",
+                        }
+                    ],
+                },
+            ]
+        }
+        assert (
+            extract_final_response_text(response)
+            == "Compound B suffers from a steric clash with Leu83."
+        )
 
-        result = self._run(computer.compute(
-            tool_calls=tool_calls,
-            ground_truth=ground_truth,
-            response={},
-        ))
+    def test_extracts_message_from_object_attributes(self):
+        class _Part:
+            def __init__(self, text):
+                self.type = "output_text"
+                self.text = text
 
-        assert result["tier1_reward"] > 0
-        assert result["tier1_details"]["dock_successes"] == 1
+        class _Item:
+            def __init__(self, item_type, content):
+                self.type = item_type
+                self.content = content
 
-    def test_tier1_rdkit_reward(self, computer):
-        """Test tier 1 reward for RDKit usage."""
+        class _Resp:
+            def __init__(self, output):
+                self.output = output
+
+        resp = _Resp([_Item("message", [_Part("Electrostatic repulsion breaks salt bridge.")])])
+        assert (
+            extract_final_response_text(resp)
+            == "Electrostatic repulsion breaks salt bridge."
+        )
+
+    def test_falls_back_to_last_reasoning_only_when_enabled(self):
+        truncated = {
+            "output": [
+                {"type": "reasoning", "summary": [{"text": "first thought"}]},
+                {"type": "reasoning", "summary": [{"text": "final diagnostic thought"}]},
+            ]
+        }
+        assert extract_final_response_text(truncated, fallback_to_reasoning=True) == (
+            "final diagnostic thought"
+        )
+        assert extract_final_response_text(truncated, fallback_to_reasoning=False) == ""
+
+
+class TestNormalizeGroundTruthForJudge:
+    """Tests for judge ground-truth key normalization."""
+
+    def test_populates_delta_vina_and_modification_desc(self):
+        gt = {
+            "sabotage_type": "steric_clash",
+            "winner_metrics": {"vina_score": -9.4},
+            "loser_metrics": {"vina_score": -6.1},
+            "modification": "Added bulky tert-butyl at C4",
+        }
+        norm = normalize_ground_truth_for_judge(gt)
+        assert norm["winner_vina"] == pytest.approx(-9.4)
+        assert norm["loser_vina"] == pytest.approx(-6.1)
+        assert norm["delta_vina"] == pytest.approx(3.3)
+        assert norm["modification_desc"] == "Added bulky tert-butyl at C4"
+
+
+class TestComputeEpisodeRewards:
+    """Tests for the single active episode reward contract."""
+
+    @pytest.mark.asyncio
+    async def test_no_tool_calls_gates_all_tiers_to_zero(self):
+        res = await compute_episode_rewards(
+            tool_calls=[],
+            ground_truth={"sabotage_type": "steric_clash"},
+            response={
+                "output": [
+                    {
+                        "type": "message",
+                        "content": [{"type": "output_text", "text": "Steric clash!"}],
+                    }
+                ]
+            },
+        )
+        assert res["reward_gated_no_tools"] is True
+        assert res["tier1_reward"] == 0.0
+        assert res["tier2_reward"] == 0.0
+        assert res["tier3_reward"] == 0.0
+        assert res["pre_judge_total"] == 0.0
+
+    @pytest.mark.asyncio
+    async def test_dict_response_unlocks_tier2_and_tier3_hypothesis(self):
         tool_calls = [
             {
-                "name": "python_exec",
-                "arguments": {"code": "from rdkit import Chem"},
-                "output": "",
+                "tool_name": "vina_dock",
+                "arguments": {"ligand": "sdf_aaaa1111"},
+                "output": "Affinity: -9.5 kcal/mol",
+                "success": True,
+            },
+            {
+                "tool_name": "vina_dock",
+                "arguments": {"ligand": "sdf_bbbb2222"},
+                "output": "Affinity: -6.1 kcal/mol",
+                "success": True,
+            },
+            {
+                "tool_name": "python_execute",
+                "arguments": {"code": "print('LogP')"},
+                "output": "LogP winner: 2.10, loser: 5.40\n",
                 "success": True,
             },
         ]
-        ground_truth = {"sabotage_type": "steric_clash"}
-
-        result = self._run(computer.compute(
+        dict_response = {
+            "output": [
+                {
+                    "type": "message",
+                    "content": [
+                        {
+                            "type": "output_text",
+                            "text": (
+                                "Hypothesis: loser has poor solubility because LogP "
+                                "increased from 2.10 to 5.40, making it too hydrophobic."
+                            ),
+                        }
+                    ],
+                }
+            ]
+        }
+        res = await compute_episode_rewards(
             tool_calls=tool_calls,
-            ground_truth=ground_truth,
-            response={},
-        ))
-
-        assert "rdkit_reward" in result["tier1_details"]
-        assert result["tier1_details"]["rdkit_reward"] > 0
-
-    def test_tier1_max_cap(self, computer):
-        """Test that tier 1 rewards are capped."""
-        tool_calls = [
-            {"name": "vina_dock", "output": "Affinity: -8.5", "success": True}
-            for _ in range(20)
-        ]
-        ground_truth = {"sabotage_type": "steric_clash"}
-
-        result = self._run(computer.compute(
-            tool_calls=tool_calls,
-            ground_truth=ground_truth,
-            response={},
-        ))
-
-        max_tier1 = computer.config["tier1"]["max_tier1_reward"]
-        assert result["tier1_reward"] <= max_tier1
-
-    def test_tier3_hypothesis_reward(self, computer):
-        """Test tier 3 reward for hypothesis detection."""
-        tool_calls = []
-        ground_truth = {"sabotage_type": "steric_clash"}
-
-        result = self._run(computer.compute(
-            tool_calls=tool_calls,
-            ground_truth=ground_truth,
-            response={},
-            hypothesis_detected=True,
-        ))
-
-        assert result["tier3_reward"] > 0
-        assert result["tier3_details"]["hypothesis_detected"] is True
-
-    def test_total_reward_sum(self, computer):
-        """Test that total reward is sum of tiers."""
-        tool_calls = [
-            {"name": "vina_dock", "output": "Affinity: -8.5", "success": True},
-            {"name": "vina_dock", "output": "Affinity: -6.1", "success": True},
-        ]
-        ground_truth = {"sabotage_type": "steric_clash"}
-
-        result = self._run(computer.compute(
-            tool_calls=tool_calls,
-            ground_truth=ground_truth,
-            response={},
-        ))
-
-        expected_total = (
-            result["tier1_reward"] +
-            result["tier2_reward"] +
-            result["tier3_reward"]
+            ground_truth={"sabotage_type": "poor_solubility"},
+            response=dict_response,
         )
-        assert abs(result["total_reward"] - expected_total) < 0.001
+        # Tier 1: 2 docks (0.08) + 1 pyexec (0.12) = 0.20
+        assert res["tier1_reward"] == pytest.approx(0.20)
+        # Tier 2: exact keyword ("solubility"/"logp"/"hydrophobic") = 0.50
+        assert res["tier2_reward"] == pytest.approx(
+            REWARD_CATALOG["correct_sabotage_id"].value
+        )
+        # Tier 3: hypothesis cites paired LogP value (2.10 / 5.40) = 0.20
+        assert res["tier3_details"]["hypothesis_with_metric"] is not None
+        assert res["tier3_reward"] == pytest.approx(
+            REWARD_CATALOG["hypothesis_with_metric"].value
+        )
+        assert res["pre_judge_total"] == pytest.approx(0.90)
+
+    @pytest.mark.asyncio
+    async def test_partial_sabotage_id_when_type_named_without_domain_keywords(self):
+        res = await compute_episode_rewards(
+            tool_calls=[{"tool_name": "vina_dock", "success": True}],
+            ground_truth={"sabotage_type": "custom_defect"},
+            response="The root cause is custom defect in the scaffold.",
+        )
+        assert res["tier2_reward"] == pytest.approx(
+            REWARD_CATALOG["partial_sabotage_id"].value
+        )
+
+    @pytest.mark.asyncio
+    async def test_trivial_edit_penalty_floors_pre_judge_total_at_zero(self):
+        pytest.importorskip("rdkit", reason="RDKit needed for Tanimoto check")
+        from api.storage import (
+            DataStorageService,
+            InMemoryDataArtifactRepository,
+            SessionScopedStorage,
+        )
+
+        repo = InMemoryDataArtifactRepository()
+        storage = SessionScopedStorage(DataStorageService(repository=repo), "s1")
+        winner_smi = "c1ccccc1C(=O)N"
+        loser_smi = "c1ccccc1C(=O)NC(C)(C)C"
+        # Store exact copy of winner as a new session artifact -> trivial edit
+        edit_ref = await storage.store("smiles", winner_smi.encode())
+
+        res = await compute_episode_rewards(
+            tool_calls=[{"tool_name": "vina_dock", "success": False}],
+            ground_truth={
+                "sabotage_type": "steric_clash",
+                "winner_smiles": winner_smi,
+                "loser_smiles": loser_smi,
+                "winner_vina": -9.0,
+            },
+            response="Unrelated text.",
+            storage=storage,
+            preload_refs={"sdf_winner00": "/tmp/w.sdf", "sdf_loser000": "/tmp/l.sdf"},
+        )
+        assert res["tier3_details"]["edit_ref"] == edit_ref
+        assert res["tier3_details"]["is_trivial"] is True
+        assert res["tier3_details"]["trivial_edit_penalty_applied"] is True
+        assert res["tier3_reward"] == pytest.approx(-0.50)
+        # Tier 1 is +0.02, Tier 3 is -0.50 -> floored at 0.0
+        assert res["pre_judge_total"] == 0.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "sabotage_type,response_text",
+        [
+            ("loss_of_hbond", "The loser lost a critical hydrogen bond with Asp123."),
+            ("loss_of_hbond", "Missing H-bond donor lowers affinity."),
+            ("hbond_loss", "Removal of an H-bond acceptor explains the drop."),
+            ("h_bond_loss", "Disrupts a key hydrogen bond in the hinge."),
+        ],
+    )
+    async def test_loss_of_hbond_and_aliases_earn_tier2_reward(
+        self, sabotage_type, response_text
+    ):
+        res = await compute_episode_rewards(
+            tool_calls=[{"tool_name": "vina_dock", "success": True}],
+            ground_truth={"sabotage_type": sabotage_type},
+            response=response_text,
+        )
+        assert res["tier2_details"]["sabotage_type"] == "loss_of_hbond"
+        assert res["tier2_details"]["identified"] is True
+        assert res["tier2_reward"] == pytest.approx(
+            REWARD_CATALOG["correct_sabotage_id"].value
+        )
+
+    @pytest.mark.asyncio
+    async def test_molecule_info_smiles_of_winner_does_not_trigger_trivial_penalty(
+        self, monkeypatch
+    ):
+        """Storing the winner's canonical SMILES to call molecule_info is benign inspection."""
+        from api.storage import (
+            DataStorageService,
+            InMemoryDataArtifactRepository,
+            SessionScopedStorage,
+        )
+        import api.training.rewards as rewards_mod
+
+        winner_smi = "c1ccccc1C(=O)N"
+        loser_smi = "c1ccccc1C(=O)NC(C)(C)C"
+        monkeypatch.setattr(
+            rewards_mod,
+            "_morgan_tanimoto",
+            lambda a, b: 1.0 if a == b else 0.65,
+        )
+
+        repo = InMemoryDataArtifactRepository()
+        storage = SessionScopedStorage(DataStorageService(repository=repo), "s_inspect")
+        smiles_ref = await storage.store("smiles", winner_smi.encode())
+
+        tool_calls = [
+            {
+                "tool_name": "python_execute",
+                "arguments": {
+                    "code": (
+                        'mol = aevom.load_rdkit_mol("sdf_winner00")\n'
+                        "smi = aevom.canonical_smiles(mol)\n"
+                        "ref = aevom.store_smiles(smi)\n"
+                        "print(ref)\n"
+                    )
+                },
+                "output": f"Output:\n{smiles_ref}\n",
+                "success": True,
+            },
+            {
+                "tool_name": "molecule_info",
+                "arguments": {"smiles_ref": smiles_ref},
+                "output": "Molecular Weight: 121.14 g/mol",
+                "success": True,
+            },
+        ]
+
+        res = await compute_episode_rewards(
+            tool_calls=tool_calls,
+            ground_truth={
+                "sabotage_type": "steric_clash",
+                "winner_metrics": {"smiles": winner_smi, "vina_score": -9.0},
+                "loser_metrics": {"smiles": loser_smi, "vina_score": -6.0},
+            },
+            response="The loser suffers a steric clash.",
+            storage=storage,
+            preload_refs={"sdf_winner00": "w.sdf", "sdf_loser000": "l.sdf"},
+        )
+        assert res["tier3_details"]["edit_ref"] is None
+        assert res["tier3_details"]["is_trivial"] is False
+        assert res["tier3_details"]["trivial_edit_penalty_applied"] is False
+        assert res["tier3_reward"] == pytest.approx(0.0)
+
+    @pytest.mark.asyncio
+    async def test_winner_smiles_conversion_before_max_steps_avoids_false_penalty(
+        self, monkeypatch
+    ):
+        """Converting preloaded winner SDF -> SMILES on the final turn without docking is not a trivial edit."""
+        from api.storage import (
+            DataStorageService,
+            InMemoryDataArtifactRepository,
+            SessionScopedStorage,
+        )
+        import api.training.rewards as rewards_mod
+
+        winner_smi = "c1ccccc1C(=O)N"
+        monkeypatch.setattr(
+            rewards_mod,
+            "_morgan_tanimoto",
+            lambda a, b: 1.0 if a == b else 0.65,
+        )
+
+        repo = InMemoryDataArtifactRepository()
+        storage = SessionScopedStorage(DataStorageService(repository=repo), "s_turn8")
+        await storage.store("smiles", winner_smi.encode())
+
+        tool_calls = [
+            {
+                "tool_name": "python_execute",
+                "arguments": {
+                    "code": (
+                        'mol = aevom.load_rdkit_mol("sdf_winner00")\n'
+                        "smi = aevom.canonical_smiles(mol)\n"
+                        'ref = aevom.store_smiles(smi, description="strong")\n'
+                    )
+                },
+                "output": "Code executed successfully (no output)",
+                "success": True,
+            }
+        ]
+
+        res = await compute_episode_rewards(
+            tool_calls=tool_calls,
+            ground_truth={
+                "sabotage_type": "steric_clash",
+                "winner_metrics": {"smiles": winner_smi, "vina_score": -9.0},
+            },
+            response="Steric clash observed.",
+            storage=storage,
+            preload_refs={"sdf_winner00": "w.sdf", "sdf_loser000": "l.sdf"},
+        )
+        assert res["tier3_details"]["trivial_edit_penalty_applied"] is False
+        assert res["tier3_reward"] == pytest.approx(0.0)
+
+    @pytest.mark.asyncio
+    async def test_earlier_inspection_smiles_does_not_mask_later_real_edit(
+        self, monkeypatch
+    ):
+        """A genuine edited molecule created after a molecule_info store_smiles must receive Tier-3 credit."""
+        from api.storage import (
+            DataStorageService,
+            InMemoryDataArtifactRepository,
+            SessionScopedStorage,
+        )
+        import api.training.rewards as rewards_mod
+
+        winner_smi = "WINNER_SMI"
+        loser_smi = "LOSER_SMI"
+        edited_smi = "EDITED_SMI"
+
+        def fake_tanimoto(a, b):
+            if a == b:
+                return 1.0
+            if {a, b} == {edited_smi, winner_smi}:
+                return 0.72
+            if {a, b} == {edited_smi, loser_smi}:
+                return 0.68
+            return 0.50
+
+        monkeypatch.setattr(rewards_mod, "_morgan_tanimoto", fake_tanimoto)
+        monkeypatch.setattr(
+            rewards_mod,
+            "_smiles_from_sdf_bytes",
+            lambda data: data.decode("utf-8").strip(),
+        )
+
+        repo = InMemoryDataArtifactRepository()
+        storage = SessionScopedStorage(DataStorageService(repository=repo), "s_edit")
+        inspect_ref = await storage.store("smiles", winner_smi.encode())
+        edit_ref = await storage.store("sdf", edited_smi.encode())
+
+        tool_calls = [
+            {
+                "tool_name": "molecule_info",
+                "arguments": {"smiles_ref": inspect_ref},
+                "output": "LogP: 2.1",
+                "success": True,
+            },
+            {
+                "tool_name": "vina_dock",
+                "arguments": {"ligand_sdf_ref": edit_ref, "receptor_pdb_ref": "pdb_rec"},
+                "output": "Best binding affinity: -8.90 kcal/mol",
+                "success": True,
+            },
+        ]
+
+        res = await compute_episode_rewards(
+            tool_calls=tool_calls,
+            ground_truth={
+                "sabotage_type": "steric_clash",
+                "winner_metrics": {"smiles": winner_smi, "vina_score": -9.0},
+                "loser_metrics": {"smiles": loser_smi, "vina_score": -6.0},
+            },
+            response="Fixed steric clash.",
+            storage=storage,
+            preload_refs={"sdf_winner00": "w.sdf", "sdf_loser000": "l.sdf"},
+        )
+        assert res["tier3_details"]["edit_ref"] == edit_ref
+        assert res["tier3_details"]["is_non_trivial"] is True
+        assert res["tier3_details"]["is_trivial"] is False
+        assert res["tier3_details"]["redock_success"] is True
+        assert res["tier3_details"]["affinity_recovered"] is True
+        assert res["tier3_reward"] == pytest.approx(0.50 + 0.50 + 1.00)
+
+    @pytest.mark.asyncio
+    async def test_trivial_winner_copy_redock_gets_penalty_and_no_redock_bonus(
+        self, monkeypatch
+    ):
+        """Copying the winner into an SDF and redocking must incur -0.50 with NO +0.50/+1.00 bonus."""
+        from api.storage import (
+            DataStorageService,
+            InMemoryDataArtifactRepository,
+            SessionScopedStorage,
+        )
+        import api.training.rewards as rewards_mod
+
+        winner_smi = "WINNER_SMI"
+        loser_smi = "LOSER_SMI"
+        monkeypatch.setattr(
+            rewards_mod,
+            "_morgan_tanimoto",
+            lambda a, b: 1.0 if a == b else 0.65,
+        )
+        monkeypatch.setattr(
+            rewards_mod,
+            "_smiles_from_sdf_bytes",
+            lambda data: data.decode("utf-8").strip(),
+        )
+
+        repo = InMemoryDataArtifactRepository()
+        storage = SessionScopedStorage(DataStorageService(repository=repo), "s_hack")
+        copy_ref = await storage.store("sdf", winner_smi.encode())
+
+        tool_calls = [
+            {
+                "tool_name": "vina_dock",
+                "arguments": {"ligand_sdf_ref": copy_ref, "receptor_pdb_ref": "pdb_rec"},
+                "output": "Best binding affinity: -9.50 kcal/mol",
+                "success": True,
+            }
+        ]
+
+        res = await compute_episode_rewards(
+            tool_calls=tool_calls,
+            ground_truth={
+                "sabotage_type": "steric_clash",
+                "winner_smiles": winner_smi,
+                "loser_smiles": loser_smi,
+                "winner_vina": -9.0,
+            },
+            response="Done.",
+            storage=storage,
+            preload_refs={"sdf_winner00": "w.sdf", "sdf_loser000": "l.sdf"},
+        )
+        assert res["tier3_details"]["edit_ref"] == copy_ref
+        assert res["tier3_details"]["is_trivial"] is True
+        assert res["tier3_details"]["trivial_edit_penalty_applied"] is True
+        assert res["tier3_details"]["affinity_recovered"] is False
+        assert res["tier3_reward"] == pytest.approx(-0.50)
+        assert res["pre_judge_total"] == 0.0
 
 
 class TestToolScheduleReward:
@@ -323,12 +696,13 @@ class TestToolScheduleReward:
         assert breakdown["vina_dock"]["num_successful"] == 1
         assert breakdown["vina_dock"]["capped"] == pytest.approx(0.04)
 
-    def test_failed_call_earns_attempt_only(self):
+    def test_failed_call_earns_zero(self):
         tier1, breakdown = compute_tool_schedule_reward(
             [{"tool_name": "python_execute", "success": False}]
         )
-        # attempt 0.06, no success
-        assert tier1 == pytest.approx(0.06)
+        # v1206: crashing tool calls must earn 0.0 (no positive crash bribes)
+        assert tier1 == pytest.approx(0.0)
+        assert breakdown["python_execute"]["num_calls"] == 1
         assert breakdown["python_execute"]["num_successful"] == 0
 
     def test_dock_cap_binds(self):
@@ -345,12 +719,69 @@ class TestToolScheduleReward:
         tier1, _ = compute_tool_schedule_reward(calls)
         assert tier1 == pytest.approx(0.48)
 
-    def test_visualize_pdb_attempt_only(self):
+    def test_visualize_pdb_success_only(self):
         calls = [{"tool_name": "visualize_pdb", "success": True} for _ in range(3)]
         tier1, breakdown = compute_tool_schedule_reward(calls)
-        # attempt 0.02 each, no success reward, capped at 0.04
+        # success 0.02 each, capped at 0.04
         assert breakdown["visualize_pdb"]["num_successful"] == 3
         assert tier1 == pytest.approx(0.04)
+
+    @pytest.mark.asyncio
+    async def test_failed_tool_calls_incur_capped_penalty(self):
+        res = await compute_episode_rewards(
+            tool_calls=[
+                {"tool_name": "vina_dock", "success": True},
+                {"tool_name": "vina_dock", "success": True},
+                {"tool_name": "python_execute", "success": False},
+                {"tool_name": "python_execute", "success": False},
+                {"tool_name": "python_execute", "success": False},
+                {"tool_name": "python_execute", "success": False},
+                {"tool_name": "python_execute", "success": False},
+            ],
+            ground_truth={"sabotage_type": "steric_clash"},
+            response="A steric clash with the bulky group explains the weaker affinity.",
+        )
+        assert res["tier1_reward"] == pytest.approx(0.08)
+        assert res["tool_error_penalty"] == pytest.approx(-0.20)
+        assert res["pre_judge_total"] == pytest.approx(0.08 + 0.50 - 0.20)
+
+    @pytest.mark.asyncio
+    async def test_generic_descriptor_table_does_not_hack_tier2(self):
+        generic = (
+            "Properties computed: MW=380, LogP=3.1, TPSA=68, HBD=2, HBA=4, "
+            "formal charge=0, pocket size=20A, lipophilic pocket, hydrogen bond donor count=2."
+        )
+        for stype in ("loss_of_hbond", "poor_solubility", "electrostatic_repulsion", "steric_clash"):
+            res = await compute_episode_rewards(
+                tool_calls=[{"tool_name": "vina_dock", "success": True}],
+                ground_truth={"sabotage_type": stype},
+                response=generic,
+            )
+            assert res["tier2_reward"] == 0.0, f"Generic text falsely matched {stype}"
+
+    @pytest.mark.asyncio
+    async def test_no_visible_response_gates_reward_to_zero(self):
+        truncated_response = {
+            "output": [
+                {
+                    "type": "reasoning",
+                    "summary": [
+                        {
+                            "type": "summary_text",
+                            "text": "The electrostatic repulsion explains everything...",
+                        }
+                    ],
+                }
+            ]
+        }
+        res = await compute_episode_rewards(
+            tool_calls=[{"tool_name": "vina_dock", "success": True}],
+            ground_truth={"sabotage_type": "electrostatic_repulsion"},
+            response=truncated_response,
+        )
+        assert res["reward_gated_no_response"] is True
+        assert res["tier2_reward"] == 0.0
+        assert res["pre_judge_total"] == 0.0
 
     def test_unscheduled_tool_earns_zero(self):
         tier1, breakdown = compute_tool_schedule_reward(

@@ -29,6 +29,7 @@ the panel's floor, which is why every threshold is overridable.
 
 import pytest
 from fastapi.testclient import TestClient
+from rdkit import Chem
 
 from app.gates import (
     DEFAULT_THRESHOLDS,
@@ -346,6 +347,37 @@ class TestScaffoldsAndSimilarity:
         )
         assert not result["passed"]
 
+    def test_the_mcs_is_taken_at_rdkit_defaults(self):
+        """A novelty ceiling must not be permissive about what counts as common.
+
+        ``ringMatchesRingOnly=True`` was set here once. Refusing to match a ring
+        atom against a chain atom finds a *smaller* common substructure, so two
+        scaffolds read as more different than a plain MCS says -- which clears a
+        ``scaffold_mcs_ratio_max`` that is not really cleared. Measured over 125
+        scaffold-hop candidates it ran low on 80, and on three of them it
+        cleared a 0.65 ceiling the plain MCS fails, one of those being a live
+        run that had just reached the interaction-similarity bar.
+        """
+        from rdkit import Chem
+        from rdkit.Chem import rdFMCS
+        from rdkit.Chem.Scaffolds import MurckoScaffold
+
+        from app.gates import _mcs_ratio
+
+        # The candidate from results/t3-pilot/smdd_003_3QX5_0, against its own
+        # reference: 0.625 with the flag, 0.667 without, a 0.65 bar between them.
+        candidate = "N=C(N)c1ccc(CNC(=O)[C@@H]2CCC(C(=O)N3CCCCC3)C2)cc1"
+        reference = "N=C(N)c1ccc2[nH]c(C(=O)N3CCC(C(=O)O)CC3)cc2c1"
+
+        scaffolds = [
+            MurckoScaffold.GetScaffoldForMol(Chem.MolFromSmiles(smiles))
+            for smiles in (candidate, reference)
+        ]
+        largest = max(scaffold.GetNumAtoms() for scaffold in scaffolds)
+        plain = rdFMCS.FindMCS(scaffolds, timeout=2).numAtoms / largest
+
+        assert _mcs_ratio(*scaffolds) == pytest.approx(plain, abs=5e-4)
+
     def test_similarity_gates_are_absent_without_a_reference(self):
         names = [gate["name"] for gate in one(IBUPROFEN)["gates"]]
         assert "similarity" not in names
@@ -354,6 +386,23 @@ class TestScaffoldsAndSimilarity:
         report, error = evaluate([CAFFEINE, ETHANOL], reference_smiles=CAFFEINE)
         assert error is None
         assert report.reference_scaffold
+
+    def test_the_reference_can_be_a_molfile(self):
+        block = Chem.MolToMolBlock(Chem.MolFromSmiles(CAFFEINE))
+        report, error = evaluate([CAFFEINE], reference_smiles=block)
+        assert error is None
+        assert report.results[0]["similarity"]["tanimoto"] == 1.0
+
+    def test_an_sdf_keeps_its_blank_title_line(self):
+        # Every reference.sdf in SMDD-Bench is RDKit-written and opens with an
+        # empty title. Trimming it slides the counts line up a row and the block
+        # stops parsing, so a reference the caller handed over verbatim is
+        # rejected and no similarity gate can run at all.
+        block = Chem.MolToMolBlock(Chem.MolFromSmiles(CAFFEINE))
+        assert block.splitlines()[0] == ""
+        report, error = evaluate([CAFFEINE], reference_smiles=f"{block}$$$$\n")
+        assert error is None
+        assert report.results[0]["similarity"]["tanimoto"] == 1.0
 
 
 class TestRequestFailures:

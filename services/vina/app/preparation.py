@@ -23,16 +23,21 @@ Uses:
 - Meeko for ligand SDF → PDBQT conversion (proper torsion tree for flexible docking)
 """
 
-import logging
-import tempfile
+import hashlib
 import json
-import time
+import logging
+import re
 import resource
+import tempfile
+import time
+from collections import OrderedDict
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, Optional, Sequence, Tuple
 
 from rdkit import Chem
 from rdkit.Chem import AllChem, rdMolDescriptors
+
+DEFAULT_SEED = 42
 
 logger = logging.getLogger(__name__)
 
@@ -142,8 +147,16 @@ def is_pdbqt(content: str) -> bool:
 
         if line.startswith(("ATOM", "HETATM")) and len(line) >= 78:
             atom_lines_checked += 1
+            charge_field = line[66:76].strip()
+            has_charge = False
+            if charge_field:
+                try:
+                    float(charge_field)
+                    has_charge = True
+                except ValueError:
+                    has_charge = False
             token = line[77:].split()[0] if line[77:].strip() else ""
-            if token in _VINA_ATOM_TYPES:
+            if has_charge and token in _VINA_ATOM_TYPES:
                 vina_type_hits += 1
 
     if has_header:
@@ -442,6 +455,60 @@ def prepare_receptor(
         return None, None, f"Receptor preparation failed: {str(e)}"
 
 
+def _clamp_overprotonated_implicit_h(mol) -> int:
+    """Clamp implicit H counts exceeding period-2 octet valence or hybridization capacity.
+
+    OpenBabel 3.1's ``CorrectForPH()`` has an upstream bug on PDBs that already
+    contain explicit hydrogens or formal charges (e.g. ``ARG NH2 N1+`` or
+    protonated ``LYS NZ``): ``DeleteHydrogens()`` folds prior explicit H counts
+    into ``impH`` and ``phmodel`` then increments ``impH`` again on ``[N] >> [N+]``
+    transforms. That leaves ``sp2`` arginine ``NH1``/``NH2`` with ``impH=3``
+    (degree 4 / pentavalent ``=NH3+``) and ``LYS NZ`` with ``impH=4`` (``-NH4+``).
+
+    When ``AddHydrogens()`` then tries to place a 4th bond on an ``sp2`` atom
+    whose three planar bonds sum to zero, ``OBAtom::GetNewBondVector()`` falls
+    back to ``randomUnitVector()``. Those unseeded random hydrogens can land as
+    close as 0.34 A to ``ARG CZ``, causing AutoDock Vina's bond perception to
+    occlude all three ``CZ-N`` bonds and mistype ``CZ`` as hydrophobic (``C_H``),
+    and causing OpenBabel to mistype ``ARG NH1/NH2`` as acceptors (``NA``).
+    """
+    from openbabel import openbabel
+
+    clamped = 0
+    for atom in openbabel.OBMolAtomIter(mol):
+        z = atom.GetAtomicNum()
+        if z not in (6, 7, 8):
+            continue
+        imp_h = atom.GetImplicitHCount()
+        if imp_h <= 0:
+            continue
+        bond_orders = [b.GetBondOrder() for b in openbabel.OBAtomBondIter(atom)]
+        if any(bo > 3 for bo in bond_orders):
+            continue
+        bo_sum = sum(bond_orders)
+        charge = atom.GetFormalCharge()
+        hyb = atom.GetHyb()
+        deg = atom.GetExplicitDegree()
+
+        # Period-2 octet valence ceiling: C <= 4, N <= 3 + q (max 4), O <= 2 + q (max 3).
+        if z == 6:
+            max_bo = 4
+        elif z == 7:
+            max_bo = min(4, max(0, 3 + charge))
+        else:
+            max_bo = min(3, max(0, 2 + charge))
+        max_h = max(0, max_bo - bo_sum)
+
+        # Hybridization geometry ceiling: sp/sp2/sp3 atoms accept at most hyb + 1 bonds.
+        if hyb in (1, 2, 3):
+            max_h = min(max_h, max(0, (hyb + 1) - deg))
+
+        if imp_h > max_h:
+            atom.SetImplicitHCount(max_h)
+            clamped += 1
+    return clamped
+
+
 def _prepare_receptor_openbabel(
     pdb_content: str,
     remove_water: bool = True,
@@ -498,8 +565,16 @@ def _prepare_receptor_openbabel(
     )
     # #endregion
 
-    # Add hydrogens at specified pH
-    mol.AddHydrogens(False, True, ph)  # polarOnly=False, correctForPH=True
+    # Apply pH-dependent protonation, clamp any OpenBabel CorrectForPH()
+    # over-protonation (e.g. hypervalent sp2 ARG NH1/NH2 or pentavalent LYS NZ),
+    # then materialize explicit hydrogens deterministically.
+    mol.CorrectForPH(ph)
+    clamped_atoms = _clamp_overprotonated_implicit_h(mol)
+    if clamped_atoms:
+        logger.debug(
+            f"Clamped over-protonated implicit H on {clamped_atoms} atom(s) at pH {ph}"
+        )
+    mol.AddHydrogens(False, False)  # polarOnly=False, correctForPH=False (already applied)
 
     atoms_after_h = mol.NumAtoms()
     hydrogen_ratio = atoms_after_h / max(atoms_before_h, 1)
@@ -593,8 +668,17 @@ def _filter_pdb_content(
     remove_water: bool = True,
     remove_heteroatoms: bool = False,
 ) -> str:
-    """Filter PDB content to remove water and/or heteroatoms."""
-    water_residues = {"HOH", "WAT", "H2O", "TIP", "TIP3", "SPC"}
+    """Filter PDB content to remove water and/or heteroatoms.
+
+    Water is governed by ``remove_water`` alone. It is written as ``HETATM``,
+    so folding it into ``remove_heteroatoms`` would mean
+    ``remove_water=False, remove_heteroatoms=True`` silently discards the very
+    waters the caller asked to keep -- and silently is the problem: the
+    receptor still prepares, still docks, and still returns a score. Keeping a
+    structural water is a deliberate act (see the note on waters in
+    ``api.graph.workflows.pocket``), so the flag that names it decides it.
+    """
+    water_residues = {"HOH", "WAT", "H2O", "TIP", "TIP3", "SPC", "DOD"}
     output_lines = []
 
     for line in pdb_content.split("\n"):
@@ -608,12 +692,15 @@ def _filter_pdb_content(
         # Parse residue name (columns 18-20, 0-indexed 17:20)
         residue_name = line[17:20].strip() if len(line) >= 20 else ""
 
+        is_water = residue_name in water_residues
+
         # Skip water if requested
-        if remove_water and residue_name in water_residues:
+        if remove_water and is_water:
             continue
 
-        # Skip heteroatoms if requested
-        if remove_heteroatoms and record_type == "HETATM":
+        # Skip heteroatoms if requested. Water is excluded from this rule and
+        # answers to remove_water above.
+        if remove_heteroatoms and record_type == "HETATM" and not is_water:
             continue
 
         output_lines.append(line)
@@ -736,11 +823,757 @@ def _prepare_receptor_fallback(
         Path(temp_pdb).unlink(missing_ok=True)
 
 
+# ---------------------------------------------------------------------------
+# Flexible receptor preparation (Meeko Polymer)
+# ---------------------------------------------------------------------------
+
+_FLEX_RES_PATTERNS = (
+    # "A:TYR:242" or "A:TYR:242A"
+    re.compile(r"^([A-Za-z0-9]):[A-Za-z]{3}:(-?\d+[A-Za-z]?)$"),
+    # "A:242" or "A:242A"
+    re.compile(r"^([A-Za-z0-9]):(-?\d+[A-Za-z]?)$"),
+    # "A/TYR242" or "A/TYR242A" or "A:TYR242"
+    re.compile(r"^([A-Za-z0-9])[/ :][A-Za-z]{3}(-?\d+[A-Za-z]?)$"),
+    # "A/242" or "A/242A"
+    re.compile(r"^([A-Za-z0-9])/(-?\d+[A-Za-z]?)$"),
+)
+
+
+def normalize_flex_residue(spec: str) -> str:
+    """Normalize residue specs ('A:242', 'A/TYR242', 'A/242', 'A:TYR:242') to Meeko 'A:242'."""
+    cleaned = spec.strip()
+    if not cleaned:
+        raise ValueError("Empty flexible residue specification")
+    for pat in _FLEX_RES_PATTERNS:
+        m = pat.match(cleaned)
+        if m:
+            chain, resnum = m.group(1), m.group(2)
+            return f"{chain}:{resnum}"
+    raise ValueError(
+        f"Unrecognized flexible residue specification {spec!r}; "
+        "expected 'A:242', 'A/TYR242', 'A/242', or 'A:TYR:242'."
+    )
+
+
+def _sort_pdb_by_residue(pdb_text: str) -> str:
+    """Group ATOM/HETATM lines contiguously by (chain, resnum+icode, resname).
+
+    OpenBabel appends all added hydrogens at the end of the PDB, which breaks
+    Meeko's ``Polymer.from_pdb_string`` with an interrupted-residue error.
+    Sorting contiguously preserves residue order while keeping each residue's
+    hydrogens beside its heavy atoms.
+    """
+    groups: OrderedDict[Tuple[str, str, str], list[str]] = OrderedDict()
+    for line in pdb_text.splitlines():
+        if not line.startswith(("ATOM", "HETATM")):
+            continue
+        if len(line) < 27:
+            continue
+        key = (line[21:22], line[22:27], line[17:20])
+        groups.setdefault(key, []).append(line)
+
+    out_lines: list[str] = []
+    serial = 0
+    for res_lines in groups.values():
+        for line in res_lines:
+            serial += 1
+            out_lines.append(f"{line[:6]}{serial:5d}{line[11:]}")
+    out_lines.append("END")
+    return "\n".join(out_lines) + "\n"
+
+
+def _add_hydrogens_pdb_openbabel(pdb_content: str, ph: float = 7.4) -> str:
+    """Protonate a protein PDB via OpenBabel while preserving exact PDB residue metadata.
+
+    OpenBabel's PDB writer can wipe residue names/numbers to ``UNL 1`` or
+    append added hydrogens at the end of the file (causing Meeko's
+    ``Polymer.from_pdb_string`` to fail with interrupted residues). This helper
+    uses OpenBabel solely to place pH-appropriate hydrogens, then assigns every
+    added hydrogen to its bonded heavy atom's original ``(chain, resnum, icode,
+    resname)`` and emits residue-contiguous PDB lines.
+    """
+    from openbabel import openbabel
+
+    # Capture original PDB metadata for every input ATOM/HETATM line in order.
+    orig_atoms: list[dict[str, str]] = []
+    clean_input_lines: list[str] = []
+    for line in pdb_content.splitlines():
+        if line.startswith(("ATOM", "HETATM")) and len(line) >= 54:
+            orig_atoms.append({
+                "record": line[:6],
+                "name": line[12:16],
+                "altloc": line[16:17],
+                "resname": line[17:20],
+                "chain": line[21:22],
+                "resnum": line[22:26],
+                "icode": line[26:27],
+                "elem": (line[76:78].strip() if len(line) >= 78 else "").strip(),
+            })
+            clean_input_lines.append(line)
+        elif line.startswith(("TER", "END")):
+            clean_input_lines.append(line)
+
+    obc = openbabel.OBConversion()
+    obc.SetInAndOutFormats("pdb", "pdb")
+    mol = openbabel.OBMol()
+    if not obc.ReadString(mol, "\n".join(clean_input_lines) + "\n"):
+        raise ValueError("OpenBabel failed to parse PDB content for flexible prep")
+
+    n_input = mol.NumAtoms()
+    mol.CorrectForPH(ph)
+    clamped = _clamp_overprotonated_implicit_h(mol)
+    if clamped:
+        logger.debug("Clamped over-protonated implicit H on %d atom(s) at pH %.1f", clamped, ph)
+    mol.AddHydrogens(False, False)
+
+    # Fallback: if OpenBabel dropped/altered input atom count, use its PDB string directly.
+    if n_input != len(orig_atoms):
+        return _sort_pdb_by_residue(obc.WriteString(mol))
+
+    # Map every residue key -> list of formatted PDB lines (heavy atoms + bonded H atoms).
+    groups: OrderedDict[Tuple[str, str, str, str], list[str]] = OrderedDict()
+    h_counts: dict[Tuple[str, str, str, str], int] = {}
+
+    for idx in range(1, mol.NumAtoms() + 1):
+        atom = mol.GetAtom(idx)
+        x, y, z = atom.GetX(), atom.GetY(), atom.GetZ()
+        if idx <= n_input:
+            meta = orig_atoms[idx - 1]
+            elem = meta["elem"] or openbabel.GetSymbol(atom.GetAtomicNum())
+            atom_name = meta["name"]
+            record = meta["record"]
+            resname = meta["resname"]
+            chain = meta["chain"]
+            resnum = meta["resnum"]
+            icode = meta["icode"]
+        else:
+            # Newly added hydrogen: inherit residue from its bonded heavy atom.
+            parent_meta = None
+            for nbr in openbabel.OBAtomAtomIter(atom):
+                nbr_idx = nbr.GetIdx()
+                if 1 <= nbr_idx <= n_input:
+                    parent_meta = orig_atoms[nbr_idx - 1]
+                    break
+            if parent_meta is None:
+                continue
+            # Never protonate a protein backbone carbonyl oxygen ("O") — at clipped
+            # pocket boundaries without OXT, OpenBabel can add a spurious H onto C=O
+            # causing RDKit valence errors in Meeko Polymer.
+            if parent_meta["name"].strip() == "O":
+                continue
+            elem = openbabel.GetSymbol(atom.GetAtomicNum())
+            res_key_tmp = (
+                parent_meta["chain"],
+                parent_meta["resnum"],
+                parent_meta["icode"],
+                parent_meta["resname"],
+            )
+            h_counts[res_key_tmp] = h_counts.get(res_key_tmp, 0) + 1
+            h_idx = h_counts[res_key_tmp]
+            atom_name = f" H{h_idx:<2d}"[:4]
+            record = parent_meta["record"]
+            resname = parent_meta["resname"]
+            chain = parent_meta["chain"]
+            resnum = parent_meta["resnum"]
+            icode = parent_meta["icode"]
+
+        res_key = (chain, resnum, icode, resname)
+        pdb_line = (
+            f"{record:6s}{0:5d} {atom_name:4s} {resname:3s} {chain:1s}{resnum:4s}{icode:1s}   "
+            f"{x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {elem:>2s}"
+        )
+        groups.setdefault(res_key, []).append(pdb_line)
+
+    out_lines: list[str] = []
+    serial = 0
+    for res_lines in groups.values():
+        for line in res_lines:
+            serial += 1
+            out_lines.append(f"{line[:6]}{serial:5d}{line[11:]}")
+    out_lines.append("END")
+    return "\n".join(out_lines) + "\n"
+
+
+def prepare_receptor_flex(
+    pdb_content: str,
+    flex_residues: Sequence[str],
+    remove_water: bool = True,
+    remove_heteroatoms: bool = False,
+    ph: float = 7.4,
+) -> Tuple[Optional[str], Optional[str], Optional[int], Optional[str]]:
+    """Prepare a receptor split into rigid + flexible side-chain PDBQT via Meeko Polymer.
+
+    Returns ``(rigid_pdbqt, flex_pdbqt, num_atoms, error)``.
+    """
+    try:
+        normalized = [normalize_flex_residue(r) for r in flex_residues]
+    except ValueError as exc:
+        return None, None, None, str(exc)
+
+    if not normalized:
+        rigid, n_atoms, err = prepare_receptor(
+            pdb_content,
+            remove_water=remove_water,
+            remove_heteroatoms=remove_heteroatoms,
+            ph=ph,
+        )
+        return rigid, None, n_atoms, err
+
+    try:
+        from meeko import MoleculePreparation, PDBQTWriterLegacy, Polymer, ResidueChemTemplates
+
+        filtered = (
+            _filter_pdb_content(pdb_content, remove_water, remove_heteroatoms)
+            if (remove_water or remove_heteroatoms)
+            else pdb_content
+        )
+        protein_lines: list[str] = []
+        hetatm_lines: list[str] = []
+        for line in filtered.splitlines():
+            if line.startswith("ATOM"):
+                protein_lines.append(line)
+            elif line.startswith("HETATM"):
+                hetatm_lines.append(line)
+            elif line.startswith(("TER", "END")):
+                protein_lines.append(line)
+
+        if not any(line.startswith("ATOM") for line in protein_lines):
+            return None, None, None, "Receptor PDB contains no protein ATOM records for flexible prep"
+
+        # Keep primary conformation only (blank or 'A' altloc) and clear altloc
+        # indicator so Meeko's RDKit residue builder never encounters duplicate atoms.
+        clean_protein_lines: list[str] = []
+        n_atom = 0
+        n_hyd = 0
+        for line in protein_lines:
+            if line.startswith("ATOM") and len(line) >= 54:
+                alt = line[16:17]
+                if alt not in (" ", "A"):
+                    continue
+                if alt == "A":
+                    line = line[:16] + " " + line[17:]
+                n_atom += 1
+                elem = line[76:78].strip() if len(line) >= 78 else ""
+                aname = line[12:16].strip()
+                if elem.upper() == "H" or (not elem and aname.startswith("H")):
+                    n_hyd += 1
+            clean_protein_lines.append(line)
+
+        protein_pdb = "\n".join(clean_protein_lines) + "\nEND\n"
+        has_explicit_h = n_atom > 0 and (n_hyd / n_atom) >= 0.1
+        if has_explicit_h:
+            sorted_pdb = _sort_pdb_by_residue(protein_pdb)
+        else:
+            protonated_pdb = _add_hydrogens_pdb_openbabel(protein_pdb, ph=ph)
+            sorted_pdb = _sort_pdb_by_residue(protonated_pdb)
+
+        mk_prep = MoleculePreparation()
+        chem_templates = ResidueChemTemplates.create_from_defaults()
+        polymer = Polymer.from_pdb_string(
+            sorted_pdb,
+            chem_templates=chem_templates,
+            mk_prep=mk_prep,
+            allow_bad_res=True,
+        )
+
+        valid_ids = set(polymer.get_valid_monomers().keys())
+        missing = [rid for rid in normalized if rid not in valid_ids]
+        if missing:
+            sample = ", ".join(sorted(valid_ids)[:10])
+            return (
+                None,
+                None,
+                None,
+                f"Flexible residue(s) not found in receptor polymer: {', '.join(missing)}. "
+                f"Available residues include: {sample}",
+            )
+
+        for rid in normalized:
+            polymer.flexibilize_sidechain(rid, mk_prep)
+
+        rigid_pdbqt, flex_dict = PDBQTWriterLegacy.write_from_polymer(polymer)
+        if not flex_dict:
+            return (
+                None,
+                None,
+                None,
+                f"None of the requested flexible residue(s) ({', '.join(normalized)}) "
+                "had rotatable side-chain torsions (e.g. GLY/ALA/PRO cannot be flexibilized).",
+            )
+
+        # Preserve any retained waters / cofactors from HETATM lines alongside
+        # the Meeko rigid protein receptor.
+        if hetatm_lines:
+            het_pdb = "\n".join(hetatm_lines) + "\nEND\n"
+            het_pdbqt, _het_atoms, het_err = _prepare_receptor_openbabel(
+                het_pdb,
+                remove_water=False,
+                remove_heteroatoms=False,
+                ph=ph,
+            )
+            if not het_err and het_pdbqt:
+                extra = [
+                    line
+                    for line in het_pdbqt.splitlines()
+                    if line.startswith(("ATOM", "HETATM"))
+                ]
+                if extra:
+                    rigid_pdbqt = rigid_pdbqt.rstrip("\n") + "\n" + "\n".join(extra) + "\n"
+
+        flex_pdbqt = "\n".join(
+            block.rstrip("\n") for block in flex_dict.values() if block.strip()
+        ) + "\n"
+        atom_count = sum(
+            1
+            for text in (rigid_pdbqt, flex_pdbqt)
+            for line in text.splitlines()
+            if line.startswith(("ATOM", "HETATM"))
+        )
+        logger.info(
+            "Prepared flexible receptor (%s): %d rigid+flex atoms, %d flex residue(s)",
+            ", ".join(normalized),
+            atom_count,
+            len(flex_dict),
+        )
+        return rigid_pdbqt, flex_pdbqt, atom_count, None
+    except Exception as exc:
+        logger.exception("Flexible receptor preparation failed")
+        return None, None, None, f"Flexible receptor preparation failed: {exc}"
+
+
+# ---------------------------------------------------------------------------
+# Ligand ionization, tautomer enumeration, and deterministic 3D embedding
+# ---------------------------------------------------------------------------
+
+
+def smiles_seed(smiles: str, base_seed: int = DEFAULT_SEED) -> int:
+    """Derive a deterministic positive 31-bit seed from canonical SMILES + base seed.
+
+    Ensures the same compound embeds to the exact same starting conformer across
+    paired receptors (e.g. PGK2 vs PGK1) regardless of library ordering or chunking.
+    """
+    mol = Chem.MolFromSmiles(smiles)
+    canon = Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True) if mol is not None else smiles.strip()
+    digest = int(hashlib.sha256(canon.encode("utf-8")).hexdigest()[:8], 16)
+    seed = (digest ^ (int(base_seed) & 0x7FFFFFFF)) & 0x7FFFFFFF
+    return seed or 1
+
+
+def _dimorphite_protonate(
+    smiles: str,
+    ph_min: float,
+    ph_max: float,
+    *,
+    precision: float = 1.0,
+    max_variants: int = 8,
+) -> list[str]:
+    """Call dimorphite_dl supporting both v2 (`protonate_smiles`) and v1 (`DimorphiteDL`)."""
+    try:
+        import dimorphite_dl
+    except ImportError:
+        logger.warning("dimorphite_dl not installed; keeping input protonation state")
+        return [smiles]
+
+    try:
+        if hasattr(dimorphite_dl, "protonate_smiles"):
+            variants = dimorphite_dl.protonate_smiles(
+                smiles,
+                ph_min=ph_min,
+                ph_max=ph_max,
+                precision=precision,
+                max_variants=max_variants,
+            )
+            return list(variants) if variants else [smiles]
+        if hasattr(dimorphite_dl, "DimorphiteDL"):
+            runner = dimorphite_dl.DimorphiteDL(
+                min_ph=ph_min,
+                max_ph=ph_max,
+                pka_precision=precision,
+                max_variants=max_variants,
+            )
+            variants = runner.protonate(smiles)
+            return list(variants) if variants else [smiles]
+    except Exception as exc:
+        logger.warning("dimorphite_dl protonation failed for %r: %s", smiles, exc)
+    return [smiles]
+
+
+def _canonical_smiles(smiles: str) -> Optional[str]:
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return None
+    return Chem.MolToSmiles(mol, isomericSmiles=True, canonical=True)
+
+
+_STRONG_PHENOL_EWG_SMARTS = tuple(
+    Chem.MolFromSmarts(p)
+    for p in (
+        "[$([N+](=O)[O-]),$([N](=O)=O)]",  # nitro
+        "[C]#[N]",                         # cyano
+        "[S](=O)(=O)",                     # sulfonyl / sulfonate / sulfonamide
+        "[C](F)(F)",                       # CF3 / CF2
+    )
+)
+_VINYLOGOUS_ENOLATE_SMARTS = Chem.MolFromSmarts("[O,S]=[#6;r]~[#6;r]~[#6;r]-[O-;H0]")
+
+
+def _restore_unactivated_phenoxides(smiles: str, ph: float) -> str:
+    """Guard against dimorphite_dl's broad Phenol SMARTS (mean pKa 7.07, SD 3.28).
+
+    dimorphite_dl 2.x fits its generic ``Phenol`` rule to a training set mixing
+    nitrophenols (pKa ~7.1) with plain phenols (pKa ~10.0), so at physiological
+    pH (7.4) it erroneously deprotonates catechols (dopamine), resorcinols
+    (HSP90 inhibitors), biaryl phenols, and simple monohalophenols. At ``ph <= 8.5``,
+    restore aromatic ``[c]-[O-]`` to ``[c]-[OH]`` unless that ring carries a
+    strong electron-withdrawing substituent (nitro, cyano, sulfonyl, CF3, >=2
+    ring halogens, cationic ring heteroatom, or vinylogous enolate).
+    """
+    if ph > 8.5:
+        return smiles
+    mol = Chem.MolFromSmiles(smiles)
+    if mol is None:
+        return smiles
+
+    rw = Chem.RWMol(mol)
+    ring_info = rw.GetRingInfo()
+    atom_rings = ring_info.AtomRings()
+    vinylogous_atoms: set[int] = set()
+    if _VINYLOGOUS_ENOLATE_SMARTS is not None:
+        for match in rw.GetSubstructMatches(_VINYLOGOUS_ENOLATE_SMARTS):
+            vinylogous_atoms.add(match[-1])
+
+    ewg_atoms: set[int] = set()
+    for pat in _STRONG_PHENOL_EWG_SMARTS:
+        if pat is None:
+            continue
+        for match in rw.GetSubstructMatches(pat):
+            ewg_atoms.update(match)
+
+    changed = False
+    for atom in rw.GetAtoms():
+        if (
+            atom.GetAtomicNum() != 8
+            or atom.GetFormalCharge() != -1
+            or atom.GetDegree() != 1
+        ):
+            continue
+        nbr = atom.GetNeighbors()[0]
+        if not (nbr.GetIsAromatic() and nbr.GetAtomicNum() == 6):
+            continue
+        if atom.GetIdx() in vinylogous_atoms:
+            continue
+
+        # Inspect every aromatic ring containing the ipso carbon.
+        ipso_idx = nbr.GetIdx()
+        activated = False
+        for ring in atom_rings:
+            if ipso_idx not in ring:
+                continue
+            if not all(rw.GetAtomWithIdx(i).GetIsAromatic() for i in ring):
+                continue
+            ring_set = set(ring)
+            halogen_count = 0
+            for r_idx in ring:
+                r_atom = rw.GetAtomWithIdx(r_idx)
+                if r_atom.GetFormalCharge() > 0:
+                    activated = True
+                    break
+                for sub in r_atom.GetNeighbors():
+                    s_idx = sub.GetIdx()
+                    if s_idx in ring_set or s_idx == atom.GetIdx():
+                        continue
+                    if s_idx in ewg_atoms:
+                        activated = True
+                        break
+                    if sub.GetAtomicNum() in (9, 17, 35, 53):
+                        halogen_count += 1
+                if activated:
+                    break
+            if activated or halogen_count >= 2:
+                activated = True
+                break
+
+        if not activated:
+            atom.SetFormalCharge(0)
+            atom.SetNumExplicitHs(1)
+            changed = True
+
+    if not changed:
+        return smiles
+    try:
+        out_mol = rw.GetMol()
+        Chem.SanitizeMol(out_mol)
+        return Chem.MolToSmiles(out_mol, isomericSmiles=True, canonical=True)
+    except Exception:
+        return smiles
+
+
+def enumerate_ligand_states(
+    smiles: str,
+    *,
+    ph: float = 7.4,
+    pka_range: float = 0.5,
+    enumerate_tautomers: bool = True,
+    max_states: int = 1,
+) -> list[str]:
+    """Enumerate physiologically relevant protonation & tautomer states at ``ph``.
+
+    When ``max_states == 1`` (the default), returns ``[dominant_smiles]`` at the
+    target pH (exact pH window queried first so the dominant species at pH 7.4 is
+    always first, e.g. carboxylate ``-1`` for acids and ammonium ``+1`` for
+    aliphatic amines). When ``max_states > 1``, returns up to ``max_states``
+    unique microstates within ``[ph - pka_range, ph + pka_range]`` plus
+    enumerated tautomers.
+    """
+    base_canon = _canonical_smiles(smiles)
+    if base_canon is None:
+        return [smiles]
+
+    # Query exact pH first so the dominant state at `ph` takes rank 0.
+    narrow = _dimorphite_protonate(
+        base_canon,
+        ph_min=ph,
+        ph_max=ph,
+        precision=0.5,
+        max_variants=max(4, max_states),
+    )
+    candidates: list[str] = list(narrow)
+    if max_states > 1:
+        wide = _dimorphite_protonate(
+            base_canon,
+            ph_min=max(0.0, ph - pka_range),
+            ph_max=min(14.0, ph + pka_range),
+            precision=1.0,
+            max_variants=max(8, max_states * 2),
+        )
+        candidates.extend(wide)
+
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for smi in candidates:
+        fixed = _restore_unactivated_phenoxides(smi, ph)
+        canon = _canonical_smiles(fixed)
+        if canon and canon not in seen:
+            seen.add(canon)
+            ordered.append(canon)
+
+    if not ordered:
+        ordered = [base_canon]
+        seen.add(base_canon)
+
+    if enumerate_tautomers:
+        try:
+            from rdkit.Chem.MolStandardize import rdMolStandardize
+
+            enumerator = rdMolStandardize.TautomerEnumerator()
+            enumerator.SetMaxTautomers(max(8, max_states * 4))
+            enumerator.SetReassignStereo(False)
+            if max_states == 1:
+                mol = Chem.MolFromSmiles(ordered[0])
+                if mol is not None:
+                    canon_taut = enumerator.Canonicalize(mol)
+                    taut_smi = Chem.MolToSmiles(canon_taut, isomericSmiles=True, canonical=True)
+                    # Only replace if the formal charge (set by dimorphite_dl) is preserved.
+                    if Chem.GetFormalCharge(canon_taut) == Chem.GetFormalCharge(mol):
+                        ordered[0] = taut_smi
+            else:
+                expanded: list[str] = list(ordered)
+                for smi in list(ordered):
+                    if len(expanded) >= max_states:
+                        break
+                    mol = Chem.MolFromSmiles(smi)
+                    if mol is None:
+                        continue
+                    orig_charge = Chem.GetFormalCharge(mol)
+                    for taut in enumerator.Enumerate(mol):
+                        if len(expanded) >= max_states:
+                            break
+                        if Chem.GetFormalCharge(taut) != orig_charge:
+                            continue
+                        t_smi = Chem.MolToSmiles(taut, isomericSmiles=True, canonical=True)
+                        if t_smi not in seen:
+                            seen.add(t_smi)
+                            expanded.append(t_smi)
+                ordered = expanded
+        except Exception as exc:
+            logger.debug("Tautomer enumeration skipped: %s", exc)
+
+    return ordered[: max(1, int(max_states))]
+
+
+def _embed_3d_deterministic(mol: Chem.Mol, seed: int = DEFAULT_SEED) -> Optional[Chem.Mol]:
+    """Add hydrogens, embed a deterministic 3D conformer via ETKDGv3, and MMFF-relax."""
+    mol_h = Chem.AddHs(mol)
+    params = AllChem.ETKDGv3()
+    if seed is not None and int(seed) > 0:
+        params.randomSeed = int(seed)
+    result = AllChem.EmbedMolecule(mol_h, params)
+    if result == -1:
+        params_rand = AllChem.ETKDGv3()
+        params_rand.useRandomCoords = True
+        if seed is not None and int(seed) > 0:
+            params_rand.randomSeed = int(seed)
+        result = AllChem.EmbedMolecule(mol_h, params_rand)
+        if result == -1:
+            return None
+    try:
+        AllChem.MMFFOptimizeMolecule(mol_h, maxIters=200)
+    except Exception:
+        pass
+    return mol_h
+
+
+def _mol_to_pdbqt(
+    mol: Chem.Mol,
+    *,
+    hydrate: bool = False,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Convert an RDKit 3D Mol with hydrogens to PDBQT via Meeko (or fallbacks)."""
+    try:
+        from meeko import MoleculePreparation, PDBQTWriterLegacy
+
+        preparator = MoleculePreparation(hydrate=hydrate)
+        mol_setups = preparator.prepare(mol)
+        if mol_setups:
+            pdbqt_string, is_ok, error_msg = PDBQTWriterLegacy.write_string(mol_setups[0])
+            if not is_ok:
+                logger.warning("Meeko warning: %s", error_msg)
+            if pdbqt_string:
+                return pdbqt_string, None
+        logger.warning("Meeko returned no setups")
+    except ImportError:
+        if hydrate:
+            return None, "Meeko is required for hydrated (W-atom) ligand preparation"
+        logger.warning("Meeko not available, using fallback PDBQT generation")
+    except Exception as exc:
+        if hydrate:
+            return None, f"Meeko hydrated ligand preparation failed: {exc}"
+        logger.warning("Meeko preparation failed, using fallback: %s", exc)
+
+    if hydrate:
+        return None, "Meeko returned no hydrated PDBQT setup"
+
+    try:
+        pdbqt_string = _prepare_ligand_openbabel(mol)
+        if pdbqt_string:
+            return pdbqt_string, None
+    except Exception as exc:
+        logger.warning("OpenBabel ligand prep failed: %s", exc)
+
+    pdbqt_string = _generate_simple_pdbqt(mol)
+    if pdbqt_string:
+        return pdbqt_string, None
+    return None, "Failed to generate PDBQT"
+
+
+def prepare_ligand_states(
+    sdf_content: Optional[str] = None,
+    smiles: Optional[str] = None,
+    *,
+    add_hydrogens: bool = True,
+    ph: float = 7.4,
+    ionize: bool = True,
+    enumerate_states: bool = False,
+    max_states: int = 4,
+    seed: int = DEFAULT_SEED,
+    hydrate: bool = False,
+    preserve_pose: bool = False,
+) -> Tuple[list[dict[str, Any]], Optional[str]]:
+    """Prepare one or more protonation/tautomer ligand states as PDBQT + matching SDF.
+
+    When ``preserve_pose=True`` (used by ``local`` / ``score`` modes) or
+    ``ionize=False``, the input structure and its protonation state are kept
+    untouched. When ``ionize=True``, ``dimorphite_dl`` + RDKit
+    ``TautomerEnumerator`` determine the pH-appropriate microspecies; if a
+    supplied SDF already matches the target microstate, its 3D coordinates are
+    preserved without re-embedding.
+    """
+    base_mol: Optional[Chem.Mol] = None
+    has_input_3d = False
+    if sdf_content:
+        base_mol = Chem.MolFromMolBlock(sdf_content, removeHs=False)
+        if base_mol is None:
+            return [], "Failed to parse SDF content"
+        has_input_3d = base_mol.GetNumConformers() > 0
+    elif smiles:
+        base_mol = Chem.MolFromSmiles(smiles)
+        if base_mol is None:
+            return [], f"Failed to parse SMILES: {smiles}"
+    else:
+        return [], "Either sdf_content or smiles must be provided"
+
+    input_smiles = Chem.MolToSmiles(
+        Chem.RemoveHs(base_mol), isomericSmiles=True, canonical=True
+    )
+
+    if ionize and not preserve_pose:
+        n_states = max(1, int(max_states)) if enumerate_states else 1
+        target_smiles = enumerate_ligand_states(
+            input_smiles,
+            ph=ph,
+            enumerate_tautomers=True,
+            max_states=n_states,
+        )
+    else:
+        target_smiles = [input_smiles]
+
+    prepared_states: list[dict[str, Any]] = []
+    last_error: Optional[str] = None
+
+    for idx, state_smi in enumerate(target_smiles):
+        if has_input_3d and state_smi == input_smiles:
+            state_mol = Chem.Mol(base_mol)
+            if add_hydrogens:
+                state_mol = Chem.AddHs(state_mol, addCoords=True)
+        else:
+            parsed = Chem.MolFromSmiles(state_smi)
+            if parsed is None:
+                last_error = f"Failed to parse enumerated state SMILES: {state_smi}"
+                continue
+            state_seed = (
+                smiles_seed(state_smi, base_seed=seed)
+                if (seed is not None and int(seed) > 0)
+                else 0
+            )
+            embedded = _embed_3d_deterministic(parsed, seed=state_seed)
+            if embedded is None:
+                last_error = f"Failed to generate 3D coordinates for state {state_smi}"
+                continue
+            state_mol = embedded
+
+        num_atoms = state_mol.GetNumAtoms()
+        num_rotatable = rdMolDescriptors.CalcNumRotatableBonds(state_mol)
+        formal_charge = int(Chem.GetFormalCharge(state_mol))
+        state_sdf = Chem.MolToMolBlock(state_mol)
+        pdbqt, err = _mol_to_pdbqt(state_mol, hydrate=hydrate)
+        if err or not pdbqt:
+            last_error = err or "Empty PDBQT"
+            continue
+
+        prepared_states.append({
+            "state_index": idx,
+            "smiles": state_smi,
+            "formal_charge": formal_charge,
+            "sdf": state_sdf,
+            "pdbqt": pdbqt,
+            "num_atoms": num_atoms,
+            "num_rotatable_bonds": num_rotatable,
+        })
+
+    if not prepared_states:
+        return [], last_error or "Ligand preparation failed for all microstates"
+    return prepared_states, None
+
+
 def prepare_ligand(
     sdf_content: Optional[str] = None,
     smiles: Optional[str] = None,
     add_hydrogens: bool = True,
     ph: float = 7.4,
+    *,
+    ionize: Optional[bool] = None,
+    hydrate: bool = False,
+    seed: int = DEFAULT_SEED,
 ) -> Tuple[Optional[str], Optional[int], Optional[int], Optional[str]]:
     """Convert SDF/SMILES to PDBQT format for ligand using Meeko.
 
@@ -748,107 +1581,50 @@ def prepare_ligand(
     - Torsion tree generation for flexible bonds
     - Proper AutoDock atom typing
     - Gasteiger partial charges
+    - Optional hydrated docking spherical ``W`` atoms (``hydrate=True``)
 
     Args:
         sdf_content: SDF/MOL format string of the ligand.
         smiles: SMILES string (alternative, will generate 3D coords).
         add_hydrogens: Add hydrogens to the molecule.
-        ph: pH for protonation state.
+        ph: pH for protonation state (applied when ``ionize`` is active).
+        ionize: Enumerate the dominant pH protonation/tautomer state via
+            ``dimorphite_dl`` before PDBQT generation. When ``None`` (default),
+            defaults to ``True`` for SMILES inputs and ``False`` for pre-posed
+            3D SDF inputs so supplied 3D coordinates/protonation are preserved.
+        hydrate: Attach Forli & Olson spherical ``W`` pseudo-atoms via Meeko.
+        seed: Random seed for deterministic ETKDGv3 embedding from SMILES.
 
     Returns:
         Tuple of (pdbqt_string, num_atoms, num_rotatable_bonds, error_message).
         On success: (pdbqt, atom_count, rot_bonds, None)
         On failure: (None, None, None, error_message)
     """
+    effective_ionize = ionize if ionize is not None else (smiles is not None and not sdf_content)
     try:
-        # Get molecule from input
-        mol = None
-
-        if sdf_content:
-            mol = Chem.MolFromMolBlock(sdf_content, removeHs=False)
-            if mol is None:
-                return None, None, None, "Failed to parse SDF content"
-        elif smiles:
-            mol = Chem.MolFromSmiles(smiles)
-            if mol is None:
-                return None, None, None, f"Failed to parse SMILES: {smiles}"
-
-            # Generate 3D coordinates
-            mol = Chem.AddHs(mol)
-            result = AllChem.EmbedMolecule(mol, AllChem.ETKDGv3())
-            if result == -1:
-                # Try with random coords
-                result = AllChem.EmbedMolecule(mol, randomSeed=42)
-                if result == -1:
-                    return None, None, None, "Failed to generate 3D coordinates"
-
-            # Optimize geometry
-            try:
-                AllChem.MMFFOptimizeMolecule(mol, maxIters=200)
-            except Exception:
-                pass  # Continue with unoptimized geometry
-        else:
-            return None, None, None, "Either sdf_content or smiles must be provided"
-
-        # Add hydrogens if requested and not already present
-        if add_hydrogens:
-            mol = Chem.AddHs(mol, addCoords=True)
-
-        # Calculate properties
-        num_atoms = mol.GetNumAtoms()
-        num_rotatable = rdMolDescriptors.CalcNumRotatableBonds(mol)
-
-        # Try Meeko first (preferred method)
-        try:
-            from meeko import MoleculePreparation, PDBQTWriterLegacy
-
-            preparator = MoleculePreparation()
-            mol_setups = preparator.prepare(mol)
-
-            # Get first setup (usually there's only one)
-            if mol_setups:
-                pdbqt_string, is_ok, error_msg = PDBQTWriterLegacy.write_string(
-                    mol_setups[0]
-                )
-
-                if not is_ok:
-                    logger.warning(f"Meeko warning: {error_msg}")
-
-                if pdbqt_string:
-                    logger.info(
-                        f"Prepared ligand with Meeko: {num_atoms} atoms, {num_rotatable} rotatable bonds"
-                    )
-                    return pdbqt_string, num_atoms, num_rotatable, None
-
-            logger.warning("Meeko returned no setups, using fallback")
-
-        except ImportError:
-            logger.warning("Meeko not available, using fallback PDBQT generation")
-        except Exception as e:
-            logger.warning(f"Meeko preparation failed, using fallback: {e}")
-
-        # Try OpenBabel as secondary option
-        try:
-            pdbqt_string = _prepare_ligand_openbabel(mol)
-            if pdbqt_string:
-                logger.info(
-                    f"Prepared ligand with OpenBabel: {num_atoms} atoms, {num_rotatable} rotatable bonds"
-                )
-                return pdbqt_string, num_atoms, num_rotatable, None
-        except Exception as e:
-            logger.warning(f"OpenBabel ligand prep failed: {e}")
-
-        # Last resort: simple PDBQT generation
-        pdbqt_string = _generate_simple_pdbqt(mol)
-
-        if pdbqt_string:
-            logger.info(
-                f"Prepared ligand with fallback: {num_atoms} atoms, {num_rotatable} rotatable bonds"
-            )
-            return pdbqt_string, num_atoms, num_rotatable, None
-        else:
-            return None, None, None, "Failed to generate PDBQT"
-
+        states, error = prepare_ligand_states(
+            sdf_content=sdf_content,
+            smiles=smiles,
+            add_hydrogens=add_hydrogens,
+            ph=ph,
+            ionize=effective_ionize,
+            enumerate_states=False,
+            max_states=1,
+            seed=seed,
+            hydrate=hydrate,
+            preserve_pose=not effective_ionize,
+        )
+        if error or not states:
+            return None, None, None, error or "Ligand preparation failed"
+        first = states[0]
+        logger.info(
+            "Prepared ligand: %d atoms, %d rotatable bonds (charge=%+d, hydrate=%s)",
+            first["num_atoms"],
+            first["num_rotatable_bonds"],
+            first["formal_charge"],
+            hydrate,
+        )
+        return first["pdbqt"], first["num_atoms"], first["num_rotatable_bonds"], None
     except Exception as e:
         logger.exception("Failed to prepare ligand")
         return None, None, None, f"Ligand preparation failed: {str(e)}"
@@ -876,7 +1652,7 @@ def count_rotatable_bonds(sdf_content: str) -> int:
     return rdMolDescriptors.CalcNumRotatableBonds(mol)
 
 
-def prepare_ligand_rigid(mol) -> Tuple[Optional[str], Optional[str]]:
+def prepare_ligand_rigid(mol, *, hydrate: bool = False) -> Tuple[Optional[str], Optional[str]]:
     """Prepare a rigid PDBQT for a single-conformer RDKit molecule.
 
     Uses Meeko (preferred) or OpenBabel for proper AutoDock atom typing
@@ -885,6 +1661,7 @@ def prepare_ligand_rigid(mol) -> Tuple[Optional[str], Optional[str]]:
 
     Args:
         mol: RDKit Mol with 3D coordinates and explicit hydrogens.
+        hydrate: Attach Meeko spherical ``W`` water pseudo-atoms.
 
     Returns:
         Tuple of (pdbqt_string, error_message).
@@ -900,7 +1677,7 @@ def prepare_ligand_rigid(mol) -> Tuple[Optional[str], Optional[str]]:
         try:
             from meeko import MoleculePreparation, PDBQTWriterLegacy
 
-            preparator = MoleculePreparation()
+            preparator = MoleculePreparation(hydrate=hydrate)
             mol_setups = preparator.prepare(mol)
             if mol_setups:
                 pdbqt_str, is_ok, err = PDBQTWriterLegacy.write_string(mol_setups[0])
@@ -908,11 +1685,15 @@ def prepare_ligand_rigid(mol) -> Tuple[Optional[str], Optional[str]]:
                     flexible_pdbqt = pdbqt_str
                     logger.debug("Rigid prep: atom types via Meeko")
         except ImportError:
+            if hydrate:
+                return None, "Meeko is required for hydrated ligand preparation"
             logger.debug("Rigid prep: Meeko unavailable, trying OpenBabel")
         except Exception as exc:
+            if hydrate:
+                return None, f"Meeko hydrated rigid prep failed: {exc}"
             logger.debug(f"Rigid prep: Meeko failed ({exc}), trying OpenBabel")
 
-        if flexible_pdbqt is None:
+        if flexible_pdbqt is None and not hydrate:
             try:
                 flexible_pdbqt = _prepare_ligand_openbabel(mol)
                 if flexible_pdbqt:
@@ -935,16 +1716,22 @@ def prepare_ligand_rigid(mol) -> Tuple[Optional[str], Optional[str]]:
 def _flatten_pdbqt_to_rigid(pdbqt: str) -> Optional[str]:
     """Flatten a flexible PDBQT into a rigid one (zero active torsions).
 
-    Strips BRANCH/ENDBRANCH/ROOT/ENDROOT keywords, keeps only
-    ATOM/HETATM lines, and wraps them in a single ROOT block with
-    ``TORSDOF 0``.
+    Preserves Meeko ``REMARK SMILES`` / ``SMILES IDX`` / ``H PARENT`` lines so
+    ``poses.pose_to_sdf`` can reconstruct exact chemistry, strips
+    BRANCH/ENDBRANCH/ROOT/ENDROOT keywords, keeps ATOM/HETATM lines, and wraps
+    them in a single ROOT block with ``TORSDOF 0``.
     """
+    remark_lines = [
+        line
+        for line in pdbqt.split("\n")
+        if line.startswith(("REMARK SMILES", "REMARK H PARENT"))
+    ]
     atom_lines = [
         line for line in pdbqt.split("\n") if line.startswith(("ATOM", "HETATM"))
     ]
     if not atom_lines:
         return None
-    return "\n".join(["ROOT"] + atom_lines + ["ENDROOT", "TORSDOF 0"])
+    return "\n".join(remark_lines + ["ROOT"] + atom_lines + ["ENDROOT", "TORSDOF 0"])
 
 
 def _prepare_ligand_openbabel(mol) -> Optional[str]:

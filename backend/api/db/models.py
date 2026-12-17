@@ -21,6 +21,7 @@ from datetime import datetime
 from typing import Any, Optional
 
 from sqlalchemy import (
+    BigInteger,
     DateTime,
     Enum,
     ForeignKey,
@@ -54,6 +55,10 @@ class Base(DeclarativeBase):
     Declared here rather than on the three affected models so a model added
     later cannot reintroduce it. It costs nothing for models without
     server-generated columns: with nothing to fetch, no RETURNING is emitted.
+
+    Every concrete subclass must also declare ``__ephemeral__: bool`` explicitly
+    (enforced by ``test_db_reset.py``) so ``reset_ephemeral()`` can never silently
+    leave a new session-scoped table behind across redeploys.
     """
 
     __mapper_args__ = {"eager_defaults": True}
@@ -71,6 +76,8 @@ class JobStatus(enum.Enum):
     QUEUED_UPSTREAM = "queued_upstream"
     COMPLETED = "completed"
     FAILED = "failed"
+    # Stopped at the user's (or agent's) request; terminal, like COMPLETED/FAILED.
+    CANCELLED = "cancelled"
 
 
 class Job(Base):
@@ -91,8 +98,17 @@ class Job(Base):
             queued upstream (e.g. an NVCF 202 response). Optional.
         poll_after: Earliest time it is worth checking the upstream job again,
             when known. Optional; not yet consumed by a poller (P0 scope).
+        job_type: Kind of background job (e.g. "MDeq"). Null for inline jobs.
+        progress: Latest progress the upstream service reported for a
+            background job, as JSON. Null for inline jobs.
+        claimed_by / claimed_until: The reconciler lease on a background job.
+        idempotency_key: Hash that lets a retried identical call join this job.
+        notified_at: When the agent was told this background job finished.
+        depends_on_job_id: A background job this one waits for (PENDING until
+            it completes), e.g. an MDsm queued behind its MDeq.
     """
     __tablename__ = "jobs"
+    __ephemeral__ = True
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -128,6 +144,21 @@ class Job(Base):
     poll_after: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True,
     )
+    # Background jobs (BackgroundTool, e.g. MDeq): what kind of job, and the
+    # latest progress the upstream service reported. Both null for jobs that
+    # ran inline.
+    job_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    progress: Mapped[Optional[dict[str, Any]]] = mapped_column(JSONB, nullable=True)
+    # Which reconciler (one per API process) holds this job, and until when;
+    # a lease, so a crashed replica's jobs are picked up by another.
+    claimed_by: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    claimed_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Hash of tool, arguments and session: a retried identical call joins the
+    # running job instead of starting another.
+    idempotency_key: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    # When the agent was told this background job finished (completion note).
+    notified_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    depends_on_job_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
 
     def to_dict(self) -> dict[str, Any]:
         """Convert job to dictionary for JSON serialization."""
@@ -144,6 +175,13 @@ class Job(Base):
             "request_id": self.request_id,
             "upstream_job_id": self.upstream_job_id,
             "poll_after": self.poll_after.isoformat() if self.poll_after else None,
+            "job_type": self.job_type,
+            "progress": self.progress,
+            "claimed_by": self.claimed_by,
+            "claimed_until": self.claimed_until.isoformat() if self.claimed_until else None,
+            "idempotency_key": self.idempotency_key,
+            "notified_at": self.notified_at.isoformat() if self.notified_at else None,
+            "depends_on_job_id": str(self.depends_on_job_id) if self.depends_on_job_id else None,
         }
 
 
@@ -156,7 +194,9 @@ class DataArtifact(Base):
     Attributes:
         id: Unique reference identifier (e.g., "sdf_abc123", "pdb_xyz789").
         data_type: Type of data stored (e.g., "sdf", "pdb", "mol2").
-        content: Binary content of the artifact.
+        content: Binary content of the artifact, or null when it is in a blob store.
+        storage_uri: Location of the bytes in a blob store, or null (ADR 0002).
+        size_bytes: Length of the content, wherever it lives.
         description: Short LLM-generated description of the artifact.
         metadata_json: Optional JSON metadata about the artifact.
         created_at: Timestamp when artifact was created.
@@ -173,6 +213,7 @@ class DataArtifact(Base):
             checks passed) for the artifact. Optional.
     """
     __tablename__ = "data_artifacts"
+    __ephemeral__ = True
 
     id: Mapped[str] = mapped_column(
         String(64),
@@ -183,9 +224,21 @@ class DataArtifact(Base):
         nullable=False,
         index=True,
     )
-    content: Mapped[bytes] = mapped_column(
+    # Null when the bytes live in a blob store (storage_uri is then set).
+    content: Mapped[Optional[bytes]] = mapped_column(
         LargeBinary,
-        nullable=False,
+        nullable=True,
+    )
+    # Where the bytes are when not in `content`, e.g. s3://bucket/sessions/...
+    # (ADR 0002). Holding it grants nothing; access goes through the row.
+    storage_uri: Mapped[Optional[str]] = mapped_column(
+        String(512),
+        nullable=True,
+    )
+    # Byte length, wherever the bytes live, so listings and quotas never read them.
+    size_bytes: Mapped[Optional[int]] = mapped_column(
+        BigInteger,
+        nullable=True,
     )
     description: Mapped[Optional[str]] = mapped_column(
         String(256),
@@ -265,6 +318,7 @@ class Conversation(Base):
     """
 
     __tablename__ = "conversations"
+    __ephemeral__ = True
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -311,6 +365,7 @@ class Turn(Base):
     """
 
     __tablename__ = "turns"
+    __ephemeral__ = True
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -363,6 +418,7 @@ class Message(Base):
     """
 
     __tablename__ = "messages"
+    __ephemeral__ = True
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -405,6 +461,131 @@ class Message(Base):
         }
 
 
+class ConversationCompaction(Base):
+    """A model-written summary standing in for a conversation's earliest turns.
+
+    The record keeps every message; this is what the *context* shows instead
+    of turns ``1..through_turn_seq`` once they no longer fit. Each compaction
+    is anchored on the one before it -- its summary folds the previous summary
+    together with the turns since -- so only the newest row is ever read, and
+    it stays the same until the next compaction, which is what keeps the
+    prompt prefix cacheable across turns.
+
+    The measurements are not entrusted to it: they stay verbatim in the
+    findings ledger, which is never compacted.
+
+    Attributes:
+        id: Compaction identifier.
+        conversation_id: Conversation whose turns were folded.
+        through_turn_seq: Last turn the summary covers, inclusive.
+        content: The summary, rendered as the model will see it.
+        model_id: Model that wrote it.
+        estimated_tokens: What the summary costs in the prompt.
+        created_at: When it was written.
+    """
+
+    __tablename__ = "conversation_compactions"
+    __ephemeral__ = True
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        primary_key=True,
+        default=uuid.uuid4,
+    )
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    through_turn_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    model_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    estimated_tokens: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert compaction to dictionary for JSON serialization."""
+        return {
+            "id": str(self.id),
+            "conversation_id": str(self.conversation_id),
+            "through_turn_seq": self.through_turn_seq,
+            "content": self.content,
+            "model_id": self.model_id,
+            "estimated_tokens": self.estimated_tokens,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class ConversationSummaryNode(Base):
+    """One node in a conversation's Lossless Context Management (LCM) Summary DAG.
+
+    Replaces destructive single-blob summary overwrites with immutable,
+    append-only ``leaf`` nodes (``depth=0``) covering contiguous turn ranges
+    ``min_turn_seq..max_turn_seq``. Only when ``>= 4`` contiguous sibling nodes
+    accumulate at the same depth (and summary budget requires it) are they
+    condensed into a ``condensed`` parent node (``depth + 1``) that sets
+    ``superseded_by_id`` on its children while keeping the child nodes intact
+    for ``search_session_history(expand_id="sum_...")`` inspection.
+    """
+
+    __tablename__ = "conversation_summary_nodes"
+    __ephemeral__ = True
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    kind: Mapped[str] = mapped_column(String(16), nullable=False, default="leaf")
+    depth: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    min_turn_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    max_turn_seq: Mapped[int] = mapped_column(Integer, nullable=False)
+    child_ids: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    # Indexed logical parent pointer (like Job.depends_on_job_id, no self-FK
+    # constraint so ephemeral table drop ordering and SQLite imports stay cycle-free).
+    superseded_by_id: Mapped[Optional[str]] = mapped_column(
+        String(32), nullable=True, index=True
+    )
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    token_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    artifact_refs: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    model_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    summary_source: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="llm"
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        """Convert summary DAG node to dictionary for JSON serialization."""
+        return {
+            "id": self.id,
+            "conversation_id": str(self.conversation_id),
+            "kind": self.kind,
+            "depth": self.depth,
+            "min_turn_seq": self.min_turn_seq,
+            "max_turn_seq": self.max_turn_seq,
+            "child_ids": list(self.child_ids or []),
+            "superseded_by_id": self.superseded_by_id,
+            "content": self.content,
+            "token_count": self.token_count,
+            "artifact_refs": list(self.artifact_refs or []),
+            "model_id": self.model_id,
+            "summary_source": self.summary_source,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+
 class Finding(Base):
     """One thing the agent learned by running a tool.
 
@@ -438,6 +619,7 @@ class Finding(Base):
     """
 
     __tablename__ = "findings"
+    __ephemeral__ = True
 
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
@@ -523,6 +705,7 @@ class Candidate(Base):
     """
 
     __tablename__ = "candidates"
+    __ephemeral__ = True
     __table_args__ = (
         UniqueConstraint("session_id", "smiles", name="uq_candidates_session_smiles"),
     )
@@ -592,6 +775,7 @@ class TrainingQuery(Base):
         is_active: Whether the query is active for collection.
     """
     __tablename__ = "training_queries"
+    __ephemeral__ = False
     
     id: Mapped[str] = mapped_column(
         String(64),

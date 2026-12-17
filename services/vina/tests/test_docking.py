@@ -111,6 +111,103 @@ class TestReceptorPreparation:
         atom_lines = [l for l in pdbqt.split('\n') if l.startswith('ATOM')]
         assert len(atom_lines) > 0, "PDBQT should contain ATOM records"
 
+    def test_prepare_receptor_is_deterministic_and_avoids_overprotonated_arg_and_lys(self):
+        """Regression test for OpenBabel 3.1 CorrectForPH() over-protonation bug.
+
+        On PDBs with explicit hydrogens or formal charges (e.g. ARG NH2 N1+),
+        unpatched OpenBabel CorrectForPH() leaves sp2 ARG NH1/NH2 with impH=3
+        (placing a random-vector 3rd H that can clash with ARG CZ and cause Vina
+        to occlude all three CZ-N bonds and mistype CZ as C_H) and can leave
+        protonated LYS NZ with impH=4 (pentavalent -NH4+).
+        """
+        from pathlib import Path
+        import numpy as np
+        from app.preparation import prepare_receptor
+
+        pocket_pdb = (Path(__file__).parent / "data" / "pocket.pdb").read_text()
+        pocket_no_h = "\n".join(
+            l
+            for l in pocket_pdb.splitlines()
+            if not (
+                l.startswith(("ATOM", "HETATM"))
+                and (l[76:78].strip() == "H" or l[12:16].strip().startswith("H"))
+            )
+        ) + "\n"
+        pocket_no_q = "\n".join(
+            (l[:78] + "  ")
+            if (l.startswith(("ATOM", "HETATM")) and len(l) >= 80 and l[78:80].strip())
+            else l
+            for l in pocket_pdb.splitlines()
+        ) + "\n"
+
+        for variant_name, pdb_text in (
+            ("protonated+charges", pocket_pdb),
+            ("heavy-only+charges", pocket_no_h),
+            ("protonated-no-charges", pocket_no_q),
+        ):
+            pdbqt_a, n_a, err_a = prepare_receptor(pdb_content=pdb_text)
+            pdbqt_b, n_b, err_b = prepare_receptor(pdb_content=pdb_text)
+            assert err_a is None and err_b is None
+            assert pdbqt_a == pdbqt_b, f"Non-deterministic PDBQT for {variant_name}"
+            assert n_a == n_b
+
+            # Parse atoms and verify ARG NH1/NH2, ARG CZ, and LYS NZ geometry/types.
+            hd_coords = []
+            arg_nh = []
+            arg_cz = []
+            lys_nz = []
+            for line in pdbqt_a.splitlines():
+                if not line.startswith(("ATOM", "HETATM")):
+                    continue
+                name = line[12:16].strip()
+                res = line[17:20].strip()
+                ad_type = line[77:].strip()
+                xyz = np.array(
+                    [float(line[30:38]), float(line[38:46]), float(line[46:54])]
+                )
+                if ad_type == "HD":
+                    hd_coords.append(xyz)
+                elif res == "ARG" and name in ("NH1", "NH2"):
+                    arg_nh.append((name, ad_type, xyz))
+                elif res == "ARG" and name == "CZ":
+                    arg_cz.append(xyz)
+                elif res == "LYS" and name == "NZ":
+                    lys_nz.append(xyz)
+
+            hd_arr = np.array(hd_coords)
+            assert arg_nh and arg_cz and lys_nz
+
+            for name, ad_type, xyz in arg_nh:
+                dists = np.linalg.norm(hd_arr - xyz, axis=1)
+                n_bonded_h = int(np.sum(dists < 1.2))
+                assert n_bonded_h == 2, (
+                    f"{variant_name}: ARG {name} has {n_bonded_h} H (expected 2)"
+                )
+                assert ad_type == "N", (
+                    f"{variant_name}: ARG {name} typed as {ad_type!r} (expected 'N')"
+                )
+
+            for xyz in arg_cz:
+                min_h_dist = float(np.min(np.linalg.norm(hd_arr - xyz, axis=1)))
+                assert min_h_dist > 1.5, (
+                    f"{variant_name}: HD hydrogen clashes with ARG CZ at {min_h_dist:.3f} A"
+                )
+
+            for xyz in lys_nz:
+                dists = np.linalg.norm(hd_arr - xyz, axis=1)
+                n_bonded_h = int(np.sum(dists < 1.2))
+                assert n_bonded_h == 3, (
+                    f"{variant_name}: LYS NZ has {n_bonded_h} H (expected 3)"
+                )
+
+        # Acidic pH still protonates histidine rings deterministically.
+        pdbqt_74, n_74, err_74 = prepare_receptor(pdb_content=pocket_pdb, ph=7.4)
+        pdbqt_55_a, n_55_a, err_55_a = prepare_receptor(pdb_content=pocket_pdb, ph=5.5)
+        pdbqt_55_b, n_55_b, err_55_b = prepare_receptor(pdb_content=pocket_pdb, ph=5.5)
+        assert err_74 is None and err_55_a is None and err_55_b is None
+        assert pdbqt_55_a == pdbqt_55_b
+        assert n_55_a > n_74, "Acidic pH 5.5 should protonate additional HIS sites"
+
 
 class TestLigandPreparation:
     """Test ligand preparation (SDF/SMILES → PDBQT)."""

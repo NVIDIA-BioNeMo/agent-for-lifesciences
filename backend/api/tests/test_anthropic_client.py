@@ -36,7 +36,7 @@ from api.llm.anthropic_client import (
     to_anthropic_messages,
     to_anthropic_tools,
 )
-from api.llm.client import LLMClient, create_client
+from api.llm.client import LLMClient, StreamError, create_client
 from api.llm.config import PROVIDER_ANTHROPIC, ModelConfig, get_model_config
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 
@@ -303,15 +303,25 @@ class TestStreaming:
         assert blocks[0]["signature"] == "sig"
         assert blocks[3]["input"] == {"name": "aspirin"}
 
-    def test_in_stream_error_is_raised_and_retryable(self):
+    @pytest.mark.parametrize(
+        "error_type, retry_code",
+        [
+            ("overloaded_error", 529),
+            ("rate_limit_error", 429),
+            ("api_error", 500),
+            ("invalid_request_error", None),
+        ],
+    )
+    def test_in_stream_error_is_raised_and_classified(self, error_type, retry_code):
         def events():
             yield {"type": "message_start", "message": {"usage": {}}}
-            yield {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}
+            yield {"type": "error", "error": {"type": error_type, "message": "Boom"}}
 
         response = AnthropicStreamingResponse(events())
-        with pytest.raises(anthropic.APIError) as exc_info:
+        with pytest.raises(StreamError) as exc_info:
             list(response)
-        assert _retryable_code(exc_info.value) == 529
+        assert exc_info.value.status_code == retry_code
+        assert _retryable_code(exc_info.value) == retry_code
 
 
 class FakeMessages:
@@ -336,11 +346,50 @@ class TestClient:
             [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}], tools=[SCHEMA]
         )
         assert "temperature" not in request
-        assert request["system"] == "sys"
+        assert request["system"] == [
+            {"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}
+        ]
         assert request["tool_choice"] == {"type": "auto"}
         assert request["thinking"] == {"type": "adaptive", "display": "summarized"}
         assert request["max_tokens"] == 32000
         assert "output_config" not in request
+
+    def test_the_history_breakpoint_sits_just_before_the_envelope(self):
+        """Everything but the envelope is a prefix the next call repeats."""
+        client = AnthropicLLMClient(claude_config(), sdk_client=FakeSDK([]))
+        request = client.build_request(
+            [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "dock it"},
+                {"role": "assistant", "content": "", "tool_calls": [tool_call("t1", "get_molecule", {"name": "x"})]},
+                {"role": "tool", "content": "result", "tool_call_id": "t1", "name": "get_molecule"},
+                {"role": "user", "content": "[VIEWER STATE: Empty]\n[STORAGE STATE: Empty]"},
+            ],
+            tools=[SCHEMA],
+        )
+
+        last = request["messages"][-1]["content"]
+        assert last[0]["type"] == "tool_result" and last[0]["cache_control"] == {"type": "ephemeral"}
+        assert last[1]["text"].startswith("[VIEWER STATE") and "cache_control" not in last[1]
+        marked = sum(
+            "cache_control" in block
+            for message in request["messages"]
+            for block in message["content"]
+        )
+        total = marked + 1 + sum("cache_control" in t for t in request["tools"])
+        assert total <= 4, "Anthropic accepts at most four breakpoints"
+
+    def test_the_history_breakpoint_never_lands_on_a_thinking_block(self):
+        from api.llm.anthropic_client import mark_history_breakpoint
+
+        messages = [
+            {"role": "user", "content": [{"type": "text", "text": "q"}]},
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "t", "signature": "s"}]},
+        ]
+
+        assert mark_history_breakpoint(messages)
+        assert "cache_control" not in messages[1]["content"][0]
+        assert messages[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
 
     def test_budgeted_thinking_and_effort(self):
         config = claude_config(thinking_mode="enabled", thinking_budget_tokens=8192, effort="high")

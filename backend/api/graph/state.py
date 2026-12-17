@@ -20,12 +20,13 @@ from Redis/PostgreSQL is handled by a dedicated graph node, not inline.
 """
 
 import logging
+from datetime import datetime, timezone
 from operator import add as add_op
 from typing import Annotated, Any, Optional
 
 from langchain_core.messages import BaseMessage
 from langgraph.graph.message import add_messages
-from typing_extensions import TypedDict
+from typing_extensions import NotRequired, TypedDict
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +52,14 @@ class AevomState(TypedDict):
             consistent with the ledger it came from.
         nim_notices: NIMs registered for the session but not yet confirmed,
             whose tools are therefore withheld; for the [NIM STATE] line.
+        job_notices: Background jobs that finished since the agent last heard,
+            for the [JOBS FINISHED] line. Kept for the rest of the turn once
+            loaded, since loading marks them told.
+        compaction: The summaries standing in for folded context:
+            ``content`` and ``through_turn_seq`` for earlier turns (loaded
+            from the record, and replaced when a compaction runs), and
+            ``turn`` for the oldest exchanges of the turn in progress. Plain
+            replacement, no reducer: each compaction supersedes the last.
 
     Services (storage, DB session factory) deliberately do not live here.
     They are not state -- they never change during a run and cannot be
@@ -68,6 +77,8 @@ class AevomState(TypedDict):
     candidates: list[dict]
     exclusions: list[dict]
     nim_notices: list[dict]
+    job_notices: list[dict]
+    compaction: dict
     request_id: str
     session_id: str
     # Token usage accumulators (summed across iterations via add_op reducer)
@@ -75,6 +86,10 @@ class AevomState(TypedDict):
     total_episode_output_tokens: Annotated[int, add_op]
     # Iteration counter — incremented by agent_node, checked by _should_continue
     iteration_count: Annotated[int, add_op]
+    # Capability-pack tools unlocked for this session (populated on refresh)
+    active_tools: NotRequired[list[str]]
+    # Provider prompt_tokens calibration anchor from latest LLM completion
+    usage_anchor: NotRequired[dict[str, int]]
 
 
 async def refresh_state_from_backends(
@@ -173,6 +188,7 @@ async def refresh_state_from_backends(
         "selections": selections_list,
         "tool_budgets": await _load_tool_budgets(session_id),
         "nim_notices": await _load_nim_notices(session_id),
+        "job_notices": await _load_job_notices(session_id, config, state.get("job_notices") or []),
     }
 
     # Re-read the ledger rather than accumulating it in state, because tools
@@ -186,6 +202,23 @@ async def refresh_state_from_backends(
     if candidates is not None:
         update["candidates"] = candidates
         update["exclusions"] = derive_exclusions(candidates)
+
+    # Refresh & persist session-sticky capability pack tools
+    try:
+        from api.skills.session_store import get_skill_session_store
+        from api.tools.packs import infer_tools_from_state
+
+        skill_store = get_skill_session_store()
+        stored_active = await skill_store.get_activated_tools(session_id)
+        merged_state = {**state, **update}
+        inferred = infer_tools_from_state(merged_state)
+        all_active = stored_active | inferred
+        if inferred - stored_active:
+            await skill_store.activate_tools_for_session(session_id, all_active)
+        update["active_tools"] = sorted(all_active)
+    except Exception:
+        logger.debug("Could not refresh active capability packs", exc_info=True)
+
     return update
 
 
@@ -232,6 +265,51 @@ async def _load_nim_notices(session_id: str) -> list[dict]:
         logger.warning("Could not read NIM registrations", exc_info=True)
         return []
     return notices
+
+
+async def _load_job_notices(session_id: str, config: Optional[dict], already: list[dict]) -> list[dict]:
+    """Add background jobs that finished since the agent was last told.
+
+    Loading marks them told (``notified_at``), so each finish is announced on
+    one turn only; ``already`` carries this turn's notes across its later
+    refreshes. Unreadable state is "nothing new" rather than a failed turn.
+    """
+    session_factory = (config or {}).get("configurable", {}).get("db_session_factory")
+    if session_factory is None:
+        return already
+    from api.jobs.store import SqlJobStore
+
+    try:
+        return already + await take_job_notices(SqlJobStore(session_factory), session_id)
+    except Exception:
+        logger.warning("Could not read finished background jobs", exc_info=True)
+        return already
+
+
+async def take_job_notices(store, session_id: str) -> list[dict]:
+    """Notes for the session's finished, untold jobs, marking them told."""
+    finished = await store.list_unnotified(session_id)
+    now = datetime.now(timezone.utc)
+    for job in finished:
+        await store.update(job["id"], notified_at=now)
+    return [job_notice(job) for job in finished]
+
+
+def job_notice(job: dict) -> dict:
+    """The few fields of a finished job the prompt line needs."""
+    result = job.get("result") or {}
+    notice: dict[str, Any] = {
+        "id": job["id"],
+        "job_type": job.get("job_type") or job.get("tool_name"),
+        "status": job["status"],
+        "error": job.get("error"),
+        "trajectory_ref": result.get("trajectory_ref"),
+    }
+    if result.get("poses_ref"):
+        notice["poses_ref"] = result["poses_ref"]
+    if result.get("scores_ref"):
+        notice["scores_ref"] = result["scores_ref"]
+    return notice
 
 
 async def _load_tool_budgets(session_id: str) -> list[dict]:

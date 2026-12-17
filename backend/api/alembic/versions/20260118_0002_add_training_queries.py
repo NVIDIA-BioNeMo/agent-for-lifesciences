@@ -28,6 +28,8 @@ from typing import Sequence, Union
 from alembic import op
 import sqlalchemy as sa
 
+from api.alembic.helpers import column_exists, index_exists, table_exists
+
 # revision identifiers, used by Alembic.
 revision: str = '0002'
 down_revision: Union[str, None] = '0001'
@@ -37,33 +39,31 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     """Create training_queries table."""
-    op.create_table(
-        'training_queries',
-        sa.Column('id', sa.String(length=64), nullable=False),
-        sa.Column('query_text', sa.Text(), nullable=False),
-        sa.Column('expected_tool', sa.String(length=256), nullable=True),
-        sa.Column('category', sa.String(length=64), nullable=True),
-        sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
-        sa.Column('is_active', sa.Boolean(), nullable=False, default=True),
-        sa.PrimaryKeyConstraint('id')
-    )
-    op.create_index(
-        op.f('ix_training_queries_category'),
-        'training_queries',
-        ['category'],
-        unique=False
-    )
-    
+    if not table_exists('training_queries'):
+        op.create_table(
+            'training_queries',
+            sa.Column('id', sa.String(length=64), nullable=False),
+            sa.Column('query_text', sa.Text(), nullable=False),
+            sa.Column('expected_tool', sa.String(length=256), nullable=True),
+            sa.Column('category', sa.String(length=64), nullable=True),
+            sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+            sa.Column('is_active', sa.Boolean(), nullable=False, server_default=sa.true(), default=True),
+            sa.PrimaryKeyConstraint('id'),
+        )
+    if not index_exists('training_queries', 'ix_training_queries_category'):
+        op.create_index(
+            op.f('ix_training_queries_category'),
+            'training_queries',
+            ['category'],
+            unique=False,
+        )
+
     # Add description column to data_artifacts if not exists
-    # (this was added to the model but may not have been in the original migration)
-    try:
+    if table_exists('data_artifacts') and not column_exists('data_artifacts', 'description'):
         op.add_column(
             'data_artifacts',
-            sa.Column('description', sa.String(length=256), nullable=True)
+            sa.Column('description', sa.String(length=256), nullable=True),
         )
-    except Exception:
-        # Column may already exist
-        pass
 
 
 def downgrade() -> None:

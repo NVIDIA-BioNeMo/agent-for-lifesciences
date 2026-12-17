@@ -38,6 +38,7 @@ import pytest
 
 from api.storage import DataStorageService, InMemoryDataArtifactRepository
 from api.tools.base import ContentType
+from api.tools import budget
 from api.tools.boltz2 import Boltz2Tool
 
 SEQUENCE = "MKTVRQERLKSIVRILERSKEPVSGAQLAEELSVSRQVIVQDIAYLRSLGYNIVATPRGYVLAGG"
@@ -1215,6 +1216,151 @@ class TestPocketStrength:
         assert set(bond) == {"constraint_type", "atoms"}
 
 
+def with_affinity(value: float = -1.0) -> dict:
+    return {
+        **one_structure(),
+        "affinities": {"L1": {"affinity_pred_value": [value], "affinity_probability_binary": [0.8]}},
+    }
+
+
+AFFINITY_LIGAND = [{"smiles": ASPIRIN, "id": "L1", "predict_affinity": True}]
+
+
+@pytest.mark.asyncio
+class TestPocketForAffinity:
+    """Where the affinity was predicted decides what it can be compared with.
+
+    Replaying 65 benchmark submissions on the hosted service, the agent's
+    readings sat +0.49 log units off a grader that pins the task's pocket
+    (forced, 6 A). Pinning the same pocket moved them -0.31 +/- 0.05; the
+    agent had sent no pocket in 34 of the 65 calls and its own residues in 12.
+    """
+
+    async def test_the_shorthand_becomes_a_forced_pocket_on_the_affinity_ligand(self, tool, patch_httpx):
+        handler = json_response(with_affinity())
+        patch_httpx(handler)
+
+        await tool.execute({"sequence": SEQUENCE, "ligands": AFFINITY_LIGAND, "pocket": "A:3, A:4,A:10"})
+
+        assert sent_body(handler)["constraints"] == [
+            {
+                "constraint_type": "pocket",
+                "binder": "L1",
+                "contacts": [
+                    {"id": "A", "residue_index": 3},
+                    {"id": "A", "residue_index": 4},
+                    {"id": "A", "residue_index": 10},
+                ],
+                "max_distance": 6.0,
+                "force": True,
+            }
+        ]
+
+    async def test_the_shorthand_finds_the_only_ligand_without_an_id(self, tool, patch_httpx):
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+
+        await tool.execute({"sequence": SEQUENCE, "ligands": [{"smiles": ASPIRIN}], "pocket": ["A:3", "A5"]})
+
+        pocket = sent_body(handler)["constraints"][0]
+        assert pocket["binder"] == "L1"
+        assert [c["residue_index"] for c in pocket["contacts"]] == [3, 5]
+
+    async def test_shorthand_and_a_pocket_constraint_on_one_ligand_is_refused(self, tool, patch_httpx):
+        handler = json_response(with_affinity())
+        patch_httpx(handler)
+
+        result = await tool.execute(
+            {
+                "sequence": SEQUENCE,
+                "ligands": AFFINITY_LIGAND,
+                "pocket": "A:3",
+                "constraints": [{"constraint_type": "pocket", "binder": "L1", "contacts": ["A:4"]}],
+            }
+        )
+
+        assert result.content_type == ContentType.ERROR
+        assert "both" in result.data
+        assert handler.request is None
+
+    async def test_the_shorthand_needs_a_ligand_to_steer(self, tool, patch_httpx):
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+
+        result = await tool.execute({"sequence": SEQUENCE, "pocket": "A:3"})
+
+        assert result.content_type == ContentType.ERROR
+        assert handler.request is None
+
+    async def test_a_pocket_on_the_affinity_ligand_defaults_to_forced_at_6(self, tool, patch_httpx):
+        handler = json_response(with_affinity())
+        patch_httpx(handler)
+
+        await tool.execute(
+            {
+                "sequence": SEQUENCE,
+                "ligands": AFFINITY_LIGAND,
+                "constraints": [{"constraint_type": "pocket", "binder": "L1", "contacts": ["A:3"]}],
+            }
+        )
+
+        pocket = sent_body(handler)["constraints"][0]
+        assert pocket["force"] is True
+        assert pocket["max_distance"] == 6.0
+
+    async def test_an_explicit_hint_is_kept_and_flagged(self, tool, patch_httpx, storage):
+        handler = json_response(with_affinity())
+        patch_httpx(handler)
+
+        result = await tool.execute(
+            {
+                "sequence": SEQUENCE,
+                "ligands": AFFINITY_LIGAND,
+                "constraints": [
+                    {"constraint_type": "pocket", "binder": "L1", "contacts": ["A:3"], "force": False}
+                ],
+            }
+        )
+
+        assert sent_body(handler)["constraints"][0]["force"] is False
+        assert "was a hint (force=false)" in result.metadata["message"]
+
+    async def test_affinity_without_a_pocket_says_so(self, tool, patch_httpx):
+        patch_httpx(json_response(with_affinity()))
+
+        result = await tool.execute({"sequence": SEQUENCE, "ligands": AFFINITY_LIGAND})
+
+        message = result.metadata["message"]
+        assert "No pocket constraint on L1" in message
+        assert 'pocket="A:22, A:23, ...' in message
+
+    async def test_a_pinned_pocket_draws_no_warning(self, tool, patch_httpx):
+        patch_httpx(json_response(with_affinity()))
+
+        result = await tool.execute({"sequence": SEQUENCE, "ligands": AFFINITY_LIGAND, "pocket": "A:3"})
+
+        assert "Warning" not in result.metadata["message"]
+
+    async def test_a_structure_without_affinity_draws_no_warning(self, tool, patch_httpx):
+        patch_httpx(json_response(one_structure()))
+
+        result = await tool.execute({"sequence": SEQUENCE, "ligands": [{"smiles": ASPIRIN}]})
+
+        assert "pocket" not in result.metadata["message"].lower()
+
+    async def test_a_residue_past_the_end_of_the_chain_is_refused_before_sending(self, tool, patch_httpx):
+        handler = json_response(with_affinity())
+        patch_httpx(handler)
+
+        result = await tool.execute(
+            {"sequence": SEQUENCE, "ligands": AFFINITY_LIGAND, "pocket": f"A:3, A:{len(SEQUENCE) + 1}"}
+        )
+
+        assert result.content_type == ContentType.ERROR
+        assert f"which has {len(SEQUENCE)} residues" in result.data
+        assert handler.request is None
+
+
 @pytest.mark.asyncio
 class TestAffinityUnits:
     """The two affinity numbers must agree, and they did not.
@@ -1421,6 +1567,413 @@ class TestSamplingTransparency:
 
 
 @pytest.mark.asyncio
+class TestAffinityIsReadAtGraderFidelity:
+    """An affinity number is usually being compared against a threshold.
+
+    Measured against a grader that co-folds the same molecule at ten diffusion
+    samples and takes the mean, reads taken at three to five samples disagreed
+    by up to 0.21 in binding probability and 0.30 in log10(IC50) -- against
+    margins the agent had accepted at 0.02 and 0.08. The read has to be as
+    stable as the decision resting on it.
+    """
+
+    def affinity_response(self, **fields):
+        return json_response(
+            {
+                **one_structure(),
+                "affinities": {"L1": {**fields}},
+            }
+        )
+
+    def with_affinity(self, **extra):
+        return {
+            "sequence": SEQUENCE,
+            "ligands": [{"smiles": ASPIRIN, "id": "L1", "predict_affinity": True}],
+            **extra,
+        }
+
+    async def test_an_affinity_request_defaults_to_the_graders_sample_count(
+        self, tool, patch_httpx
+    ):
+        from api.tools.boltz2 import DEFAULT_DIFFUSION_SAMPLES_FOR_AFFINITY
+
+        handler = self.affinity_response(affinity_pred_value=[-1.2])
+        patch_httpx(handler)
+
+        await tool.execute(self.with_affinity())
+
+        body = sent_body(handler)
+        assert body["diffusion_samples"] == DEFAULT_DIFFUSION_SAMPLES_FOR_AFFINITY
+        assert body["diffusion_samples_affinity"] == 10
+
+    async def test_a_structure_only_request_still_costs_one_sample(
+        self, tool, patch_httpx
+    ):
+        # The expensive default is for the call whose number gets compared, not
+        # for "show me the complex".
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+
+        await tool.execute({"sequence": SEQUENCE, "ligands": [{"smiles": ASPIRIN}]})
+
+        assert sent_body(handler)["diffusion_samples"] == 1
+
+    async def test_an_explicit_sample_count_is_still_honoured(
+        self, tool, patch_httpx
+    ):
+        handler = self.affinity_response(affinity_pred_value=[-1.2])
+        patch_httpx(handler)
+
+        await tool.execute(self.with_affinity(diffusion_samples=2))
+
+        assert sent_body(handler)["diffusion_samples"] == 2
+
+    async def test_a_thin_read_says_what_it_cannot_settle(self, tool, patch_httpx):
+        patch_httpx(self.affinity_response(affinity_pred_value=[-1.2]))
+
+        result = await tool.execute(self.with_affinity(diffusion_samples=3))
+
+        message = result.metadata["message"]
+        assert "Read from 3 structure sample(s)" in message
+        assert "0.30 in log10(IC50)" in message
+        assert "undecided" in message
+
+    async def test_a_full_read_is_not_hedged(self, tool, patch_httpx):
+        patch_httpx(self.affinity_response(affinity_pred_value=[-1.2]))
+
+        result = await tool.execute(self.with_affinity())
+
+        assert "undecided" not in result.metadata["message"]
+
+    async def test_several_draws_are_averaged_not_sampled(self, tool, patch_httpx):
+        # Element zero belongs to the highest-confidence structure, so taking it
+        # is both a different statistic from the grader's and a rosier one.
+        patch_httpx(
+            self.affinity_response(
+                affinity_pred_value=[-2.0, -1.0, -1.5],
+                affinity_probability_binary=[0.9, 0.7, 0.8],
+            )
+        )
+
+        result = await tool.execute(self.with_affinity())
+
+        assert result.metadata["affinity_log_ic50_um"] == pytest.approx(-1.5)
+        assert result.metadata["affinity_binding_probability"] == pytest.approx(0.8)
+
+    async def test_the_spread_across_draws_is_reported(self, tool, patch_httpx):
+        patch_httpx(
+            self.affinity_response(affinity_pred_value=[-2.0, -1.0, -1.5])
+        )
+
+        result = await tool.execute(self.with_affinity())
+
+        message = result.metadata["message"]
+        assert "Averaged over 3 affinity draws" in message
+        assert "spread 1.000" in message
+
+    async def test_a_single_draw_needs_no_averaging_note(self, tool, patch_httpx):
+        patch_httpx(self.affinity_response(affinity_pred_value=[-1.2]))
+
+        result = await tool.execute(self.with_affinity())
+
+        assert "Averaged over" not in result.metadata["message"]
+
+    async def test_a_single_ensemble_value_says_it_has_no_spread(
+        self, tool, patch_httpx
+    ):
+        # The hosted service returns one number per field with no per-sample
+        # breakdown, so there is no spread to quote -- and saying nothing reads
+        # as a stable read. On smdd_004_Cathepsin_K_0 the agent accepted 0.71
+        # against a 0.70 gate as the one candidate of seven that cleared it,
+        # and the grader's read of that molecule was 0.6957.
+        patch_httpx(
+            self.affinity_response(
+                affinity_pred_value=[-1.2], affinity_probability_binary=[0.71]
+            )
+        )
+
+        result = await tool.execute(self.with_affinity())
+
+        message = result.metadata["message"]
+        assert "one ensemble value, not a mean over draws" in message
+        assert "is not a margin" in message
+
+    async def test_a_spread_replaces_the_no_spread_note(self, tool, patch_httpx):
+        # When draws are available the spread itself is the better statement,
+        # and both lines at once would be contradictory.
+        patch_httpx(
+            self.affinity_response(affinity_pred_value=[-2.0, -1.0, -1.5])
+        )
+
+        result = await tool.execute(self.with_affinity())
+
+        message = result.metadata["message"]
+        assert "Averaged over 3 affinity draws" in message
+        assert "one ensemble value" not in message
+
+    async def test_affinity_prints_three_decimals(self, tool, patch_httpx):
+        # Two decimals cannot express the difference between clearing a 0.3
+        # tolerance and missing it.
+        patch_httpx(self.affinity_response(affinity_pred_value=[-1.2345]))
+
+        result = await tool.execute(self.with_affinity())
+
+        assert "log10(IC50 in uM): -1.234" in result.metadata["message"]
+
+
+@pytest.mark.asyncio
+class TestFoldingFromAStoredStructure:
+    """Handing over the complex instead of re-deriving its FASTA.
+
+    Nearly every measured lead-optimisation run spent three to seven sandbox
+    calls extracting the sequence from the task's complex.pdb, hitting
+    `ImportError: cannot import name 'three_to_one'` and biotite attribute
+    errors on the way; one produced a chain whose printed length was 125
+    residues out and lost two oracle calls to the resulting pocket mismatch.
+    """
+
+    COMPLEX = (
+        "ATOM      1  N   MET A   1      11.1   6.1  -6.5  1.00  0.00           N\n"
+        "ATOM      2  CA  MET A   1      11.6   6.0  -5.1  1.00  0.00           C\n"
+        "ATOM      3  N   GLY A   2      13.6   6.9  -4.1  1.00  0.00           N\n"
+        "ATOM      4  CA  GLY A   2      15.0   7.2  -4.0  1.00  0.00           C\n"
+        "ATOM      5  CA  SER B   1      20.0   7.2  -4.0  1.00  0.00           C\n"
+        "HETATM    6  C1  LIG L   1      25.0   7.2  -4.0  1.00  0.00           C\n"
+        "END\n"
+    )
+
+    async def test_each_chain_is_folded_with_its_own_sequence(
+        self, tool, storage, patch_httpx
+    ):
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+        ref = await storage.store(data_type="pdb", content=self.COMPLEX.encode())
+
+        await tool.execute({"structure_ref": ref})
+
+        polymers = sent_body(handler)["polymers"]
+        assert [(p["id"], p["sequence"]) for p in polymers] == [
+            ("A", "MG"),
+            ("B", "S"),
+        ]
+
+    async def test_the_ligand_records_are_not_read_as_a_chain(
+        self, tool, storage, patch_httpx
+    ):
+        # HETATM is a ligand or an additive, not part of the protein.
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+        ref = await storage.store(data_type="pdb", content=self.COMPLEX.encode())
+
+        await tool.execute({"structure_ref": ref})
+
+        assert {p["id"] for p in sent_body(handler)["polymers"]} == {"A", "B"}
+
+    async def test_explicit_polymers_still_win(self, tool, storage, patch_httpx):
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+        ref = await storage.store(data_type="pdb", content=self.COMPLEX.encode())
+
+        await tool.execute(
+            {
+                "structure_ref": ref,
+                "polymers": [{"molecule_type": "protein", "sequence": SEQUENCE}],
+            }
+        )
+
+        assert sent_body(handler)["polymers"][0]["sequence"] == SEQUENCE
+
+    async def test_a_structure_with_no_protein_says_so(
+        self, tool, storage, patch_httpx
+    ):
+        patch_httpx(json_response(one_structure()))
+        ref = await storage.store(
+            data_type="pdb",
+            content=b"HETATM    1  C1  LIG L   1      25.0 7.2 -4.0\nEND\n",
+        )
+
+        result = await tool.execute({"structure_ref": ref})
+
+        assert result.content_type is ContentType.ERROR
+        assert "No protein chains" in result.data
+
+    async def test_an_unknown_reference_is_a_clear_error(self, tool, patch_httpx):
+        patch_httpx(json_response(one_structure()))
+
+        result = await tool.execute({"structure_ref": "pdb_deadbeef"})
+
+        assert result.content_type is ContentType.ERROR
+
+    async def test_the_error_without_any_input_names_the_structure_route(
+        self, tool, patch_httpx
+    ):
+        patch_httpx(json_response(one_structure()))
+
+        result = await tool.execute({})
+
+        assert "structure_ref" in result.data
+
+
+class TestSequenceExtraction:
+    def test_a_residue_is_counted_once_however_many_atoms_it_has(self):
+        pdb = "".join(
+            f"ATOM  {index:>5}  C{index}  ALA A   1      1.0 1.0 1.0\n"
+            for index in range(1, 6)
+        )
+        assert Boltz2Tool._sequences_from_pdb(pdb) == {"A": "A"}
+
+    def test_insertion_codes_are_separate_residues(self):
+        pdb = (
+            "ATOM      1  CA  ALA A  52      1.0 1.0 1.0\n"
+            "ATOM      2  CA  GLY A  52A     1.0 1.0 1.0\n"
+        )
+        assert Boltz2Tool._sequences_from_pdb(pdb) == {"A": "AG"}
+
+    def test_selenomethionine_reads_as_methionine(self):
+        pdb = "ATOM      1  CA  MSE A   1      1.0 1.0 1.0\n"
+        assert Boltz2Tool._sequences_from_pdb(pdb) == {"A": "M"}
+
+    def test_an_unknown_residue_holds_its_position(self):
+        # Dropping it would shift every residue number after it, which is what
+        # makes a pocket constraint address the wrong side chain.
+        pdb = (
+            "ATOM      1  CA  ALA A   1      1.0 1.0 1.0\n"
+            "ATOM      2  CA  UNK A   2      1.0 1.0 1.0\n"
+            "ATOM      3  CA  GLY A   3      1.0 1.0 1.0\n"
+        )
+        assert Boltz2Tool._sequences_from_pdb(pdb) == {"A": "AXG"}
+
+    def test_a_blank_chain_id_becomes_a(self):
+        pdb = "ATOM      1  CA  ALA     1      1.0 1.0 1.0\n"
+        assert Boltz2Tool._sequences_from_pdb(pdb) == {"A": "A"}
+
+    def test_a_file_with_no_atom_records_is_empty(self):
+        assert Boltz2Tool._sequences_from_pdb("REMARK nothing here\nEND\n") == {}
+
+
+@pytest.mark.asyncio
+class TestTheCalibrationNote:
+    """Spending one call on a molecule whose answer is already known.
+
+    The brief states the reference's affinity, so folding the reference
+    measures the offset between the agent's pipeline and the one that will
+    score it. Exactly one of twenty-three lost tasks did this, and it was the
+    only run whose numbers agreed with the grader's.
+    """
+
+    def affinity_call(self):
+        return {
+            "sequence": SEQUENCE,
+            "ligands": [{"smiles": ASPIRIN, "id": "L1", "predict_affinity": True}],
+        }
+
+    @pytest.fixture
+    def spent(self, monkeypatch):
+        def configure(used: int | None):
+            async def fake_state(_session_id, _tool_name):
+                if used is None:
+                    return None
+                return budget.Verdict(
+                    allowed=True,
+                    state=budget.BudgetState(
+                        tool_name="boltz2", limit=8, used=used
+                    ),
+                )
+
+            monkeypatch.setattr(budget, "current_state", fake_state)
+
+        return configure
+
+    async def test_the_first_call_suggests_folding_the_reference(
+        self, tool, patch_httpx, spent
+    ):
+        spent(1)
+        patch_httpx(
+            json_response(
+                {
+                    **one_structure(),
+                    "affinities": {"L1": {"affinity_pred_value": [-1.2]}},
+                }
+            )
+        )
+
+        result = await tool.execute(self.affinity_call())
+
+        message = result.metadata["message"]
+        assert "first affinity call of this session" in message
+        assert "different pipelines" in message
+
+    async def test_later_calls_are_not_reminded(self, tool, patch_httpx, spent):
+        spent(4)
+        patch_httpx(
+            json_response(
+                {
+                    **one_structure(),
+                    "affinities": {"L1": {"affinity_pred_value": [-1.2]}},
+                }
+            )
+        )
+
+        result = await tool.execute(self.affinity_call())
+
+        assert "first affinity call" not in result.metadata["message"]
+
+    async def test_an_unbudgeted_session_is_not_reminded_every_call(
+        self, tool, patch_httpx, spent
+    ):
+        # Without a counter there is no way to tell a first call from a tenth,
+        # and a note on every call is noise.
+        spent(None)
+        patch_httpx(
+            json_response(
+                {
+                    **one_structure(),
+                    "affinities": {"L1": {"affinity_pred_value": [-1.2]}},
+                }
+            )
+        )
+
+        result = await tool.execute(self.affinity_call())
+
+        assert "first affinity call" not in result.metadata["message"]
+
+    async def test_a_structure_only_call_is_not_reminded(
+        self, tool, patch_httpx, spent
+    ):
+        spent(1)
+        patch_httpx(json_response(one_structure()))
+
+        result = await tool.execute({"sequence": SEQUENCE})
+
+        assert "first affinity call" not in result.metadata["message"]
+
+
+class TestConsensusArithmetic:
+    def test_a_one_element_list_is_unchanged(self):
+        assert Boltz2Tool._consensus([-0.4]) == (-0.4, 1, 0.0)
+
+    def test_a_bare_number_is_accepted(self):
+        assert Boltz2Tool._consensus(0.82) == (0.82, 1, 0.0)
+
+    def test_several_numbers_average(self):
+        mean, count, spread = Boltz2Tool._consensus([0.9, 0.7, 0.8])
+        assert mean == pytest.approx(0.8)
+        assert count == 3
+        assert spread == pytest.approx(0.2)
+
+    def test_non_numbers_are_skipped(self):
+        assert Boltz2Tool._consensus([None, "x", 1.0]) == (1.0, 1, 0.0)
+
+    def test_nothing_numeric_is_none(self):
+        assert Boltz2Tool._consensus([]) is None
+        assert Boltz2Tool._consensus(["x"]) is None
+        assert Boltz2Tool._consensus(None) is None
+
+    def test_booleans_are_not_numbers(self):
+        assert Boltz2Tool._consensus([True, False]) is None
+
+
+@pytest.mark.asyncio
 class TestFailures:
     async def test_a_422_surfaces_the_endpoint_complaint(self, tool, patch_httpx):
         patch_httpx(
@@ -1492,3 +2045,219 @@ class TestSchema:
             properties["sequence_ref"]["x-aevom-reference"]["data_type"]
             == "sequence"
         )
+
+
+def flaky_server(statuses, payload, headers=None):
+    """Answer with each status in turn, then ``payload``; count the requests."""
+    queue = list(statuses)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        handler.calls += 1
+        if queue:
+            return httpx.Response(queue.pop(0), json={"status": 429, "title": "Too Many Requests"}, headers=headers or {})
+        return httpx.Response(200, json=payload)
+
+    handler.calls = 0
+    return handler
+
+
+@pytest.fixture
+def recorded_waits(monkeypatch):
+    waits = []
+
+    async def record(seconds):
+        waits.append(seconds)
+
+    monkeypatch.setattr("api.retry._sleep", record)
+    return waits
+
+
+@pytest.mark.asyncio
+class TestRateLimits:
+    """A 429 is the gateway refusing before any work, not the fold failing.
+
+    Surfaced to the model it read as a broken tool and cost a call of the
+    strict profile's eight-call budget; past benchmark runs logged about a
+    thousand of them.
+    """
+
+    async def test_a_rate_limited_fold_is_retried_until_it_runs(self, tool, patch_httpx, recorded_waits):
+        server = flaky_server([429, 429, 503], one_structure())
+        patch_httpx(server)
+
+        result = await tool.execute({"sequence": SEQUENCE})
+
+        assert result.content_type == ContentType.DATA_REFERENCE
+        assert server.calls == 4
+        for wait, nominal in zip(recorded_waits, (5, 10, 20), strict=True):
+            assert nominal / 2 <= wait <= nominal
+
+    async def test_retry_after_is_honoured(self, tool, patch_httpx, recorded_waits):
+        patch_httpx(flaky_server([429], one_structure(), headers={"Retry-After": "40"}))
+
+        await tool.execute({"sequence": SEQUENCE})
+
+        assert recorded_waits == [40.0]
+
+    async def test_a_rejected_request_is_not_retried(self, tool, patch_httpx, recorded_waits):
+        server = flaky_server([422], one_structure())
+        patch_httpx(server)
+
+        result = await tool.execute({"sequence": SEQUENCE})
+
+        assert result.content_type == ContentType.ERROR
+        assert server.calls == 1 and recorded_waits == []
+
+    async def test_giving_up_says_how_long_it_tried(self, tool, patch_httpx, monkeypatch):
+        monkeypatch.setenv("AEVOM_API_MAX_RETRIES", "2")
+        server = flaky_server([429, 429, 429], one_structure())
+        patch_httpx(server)
+
+        result = await tool.execute({"sequence": SEQUENCE})
+
+        assert result.content_type == ContentType.ERROR
+        assert "HTTP 429" in result.data and "Still refused after 3 attempts" in result.data
+        assert server.calls == 3
+
+
+@pytest.mark.asyncio
+class TestSmilesNoConstraintWorkaround:
+    """Hosted Boltz-2 NIM drops or truncates SMILES ligands when neither
+    ``predict_affinity`` nor ``constraints`` is sent, because those requests
+    route to the BioNeMo Inference Runtime backend.
+    """
+
+    async def test_smiles_without_constraints_sets_predict_affinity(
+        self, tool, patch_httpx
+    ):
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+
+        result = await tool.execute(
+            {"sequence": SEQUENCE, "ligands": [{"smiles": ASPIRIN}]}
+        )
+
+        body = sent_body(handler)
+        assert body["ligands"][0]["predict_affinity"] is True
+        assert body["diffusion_samples"] == 1
+        assert "sampling_steps_affinity" not in body
+        assert "diffusion_samples_affinity" not in body
+        assert "Affinity was requested" not in result.metadata["message"]
+        assert "pocket" not in result.metadata["message"].lower()
+
+    async def test_smiles_with_explicit_false_still_applies_workaround(
+        self, tool, patch_httpx
+    ):
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+
+        await tool.execute(
+            {
+                "sequence": SEQUENCE,
+                "ligands": [{"smiles": ASPIRIN, "predict_affinity": False}],
+            }
+        )
+
+        assert sent_body(handler)["ligands"][0]["predict_affinity"] is True
+
+    async def test_smiles_with_pocket_shorthand_does_not_force_predict_affinity(
+        self, tool, patch_httpx
+    ):
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+
+        await tool.execute(
+            {
+                "sequence": SEQUENCE,
+                "ligands": [{"smiles": ASPIRIN}],
+                "pocket": "A:3, A:5",
+            }
+        )
+
+        assert "predict_affinity" not in sent_body(handler)["ligands"][0]
+
+    async def test_smiles_with_explicit_constraint_does_not_force_predict_affinity(
+        self, tool, patch_httpx
+    ):
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+
+        await tool.execute(
+            {
+                "sequence": SEQUENCE,
+                "ligands": [{"smiles": ASPIRIN, "id": "L1"}],
+                "constraints": [
+                    {
+                        "constraint_type": "pocket",
+                        "binder": "L1",
+                        "contacts": [{"id": "A", "residue_index": 3}],
+                    }
+                ],
+            }
+        )
+
+        assert "predict_affinity" not in sent_body(handler)["ligands"][0]
+
+    async def test_ccd_only_without_constraints_does_not_force_predict_affinity(
+        self, tool, patch_httpx
+    ):
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+
+        await tool.execute({"sequence": SEQUENCE, "ligands": [{"ccd": "ATP"}]})
+
+        assert "predict_affinity" not in sent_body(handler)["ligands"][0]
+
+    async def test_multiple_ligands_sets_predict_affinity_on_only_first_smiles(
+        self, tool, patch_httpx
+    ):
+        handler = json_response(one_structure())
+        patch_httpx(handler)
+
+        await tool.execute(
+            {
+                "sequence": SEQUENCE,
+                "ligands": [
+                    {"ccd": "ATP"},
+                    {"smiles": ASPIRIN},
+                    {"smiles": "CCO"},
+                ],
+            }
+        )
+
+        ligands = sent_body(handler)["ligands"]
+        assert "predict_affinity" not in ligands[0]
+        assert ligands[1]["predict_affinity"] is True
+        assert "predict_affinity" not in ligands[2]
+
+    async def test_existing_predict_affinity_on_ccd_prevents_second_flag_on_smiles(
+        self, tool, patch_httpx
+    ):
+        handler = json_response(with_affinity())
+        patch_httpx(handler)
+
+        await tool.execute(
+            {
+                "sequence": SEQUENCE,
+                "ligands": [
+                    {"ccd": "ATP", "id": "L1", "predict_affinity": True},
+                    {"smiles": ASPIRIN, "id": "L2"},
+                ],
+            }
+        )
+
+        ligands = sent_body(handler)["ligands"]
+        assert ligands[0]["predict_affinity"] is True
+        assert "predict_affinity" not in ligands[1]
+
+    async def test_workaround_does_not_report_unsolicited_affinity(
+        self, tool, patch_httpx
+    ):
+        patch_httpx(json_response(with_affinity()))
+
+        result = await tool.execute(
+            {"sequence": SEQUENCE, "ligands": [{"smiles": ASPIRIN, "id": "L1"}]}
+        )
+
+        assert "Predicted affinity" not in result.metadata["message"]
+        assert result.metadata["affinity_ligand_id"] == ""

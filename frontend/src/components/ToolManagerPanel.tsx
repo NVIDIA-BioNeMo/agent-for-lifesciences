@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 
 /** MCP Server from the backend */
 export interface MCPServer {
@@ -50,6 +50,8 @@ export interface NIMServer {
   model_id: string | null;
   model_version: string | null;
   ready: boolean;
+  auto_connected?: boolean;
+  connection_status?: string | null;
   confirmed?: boolean;
   adapter: string | null;
   adapter_label: string | null;
@@ -96,6 +98,20 @@ interface ToolManagerPanelProps {
   /** Gated by `features.feedback_email` from /api/info. */
   feedbackEnabled: boolean;
   onOpenFeedback: () => void;
+  /** Gated by `features.state_files` from /api/info. */
+  stateEnabled: boolean;
+  onSaveState: () => void;
+  onLoadState: (file: File) => void;
+  /** True while a state is saved or loaded, or a response is streaming. */
+  stateBusy: boolean;
+  stateStatus: StateStatus | null;
+}
+
+/** The outcome of the last save or load, shown under the State buttons. */
+export interface StateStatus {
+  kind: "info" | "warning" | "error";
+  text: string;
+  details?: string[];
 }
 
 // Chevron icon for expand/collapse
@@ -259,6 +275,60 @@ const KeyIcon = () => (
   </svg>
 );
 
+// Clock-and-arrow icon for the session section
+const SessionIcon = () => (
+  <svg
+    width="16"
+    height="16"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="M3 12a9 9 0 1 0 3-6.7L3 8"></path>
+    <polyline points="3 3 3 8 8 8"></polyline>
+    <polyline points="12 7 12 12 15 14"></polyline>
+  </svg>
+);
+
+// Download icon (arrow into a tray), for saving state
+const SaveIcon = () => (
+  <svg
+    width="14"
+    height="14"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+    <polyline points="7 10 12 15 17 10"></polyline>
+    <line x1="12" y1="15" x2="12" y2="3"></line>
+  </svg>
+);
+
+// Upload icon (arrow out of a tray), for loading state
+const LoadIcon = () => (
+  <svg
+    width="14"
+    height="14"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+  >
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+    <polyline points="17 8 12 3 7 8"></polyline>
+    <line x1="12" y1="3" x2="12" y2="15"></line>
+  </svg>
+);
+
 // Copy icon (two overlapping rectangles)
 const CopyIcon = () => (
   <svg
@@ -312,7 +382,14 @@ export default function ToolManagerPanel({
   sessionCopyFeedback,
   feedbackEnabled,
   onOpenFeedback,
+  stateEnabled,
+  onSaveState,
+  onLoadState,
+  stateBusy,
+  stateStatus,
 }: ToolManagerPanelProps) {
+  const [sessionExpanded, setSessionExpanded] = useState(false);
+  const stateFileInputRef = useRef<HTMLInputElement>(null);
   const [mcpServers, setMcpServers] = useState<MCPServer[]>([]);
   const [nimServers, setNimServers] = useState<NIMServer[]>([]);
   const [builtinTools, setBuiltinTools] = useState<ToolInfo[]>([]);
@@ -395,6 +472,26 @@ export default function ToolManagerPanel({
       fetchTools();
     }
   }, [isOpen, fetchTools]);
+
+  // Local NIMs can take several minutes to download and become ready.
+  const hasAutoNims = nimServers.some((server) => server.auto_connected);
+  useEffect(() => {
+    if (!isOpen || !hasAutoNims) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const response = await fetch(
+          `/api/nim/servers?session_id=${encodeURIComponent(sessionId)}`,
+        );
+        if (response.ok) {
+          const data = await response.json();
+          setNimServers(data.servers || []);
+        }
+      } catch (error) {
+        console.error("Failed to refresh NIM status:", error);
+      }
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, [isOpen, hasAutoNims, sessionId]);
 
   // Handle removing an MCP server
   const handleRemoveServer = async (serverId: string) => {
@@ -591,23 +688,91 @@ export default function ToolManagerPanel({
           <div className="tool-manager-loading">Loading tools...</div>
         ) : (
           <>
-            {/* Session ID Section (feature-flagged) */}
-            {storageAccessEnabled && sessionId && (
+            {/* Session Section: its ID and its state file (each feature-flagged) */}
+            {sessionId && (storageAccessEnabled || stateEnabled) && (
               <div className="tool-section session-section">
-                <div className="tool-section-header">
-                  <KeyIcon />
-                  <span>Session ID</span>
-                </div>
-                <div className="session-id-row">
-                  <code className="session-id-value">{sessionId}</code>
-                  <button
-                    className="session-copy-icon-btn"
-                    onClick={onCopySessionId}
-                    title={sessionCopyFeedback || "Copy session ID"}
-                  >
-                    {sessionCopyFeedback ? <CheckIcon /> : <CopyIcon />}
-                  </button>
-                </div>
+                <button
+                  className="tool-section-header clickable"
+                  onClick={() => setSessionExpanded(!sessionExpanded)}
+                >
+                  <ChevronIcon expanded={sessionExpanded} />
+                  <SessionIcon />
+                  <span>Session</span>
+                </button>
+
+                {sessionExpanded && (
+                  <div className="session-body">
+                    {storageAccessEnabled && (
+                      <div className="session-subsection">
+                        <div className="session-subsection-title">
+                          <KeyIcon />
+                          <span>Session ID</span>
+                        </div>
+                        <div className="session-id-row">
+                          <code className="session-id-value">{sessionId}</code>
+                          <button
+                            className="session-copy-icon-btn"
+                            onClick={onCopySessionId}
+                            title={sessionCopyFeedback || "Copy session ID"}
+                          >
+                            {sessionCopyFeedback ? <CheckIcon /> : <CopyIcon />}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {stateEnabled && (
+                      <div className="session-subsection">
+                        <div className="session-subsection-title">
+                          <span>State</span>
+                        </div>
+                        <div className="session-state-actions">
+                          <button
+                            className="session-state-btn"
+                            onClick={onSaveState}
+                            disabled={stateBusy}
+                            title="Download this session's conversation, storage, tasks and view as a .state file"
+                          >
+                            <SaveIcon />
+                            <span>Save state</span>
+                          </button>
+                          <button
+                            className="session-state-btn"
+                            onClick={() => stateFileInputRef.current?.click()}
+                            disabled={stateBusy}
+                            title="Replace this session with one saved in a .state file"
+                          >
+                            <LoadIcon />
+                            <span>Load state</span>
+                          </button>
+                          <input
+                            ref={stateFileInputRef}
+                            type="file"
+                            accept=".state"
+                            hidden
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              e.target.value = "";
+                              if (file) onLoadState(file);
+                            }}
+                          />
+                        </div>
+                        {stateStatus && (
+                          <div className={`session-state-status ${stateStatus.kind}`}>
+                            <span>{stateStatus.text}</span>
+                            {stateStatus.details && stateStatus.details.length > 0 && (
+                              <ul>
+                                {stateStatus.details.map((detail, i) => (
+                                  <li key={i}>{detail}</li>
+                                ))}
+                              </ul>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -725,10 +890,13 @@ export default function ToolManagerPanel({
                           className={`mcp-server-status ${
                             server.ready ? "connected" : "disconnected"
                           }`}
-                          title={server.ready ? "ready" : "not ready"}
+                          title={server.connection_status || (server.ready ? "ready" : "not ready")}
                         >
                           ●
                         </span>
+                        {server.auto_connected && server.connection_status && (
+                          <span className="mcp-server-tool-count">{server.connection_status}</span>
+                        )}
                         <span className="mcp-server-tool-count">
                           {hasAdapter
                             ? `${contributes} tool${contributes === 1 ? "" : "s"}`

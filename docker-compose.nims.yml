@@ -1,0 +1,124 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Optional local NIMs; enable profiles through make's RFD4/BOLTZ2/OPENFOLD3/MSA_SEARCH flags.
+services:
+  backend:
+    environment:
+      AEVOM_SELECTED_LOCAL_NIMS: ${RFD4:-0},${BOLTZ2:-0},${OPENFOLD3:-0},${MSA_SEARCH:-0}
+      AEVOM_MSA_LOCAL_IMAGE: ${MSA_SEARCH_IMAGE:-nvcr.io/nim/colabfold/msa-search:3.0.0}
+      AEVOM_MSA_LOCAL_PROFILE: ${MSA_SEARCH_PROFILE:-029cf32ae4c55071a6164ae4d0db24d2de89a4c8629449c3da8f4dd737df2662}
+      AEVOM_NIM_STATUS_DIR: /run/aevom-nim-status
+    volumes:
+      - ${HOST_PROJECT_PATH:-.}/.build-stamps/nim-status:/run/aevom-nim-status:ro
+  rfd4-proteina:
+    profiles: [rfd4]
+    image: ${RFD4_IMAGE:-nvcr.io/nim/ipd/rfd4-proteina:latest}
+    shm_size: ${RFD4_SHM_SIZE:-16gb}
+    ports:
+      - "${RFD4_HOST_PORT:-8808}:8000"
+    environment:
+      NGC_API_KEY: ${NGC_API_KEY:-}
+    volumes:
+      - ${LOCAL_NIM_CACHE:-${HOST_HOME:-${HOME}}/.cache/nim}:/opt/nim/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${RFD4_GPU_DEVICE:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: [CMD, python, -c, "import json,urllib.request; r=json.load(urllib.request.urlopen('http://localhost:8000/v1/health/ready', timeout=5)); assert r is True or (isinstance(r,dict) and str(r.get('status','')).lower() == 'ready')"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: ${RFD4_HEALTH_START_PERIOD:-60m}
+    restart: unless-stopped
+  boltz2:
+    profiles: [boltz2]
+    image: ${BOLTZ2_IMAGE:-nvcr.io/nim/mit/boltz2:1.10.0}
+    shm_size: ${BOLTZ2_SHM_SIZE:-16gb}
+    ports:
+      - "${BOLTZ2_HOST_PORT:-8809}:8000"
+    environment:
+      NGC_API_KEY: ${NGC_API_KEY:-}
+      NIM_OUTPUT_PATH: /opt/nim/.cache/output
+    volumes:
+      - ${BOLTZ2_CACHE:-${HOST_HOME:-${HOME}}/.cache/nim/boltz2}:/opt/nim/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${BOLTZ2_GPU_DEVICE:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: [CMD, python, -c, "import json,urllib.request; r=json.load(urllib.request.urlopen('http://localhost:8000/v1/health/ready', timeout=5)); assert r is True or (isinstance(r,dict) and str(r.get('status','')).lower() == 'ready')"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: ${BOLTZ2_HEALTH_START_PERIOD:-60m}
+    restart: unless-stopped
+  openfold3:
+    profiles: [openfold3]
+    image: ${OPENFOLD3_IMAGE:-nvcr.io/nim/openfold/openfold3:1.6.0}
+    shm_size: ${OPENFOLD3_SHM_SIZE:-16gb}
+    ports:
+      - "${OPENFOLD3_HOST_PORT:-8810}:8000"
+    environment:
+      NGC_API_KEY: ${NGC_API_KEY:-}
+    volumes:
+      - ${OPENFOLD3_CACHE:-${HOST_HOME:-${HOME}}/.cache/nim/openfold3}:/opt/nim/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${OPENFOLD3_GPU_DEVICE:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: [CMD, python, -c, "import json,urllib.request; r=json.load(urllib.request.urlopen('http://localhost:8000/v1/health/ready', timeout=5)); assert r is True or (isinstance(r,dict) and str(r.get('status','')).lower() == 'ready')"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: ${OPENFOLD3_HEALTH_START_PERIOD:-60m}
+    restart: unless-stopped
+  msa-search:
+    profiles: [msa-search]
+    image: ${MSA_SEARCH_IMAGE:-nvcr.io/nim/colabfold/msa-search:3.0.0}
+    shm_size: ${MSA_SEARCH_SHM_SIZE:-16gb}
+    ports:
+      - "${MSA_SEARCH_HOST_PORT:-8811}:8000"
+    environment:
+      NGC_API_KEY: ${NGC_API_KEY:-}
+      NIM_MODEL_PROFILE: ${MSA_SEARCH_PROFILE:-029cf32ae4c55071a6164ae4d0db24d2de89a4c8629449c3da8f4dd737df2662}
+      MSA_SEARCH_SKIP_DISK_CHECK: ${MSA_SEARCH_SKIP_DISK_CHECK:-0}
+    volumes:
+      - ${MSA_SEARCH_CACHE:-${HOST_HOME:-${HOME}}/.cache/nim/msa-search}:/opt/nim/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${MSA_SEARCH_GPU_DEVICE:-0}"]
+              capabilities: [gpu]
+    healthcheck:
+      test: [CMD, python, -c, "import json,urllib.request; r=json.load(urllib.request.urlopen('http://localhost:8000/v1/health/ready', timeout=5)); assert r is True or (isinstance(r,dict) and (str(r.get('status','')).lower() == 'ready' or (not r.get('status') and r.get('object') == 'health.response')))" ]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: ${MSA_SEARCH_HEALTH_START_PERIOD:-4h}
+    restart: unless-stopped

@@ -13,13 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# GPU override for Vina GPU acceleration
+# GPU override for Vina GPU acceleration and GPU molecular dynamics (md)
 # Usage: docker compose -f docker-compose.yml -f docker-compose.gpu.yml up
 # Or:    make up-gpu / make dev-gpu
 #
 # Prerequisites:
 #   - NVIDIA GPU with CUDA support
-#   - NVIDIA driver 560+ on x86_64 (CUDA 12.6), 575+ on arm64 (CUDA 12.9)
+#   - NVIDIA driver 575+ (the conformer worker uses CUDA 12.9 on both arches)
 #   - nvidia-container-toolkit installed
 #   - Run 'make check' to verify GPU support
 
@@ -32,7 +32,10 @@ services:
     image: aevom-vina-gpu:latest
     environment:
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
-      - VINA_GPU=true
+      # This stack builds the gpu-final image, so unidock is the sensible
+      # default here. Set AEVOM_DOCKING_ENGINE=vina to run the CPU engine on
+      # the GPU image, which is useful for comparing the two.
+      - AEVOM_DOCKING_ENGINE=${AEVOM_DOCKING_ENGINE:-unidock}
       - CONFORMER_COUNT=${CONFORMER_COUNT:-50}
       - ROT_BOND_THRESHOLD=${ROT_BOND_THRESHOLD:-15}
       - UNIDOCK_SEARCH_MODE=${UNIDOCK_SEARCH_MODE:-balance}
@@ -42,6 +45,61 @@ services:
       - CONFORMER_WORKER_REQUEST_TIMEOUT_S=${CONFORMER_WORKER_REQUEST_TIMEOUT_S:-300}
       - CONFORMER_WORKER_MAX_PAYLOAD_BYTES=${CONFORMER_WORKER_MAX_PAYLOAD_BYTES:-67108864}
       - CONFORMER_WORKER_RESTART_BACKOFF_S=${CONFORMER_WORKER_RESTART_BACKOFF_S:-60}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  md:
+    build:
+      context: ./services/md
+      dockerfile: Dockerfile
+      target: gpu-final  # OpenMM + cuPotential on CUDA 13.4 (driver R615, or R535+ through forward compatibility on data center and pro GPUs)
+    image: aevom-md-gpu:latest
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      # CUDA device index OpenMM should use. Empty lets CUDA choose, which on a
+      # workstation with a small display GPU may not be the one you want;
+      # GET /info on the md service names the device it picked.
+      - MD_CUDA_DEVICE_INDEX=${MD_CUDA_DEVICE_INDEX:-}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  gnina:
+    build:
+      context: ./services/gnina
+      dockerfile: Dockerfile
+      target: gpu-final  # GNINA v1.3.2 CUDA 12.8 CNN rescoring
+    image: aevom-gnina-gpu:latest
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - GNINA_DEFAULT_DEVICE=auto
+      - GNINA_FORCE_CPU=false
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  admet:
+    build:
+      context: ./services/admet
+      dockerfile: Dockerfile
+      target: gpu-final  # CUDA PyTorch + GPU XGBoost + Chemprop v2 MPNN SAR
+    image: aevom-admet-gpu:latest
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ADMET_DEVICE_MODE=auto
     deploy:
       resources:
         reservations:

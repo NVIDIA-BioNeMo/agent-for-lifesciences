@@ -23,6 +23,8 @@ real, distinct, connected molecules, that the similarity bound is honoured
 rather than advertised, and that it is callable from sandboxed code.
 """
 
+import time
+
 import pytest
 
 from app.aevom_client import AevomClient, AevomError
@@ -131,6 +133,77 @@ class TestLimitsAndRefusals:
     def test_none_is_refused_rather_than_returning_nothing(self, client):
         with pytest.raises(AevomError, match="None"):
             client.enumerate_analogs(None)
+
+
+class TestTwoEdits:
+    """The molecule that needs both substituents at once.
+
+    One edit covers 66 of 68 measured tasks, so this is the remainder: runs
+    that identified one substituent fixing permeability and another fixing
+    metabolic stability, and never built the molecule carrying both.
+    """
+
+    def test_two_edits_reach_molecules_one_edit_cannot(self, client):
+        one = set(client.enumerate_analogs(ASPIRIN, r_groups=["Cl"], max_analogs=400))
+        two = set(
+            client.enumerate_analogs(
+                ASPIRIN, r_groups=["Cl"], max_analogs=400, edits=2
+            )
+        )
+
+        assert one < two
+        # Something with two chlorines, which a single cut cannot produce from
+        # a one-substituent list.
+        assert any(smiles.count("Cl") >= 2 for smiles in two - one)
+
+    def test_one_edit_remains_the_default(self, client):
+        default = client.enumerate_analogs(ASPIRIN, r_groups=["Cl"], max_analogs=400)
+        explicit = client.enumerate_analogs(
+            ASPIRIN, r_groups=["Cl"], max_analogs=400, edits=1
+        )
+        assert default == explicit
+
+    def test_the_similarity_floor_still_applies_to_the_original(self, client):
+        from rdkit import Chem
+        from rdkit.Chem import AllChem, DataStructs
+
+        reference = AllChem.GetMorganFingerprintAsBitVect(
+            Chem.MolFromSmiles(LEAD), 2, 2048
+        )
+        analogs = client.enumerate_analogs(
+            LEAD, r_groups=["F", "C"], similarity_min=0.7, max_analogs=200, edits=2
+        )
+
+        assert analogs
+        for smiles in analogs:
+            fingerprint = AllChem.GetMorganFingerprintAsBitVect(
+                Chem.MolFromSmiles(smiles), 2, 2048
+            )
+            assert DataStructs.TanimotoSimilarity(reference, fingerprint) >= 0.7
+
+    def test_the_cap_is_still_respected(self, client):
+        analogs = client.enumerate_analogs(
+            ASPIRIN, r_groups=["Cl", "F"], max_analogs=25, edits=2
+        )
+        assert len(analogs) == 25
+
+    def test_products_are_still_single_molecules(self, client):
+        for smiles in client.enumerate_analogs(
+            ASPIRIN, r_groups=["Cl"], max_analogs=80, edits=2
+        ):
+            assert "." not in smiles
+
+    def test_a_second_round_stays_within_a_few_seconds(self, client):
+        # The seed cap exists to keep this usable interactively; without it the
+        # work multiplies by the length of the substituent list.
+        started = time.monotonic()
+        client.enumerate_analogs(LEAD, similarity_min=0.7, max_analogs=400, edits=2)
+        assert time.monotonic() - started < 30
+
+    @pytest.mark.parametrize("edits", [0, 3, -1])
+    def test_an_unsupported_depth_is_refused(self, client, edits):
+        with pytest.raises(AevomError, match="edits must be 1 or 2"):
+            client.enumerate_analogs(ASPIRIN, edits=edits)
 
 
 def test_it_is_callable_from_sandboxed_code():

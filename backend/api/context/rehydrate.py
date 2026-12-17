@@ -86,7 +86,16 @@ def rehydrate_messages(transcript: list[dict[str, Any]]) -> list[BaseMessage]:
             messages.append(SystemMessage(content=record.get("content") or ""))
             continue
         if role == "user":
-            messages.append(HumanMessage(content=record.get("content") or ""))
+            # The turn number rides on the user message that opens the turn:
+            # it is how the assembler knows which turns a compaction already
+            # stands in for. Never sent to a provider.
+            turn_seq = record.get("turn_seq")
+            messages.append(
+                HumanMessage(
+                    content=record.get("content") or "",
+                    additional_kwargs={"turn_seq": turn_seq} if turn_seq is not None else {},
+                )
+            )
             continue
         if role == "tool":
             # Only reachable when a result outlived its call, which the block

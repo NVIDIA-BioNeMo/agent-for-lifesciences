@@ -520,6 +520,119 @@ class TestGatesAndRanking:
         assert result.metadata["num_verified"] == 1
 
 
+class TestNoveltyForScaffoldHops:
+    """A product that inherits the pinned fragments can be too close to them.
+
+    Fragment assembly wants a molecule that satisfies a property panel. A
+    scaffold hop wants one that is also unlike the molecule it came from, and
+    the default panel does not check similarity at all -- so without a novelty
+    reference the tool will happily hand back a decoration and call it a hop.
+    """
+
+    @pytest.mark.asyncio
+    async def test_the_reference_reaches_the_gate_panel(self, tool, storage):
+        fragments, _pocket = await refs(storage)
+        reference = await storage.store("sdf", b"reference molblock")
+        calls: list = []
+        route(
+            tool,
+            {
+                "/constrained-pose": lambda body: {
+                    "success": True,
+                    "results": [verified(s) for s in body["smiles"]],
+                },
+                "/molecule-gates": GATES,
+            },
+            calls,
+        )
+
+        await tool.execute(
+            {
+                "fragment_sdf_refs": fragments,
+                "candidate_smiles": ["CCO"],
+                "novelty_reference_ref": reference,
+                "similarity_max": 0.5,
+                "scaffold_mcs_ratio_max": 0.65,
+            }
+        )
+
+        panel = next(body for endpoint, body in calls if endpoint == "/molecule-gates")
+        assert panel["reference_smiles"] == "reference molblock"
+        assert panel["thresholds"]["similarity_max"] == 0.5
+        assert panel["thresholds"]["scaffold_mcs_ratio_max"] == 0.65
+
+    @pytest.mark.asyncio
+    async def test_no_reference_means_no_similarity_threshold(self, tool, storage):
+        # Fragment assembly's own path must be unchanged.
+        fragments, _pocket = await refs(storage)
+        calls: list = []
+        route(
+            tool,
+            {
+                "/constrained-pose": lambda body: {
+                    "success": True,
+                    "results": [verified(s) for s in body["smiles"]],
+                },
+                "/molecule-gates": GATES,
+            },
+            calls,
+        )
+        await tool.execute(
+            {"fragment_sdf_refs": fragments, "candidate_smiles": ["CCO"]}
+        )
+        panel = next(body for endpoint, body in calls if endpoint == "/molecule-gates")
+        assert "reference_smiles" not in panel
+        assert "similarity_max" not in panel["thresholds"]
+
+    @pytest.mark.asyncio
+    async def test_a_reference_without_a_ceiling_says_nothing_is_gated(
+        self, tool, storage
+    ):
+        # Measuring similarity and not gating on it reads as a pass otherwise.
+        fragments, _pocket = await refs(storage)
+        reference = await storage.store("sdf", b"reference molblock")
+        route(
+            tool,
+            {
+                "/constrained-pose": lambda body: {
+                    "success": True,
+                    "results": [verified(s) for s in body["smiles"]],
+                },
+                "/molecule-gates": GATES,
+            },
+        )
+        result = await tool.execute(
+            {
+                "fragment_sdf_refs": fragments,
+                "candidate_smiles": ["CCO"],
+                "novelty_reference_ref": reference,
+            }
+        )
+        assert "nothing is gated on it" in result.metadata["message"]
+
+    @pytest.mark.asyncio
+    async def test_a_bad_reference_is_an_error(self, tool, storage):
+        fragments, _pocket = await refs(storage)
+        route(
+            tool,
+            {
+                "/constrained-pose": lambda body: {
+                    "success": True,
+                    "results": [verified(s) for s in body["smiles"]],
+                },
+                "/molecule-gates": GATES,
+            },
+        )
+        result = await tool.execute(
+            {
+                "fragment_sdf_refs": fragments,
+                "candidate_smiles": ["CCO"],
+                "novelty_reference_ref": "not-a-ref",
+            }
+        )
+        assert result.content_type is ContentType.ERROR
+
+
 class TestPosesAndRescoring:
     @pytest.mark.asyncio
     async def test_poses_are_stored_as_references(self, tool, storage):

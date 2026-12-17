@@ -29,6 +29,7 @@ import logging
 from abc import ABC, abstractmethod
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -158,6 +159,61 @@ class DataIOCategory(Enum):
     BOTH = "both"                       # Both input and output use storage (e.g., dock_ligand)
 
 
+@dataclass(frozen=True)
+class ToolRuntimeMeta:
+    """Declarative runtime eligibility metadata used for automatic RL environment inclusion.
+
+    Every new ``BaseTool`` registered in ``ToolRegistry`` is **opt-out** for RL
+    (``rl_eligible=True`` by default), so new production tools automatically join
+    ``TrainingProfile`` (``offline_local`` / ``cached_full``) without hand-editing
+    training schema lists.
+    """
+
+    rl_eligible: bool = True
+    requires_service: Optional[str] = None
+    requires_external_egress: bool = False
+    browser_only: bool = False
+
+
+_BROWSER_ONLY_TOOLS = frozenset(
+    {
+        "download_to_browser",
+        "get_viewer_state",
+        "visualize_density",
+        "visualize_pharmacophore",
+        "visualize_sdf",
+    }
+)
+
+_EXTERNAL_EGRESS_LOCAL_TOOLS = frozenset(
+    {
+        "search_rcsb",
+        "fetch_and_clean_pdb",
+        "search_pubchem",
+        "get_pubchem_properties",
+        "download_pubchem_sdf",
+        "lookup_ccd_code",
+        "chembl_search",
+        "fetch_protein_sequence",
+        "search_zinc_pubchem",
+        "http_request",
+    }
+)
+
+_LONG_RUNNING_MD_TOOLS = frozenset({"md_equilibrate", "md_simulate"})
+
+_SERVICE_URL_HINTS = (
+    ("rdkit", ("rdkit", "8010")),
+    ("vina", ("vina", "8002")),
+    ("pyexec", ("pyexec", "8001")),
+    ("plip", ("plip", "8050")),
+    ("admet", ("admet", "8040")),
+    ("gnina", ("gnina", "8030")),
+    ("md", ("md:", ":8006")),
+    ("molstar", ("molstar", "8020")),
+)
+
+
 class ContentType(Enum):
     """Type of content returned by a tool."""
     TEXT = "text"             # Plain text response
@@ -218,11 +274,20 @@ class ToolResult:
         elif self.content_type == ContentType.SDF_3D:
             # SDF visualization was triggered - confirm to LLM
             label = self.metadata.get("label", "molecule")
-            return f"3D structure of {label} is now displayed in the viewer."
+            return (
+                f"3D structure of {label} is now displayed in the viewer for the human user "
+                "(you cannot see the rendered pixels). To inspect atom indices, coordinates, "
+                "or 3D geometry yourself, use python_execute (aevom.load_rdkit_mol / aevom.load_sdf)."
+            )
         elif self.content_type == ContentType.PDB_3D:
             # PDB visualization was triggered - confirm to LLM
             label = self.metadata.get("label", "protein")
-            return f"3D protein structure of {label} is now displayed in the viewer."
+            return (
+                f"3D protein structure of {label} is now displayed in the viewer for the human user "
+                "(you cannot see the rendered pixels). To inspect geometry, pocket residues, or "
+                "coordinates yourself, use structure_query or python_execute "
+                "(aevom.load_pdb_structure / aevom.load_coords)."
+            )
         elif self.content_type == ContentType.DATA_REFERENCE:
             # Data was stored, return reference info and guidance message
             return self.metadata.get("message", f"Data stored with reference: {self.data}")
@@ -497,6 +562,38 @@ class BaseTool(ABC):
     def tool_type(self) -> ToolType:
         """Type of tool (local, nvidia_api, or container)."""
         pass
+
+    @property
+    def runtime_meta(self) -> ToolRuntimeMeta:
+        """Declarative RL/service eligibility metadata (override if non-default)."""
+        tname = self.name
+        is_browser = tname in _BROWSER_ONLY_TOOLS
+        is_long_md = tname in _LONG_RUNNING_MD_TOOLS
+        is_external = (
+            self.tool_type == ToolType.NVIDIA_API
+            or tname in _EXTERNAL_EGRESS_LOCAL_TOOLS
+        )
+        req_svc: Optional[str] = None
+        if tname == "structure_query":
+            req_svc = "molstar"
+        elif self.tool_type == ToolType.CONTAINER:
+            raw_url = str(getattr(self, "service_url", "") or "").lower()
+            mod_name = type(self).__module__.split(".")[-1].lower()
+            for svc_key, markers in _SERVICE_URL_HINTS:
+                if any(m in raw_url for m in markers):
+                    req_svc = svc_key
+                    break
+            if req_svc is None:
+                for svc_key in ("rdkit", "vina", "pyexec", "plip", "admet", "gnina", "md"):
+                    if svc_key in mod_name:
+                        req_svc = svc_key
+                        break
+        return ToolRuntimeMeta(
+            rl_eligible=not (is_browser or is_long_md),
+            requires_service=req_svc,
+            requires_external_egress=is_external,
+            browser_only=is_browser,
+        )
     
     @property
     def data_io_category(self) -> DataIOCategory:
@@ -709,9 +806,9 @@ class ContainerTool(BaseTool):
         # Best-effort tracer access -- when telemetry is not initialized
         # the spans become no-ops via the proxy tracer.
         try:
-            from api.telemetry import get_tracer
+            from api.telemetry import active_tracer
 
-            _tracer = get_tracer()
+            _tracer = active_tracer()
         except Exception:
             _tracer = None
 
@@ -919,6 +1016,184 @@ class ContainerTool(BaseTool):
                     raise
         raise last_exc  # type: ignore[misc]
 
+    async def post_json(
+        self,
+        endpoint: str,
+        payload: dict[str, Any],
+        timeout: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """POST JSON to this tool's container service using its default timeout."""
+        effective_timeout = (
+            float(timeout)
+            if timeout is not None
+            else float(getattr(self, "default_timeout", 60.0))
+        )
+        return await self._call_service(
+            endpoint=endpoint,
+            method="POST",
+            json_data=payload,
+            timeout=effective_timeout,
+        )
+
+
+def parse_retry_after(value: Optional[str]) -> Optional[float]:
+    """Seconds from a Retry-After header, in either its delta or HTTP-date form."""
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        from email.utils import parsedate_to_datetime
+
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        return None
+    if when.tzinfo is None:
+        return None
+    return max(0.0, (when - datetime.now(when.tzinfo)).total_seconds())
+
+
+class BackgroundSubmitError(RuntimeError):
+    """A background job could not be submitted; the message is for the model.
+
+    ``invalid_arguments`` marks a refusal of the arguments themselves, so the
+    registry refunds the call budget as it does for ``ToolResult.invalid_arguments``.
+    """
+
+    def __init__(self, message: str, invalid_arguments: bool = False):
+        super().__init__(message)
+        self.invalid_arguments = invalid_arguments
+
+
+@dataclass
+class SubmittedJob:
+    """What a BackgroundTool's service said when it accepted a job."""
+
+    upstream_id: str
+    message: str = ""
+    progress: dict[str, Any] = field(default_factory=dict)
+    result: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class JobPoll:
+    """One look at a background job on its service.
+
+    ``status`` is one of queued, running, completed, failed, or missing (the
+    service no longer knows the job, e.g. it restarted).
+    """
+
+    status: str
+    progress: dict[str, Any] = field(default_factory=dict)
+    warnings: list[dict[str, str]] = field(default_factory=list)
+    error: Optional[str] = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class JobStep:
+    """Outcome of one chunk/unit of work from a step-based BackgroundTool.
+
+    ``JobReconciler`` persists ``progress`` and merges ``checkpoint`` into the
+    job row's ``result`` after every step so another replica can resume cleanly
+    after a crash or rolling restart. When ``done`` is True, the reconciler
+    calls ``collect`` once to store the final session artifacts.
+    """
+
+    done: bool
+    progress: dict[str, Any] = field(default_factory=dict)
+    checkpoint: dict[str, Any] = field(default_factory=dict)
+    warnings: list[dict[str, str]] = field(default_factory=list)
+    error: Optional[str] = None
+
+
+class BackgroundTool(ContainerTool):
+    """A tool whose work runs as a background job.
+
+    The registry does not call ``execute`` when a ``JobManager`` is present.
+    Instead it hands the call to ``JobManager.submit_background``, which calls
+    ``submit`` and returns to the model at once with a job id;
+    ``api.jobs.reconciler.JobReconciler`` then either calls ``poll`` (for
+    service-managed jobs like MDeq/MDsm) or drives ``step`` in a non-blocking
+    background task (for step-based tools like DockLib over stateless workers),
+    and finally calls ``collect`` once to store its outputs as artifacts in the
+    job's session.
+    """
+
+    @property
+    @abstractmethod
+    def job_type(self) -> str:
+        """Short label for this kind of job, e.g. "MDeq" or "DockLib"."""
+
+    @property
+    def step_based(self) -> bool:
+        """Whether ``JobReconciler`` drives this tool via ``step()`` instead of ``poll()``."""
+        return False
+
+    @abstractmethod
+    async def submit(self, arguments: dict[str, Any]) -> SubmittedJob:
+        """Start the job. Raise BackgroundSubmitError to refuse it."""
+
+    async def poll(self, upstream_id: str) -> JobPoll:
+        """Report the job's state. Raise only for a transient failure to ask.
+
+        Poll-based tools override this; step-based tools (``step_based = True``)
+        implement ``step()`` instead.
+        """
+        raise NotImplementedError(f"{self.name} does not implement poll()")
+
+    async def step(
+        self, job: dict[str, Any], storage: "DataStorageService"
+    ) -> JobStep:
+        """Run one incremental unit of work for a step-based background job."""
+        raise NotImplementedError(f"{self.name} does not implement step()")
+
+    @abstractmethod
+    async def collect(
+        self, job: dict[str, Any], storage: "DataStorageService", poll: JobPoll
+    ) -> dict[str, Any]:
+        """Store a completed job's outputs; return the job's result (JSON).
+
+        ``job`` is the job row (``Job.to_dict()``): its ``upstream_job_id``
+        names the job on the service, its ``arguments`` are what the model
+        asked for. ``storage`` is scoped to the job's session.
+        """
+
+    async def cancel(self, upstream_id: str) -> None:
+        """Ask the service to stop the job. Tools whose service cannot cancel keep this no-op."""
+        return None
+
+    async def dependency(self, arguments: dict[str, Any], session_id: Optional[str]) -> Optional[str]:
+        """A job id this call must wait for, or None to start now.
+
+        The job is then recorded PENDING and the reconciler calls ``submit``
+        once that job completes. Raise BackgroundSubmitError to refuse.
+        """
+        return None
+
+    async def collect_partial(
+        self, job: dict[str, Any], storage: "DataStorageService", poll: JobPoll
+    ) -> Optional[dict[str, Any]]:
+        """Store outputs a running job has already finished; return result fields to merge, or None."""
+        return None
+
+    @property
+    def resumable(self) -> bool:
+        """Whether ``resume`` can restart a job its service lost."""
+        return False
+
+    async def resume(self, job: dict[str, Any], storage: "DataStorageService") -> Optional[SubmittedJob]:
+        """Resubmit a job the service lost, from where it got to; None if it cannot be resumed."""
+        return None
+
+    async def execute(self, arguments: dict[str, Any]) -> ToolResult:
+        return ToolResult.error(
+            f"{self.name} runs as a background job, which needs the chat app's job "
+            "manager; it cannot run here."
+        )
+
 
 class NvidiaApiError(RuntimeError):
     """A NIM call failed in a way the model should be told about verbatim.
@@ -927,9 +1202,16 @@ class NvidiaApiError(RuntimeError):
     the endpoint's own validation complaint, which usually names the field to fix.
     """
 
-    def __init__(self, message: str, *, status_code: Optional[int] = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: Optional[int] = None,
+        retry_after: Optional[float] = None,
+    ):
         super().__init__(message)
         self.status_code = status_code
+        self.retry_after = retry_after
 
 
 class NvidiaApiTool(BaseTool):
@@ -1072,6 +1354,7 @@ class NvidiaApiTool(BaseTool):
         poll_seconds: Optional[int] = None,
         endpoint: Optional[str] = None,
         service_name: Optional[str] = None,
+        retry: bool = True,
     ) -> dict[str, Any]:
         """POST to a NIM endpoint and return the parsed JSON response.
 
@@ -1084,11 +1367,53 @@ class NvidiaApiTool(BaseTool):
             endpoint: Override :attr:`api_endpoint`, for services with more than
                 one path.
             service_name: Name used in error messages. Defaults to the tool name.
+            retry: Back off and retry through rate limits and gateway overload
+                (see :mod:`api.retry`). Off only for a caller that schedules its
+                own retries, so the two do not multiply.
 
         Raises:
             NvidiaApiError: On any non-2xx response, timeout or connection
                 failure, with a message meant to be shown to the model.
         """
+        from api.retry import (
+            RETRYABLE_STATUS,
+            RetriesExhausted,
+            is_transient_transport_error,
+            with_backoff,
+        )
+
+        async def once() -> dict[str, Any]:
+            return await self._call_nvidia_api_once(
+                json_data, poll_seconds=poll_seconds, endpoint=endpoint, service_name=service_name
+            )
+
+        if not retry:
+            return await once()
+        try:
+            return await with_backoff(
+                once,
+                label=service_name or self.name,
+                retryable=lambda exc: isinstance(exc, NvidiaApiError)
+                and (exc.status_code in RETRYABLE_STATUS or is_transient_transport_error(exc.__cause__)),
+                retry_after=lambda exc: getattr(exc, "retry_after", None),
+            )
+        except RetriesExhausted as exhausted:
+            last = exhausted.last
+            raise NvidiaApiError(
+                str(exhausted),
+                status_code=getattr(last, "status_code", None),
+                retry_after=getattr(last, "retry_after", None),
+            ) from last
+
+    async def _call_nvidia_api_once(
+        self,
+        json_data: dict[str, Any],
+        *,
+        poll_seconds: Optional[int] = None,
+        endpoint: Optional[str] = None,
+        service_name: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """One POST to a NIM endpoint; :meth:`_call_nvidia_api` adds the retries."""
         import httpx
 
         from api.bounded_http import ResponseTooLargeError, format_limit, request_bounded
@@ -1171,6 +1496,7 @@ class NvidiaApiTool(BaseTool):
                 f"{label} rejected the request (HTTP {response.status_code})."
                 + self._describe_http_error(response),
                 status_code=response.status_code,
+                retry_after=parse_retry_after(response.headers.get("retry-after")),
             )
 
         try:

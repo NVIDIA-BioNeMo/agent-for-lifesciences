@@ -381,5 +381,11 @@ def test_the_schema_tells_the_model_not_to_re_run_work():
         "query",
         "tool",
         "data_type",
+        "scope",
+        "turn_seq",
+        "expand_id",
+        "offset_chars",
+        "max_chars",
+        "question",
         "limit",
     }

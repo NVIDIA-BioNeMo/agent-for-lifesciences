@@ -26,9 +26,10 @@ STORAGE_ACCESS_API_ENABLED = os.getenv(
     "AEVOM_FEAT_STORAGE_ACCESS_API", "true"
 ).lower() in ("true", "1")
 from pathlib import Path
-from typing import Any, AsyncGenerator
+from typing import Annotated, Any, AsyncGenerator, Optional
 
-from fastapi import FastAPI, HTTPException, Depends, Request, Response
+from fastapi import FastAPI, HTTPException, Depends, Header, Request, Response
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -45,7 +46,7 @@ from api.auth.session import open_owned_session
 from api.db.config import init_db, close_db, get_async_session
 from api.redis import get_redis, close_redis, redis_health_check
 from api.jobs.manager import JobManager
-from api.artifacts import artifacts_router
+from api.artifacts import artifacts_router, download_router
 from api.feedback import FEEDBACK_ENABLED, feedback_router
 from api.prompts import get_system_prompt
 from api.sandbox import sandbox_router
@@ -62,18 +63,24 @@ from api.skills import (
     get_skill_session_store,
     format_skill_catalog,
 )
+from api.jobs.routes import router as jobs_router
 from api.secret_store import secrets_router
+from api.session_state import STATE_FILES_ENABLED, app_version, session_state_router, state_config
 from api.spa import mount_spa
 from api.storage import (
     ArtifactNotFoundError,
     DataType,
     InvalidReferenceError,
+    RecordIndexError,
+    RecordIndexUnavailableError,
     SessionScopedStorage,
     artifact_owner,
     content_type_for,
     scoped_storage,
 )
 from api.storage.datatypes import is_text_type
+from api.storage.http import stream_artifact
+from api.storage.service import ArtifactTooLargeForMemoryError
 from api.storage.images import normalize_png_reference
 from api.tools.http_common import http_request_tool_enabled
 from api.tools.registry import get_registry
@@ -117,9 +124,35 @@ async def lifespan(app: FastAPI):
 
     await init_db()
 
-    # Initialize Redis connection pool
+    # Where large artifact bytes live (ADR 0002). Fail at boot, not at the
+    # first trajectory, if the configured store is unreachable.
+    from api.storage.blobs import BLOB_MAX_AGE_HOURS, configured_blob_backend
+    from api.storage.sweeper import SESSION_MAX_AGE_HOURS, CapacityReporter, SessionSweeper
+
+    blobs = configured_blob_backend()
+    capacity: CapacityReporter | None = None
+    if blobs is None:
+        logger.info("Artifact storage: database only (AEVOM_BLOB_BACKEND unset)")
+    else:
+        await blobs.ensure_ready()
+        logger.info(
+            f"Artifact storage: large artifacts in the {blobs.scheme} blob store, "
+            f"swept after {BLOB_MAX_AGE_HOURS} h"
+        )
+
+    # Initialize Redis connection pool before starting background tasks that
+    # coordinate via Redis locks (session sweeper, capacity reporter).
     redis = get_redis()
     logger.info("Redis connection pool initialized")
+
+    sweeper = SessionSweeper(blobs=blobs)
+    sweeper.start()
+    logger.info(
+        f"Session TTL sweeper started (inactive sessions swept after {SESSION_MAX_AGE_HOURS} h)"
+    )
+    if blobs is not None:
+        capacity = CapacityReporter()
+        capacity.start()
 
     # Initialize OpenTelemetry with Phoenix
     init_telemetry()
@@ -127,6 +160,10 @@ async def lifespan(app: FastAPI):
     # Initialize tool registry on startup to catch errors early
     registry = get_registry()
     logger.info(f"Available tools: {registry.tool_names}")
+
+    from api.nim.autoconnect import local_nims
+
+    local_nims.start()
 
     # Load curated first-party skills into the global registry
     get_skill_registry().load_builtin_skills()
@@ -152,7 +189,26 @@ async def lifespan(app: FastAPI):
         await get_openshell_manager().start()
         logger.info("python_execute runs in OpenShell sandboxes")
 
+    # Background jobs (MDeq, ...) are polled to completion here, not in the
+    # chat request that submitted them.
+    from api.jobs.reconciler import JobReconciler
+    from api.tools.base import BackgroundTool
+
+    reconciler: JobReconciler | None = None
+    if any(isinstance(registry.get(name), BackgroundTool) for name in registry.tool_names):
+        reconciler = JobReconciler(registry)
+        reconciler.start()
+        logger.info("Background job reconciler started")
+
     yield
+
+    await local_nims.stop()
+    if reconciler is not None:
+        await reconciler.stop()
+    if sweeper is not None:
+        await sweeper.stop()
+    if capacity is not None:
+        await capacity.stop()
 
     if openshell_enabled():
         await get_openshell_manager().stop()
@@ -174,6 +230,19 @@ app = FastAPI(
     lifespan=lifespan,
     telemetry={"tracing": False, "metrics": False, "logs": False},
 )
+
+
+@app.exception_handler(RecordIndexUnavailableError)
+async def _record_index_unavailable(_request: Request, exc: RecordIndexUnavailableError):
+    """A record of an SDF the RDKit service has not indexed yet: worth a retry."""
+    return JSONResponse(status_code=503, content={"detail": str(exc)})
+
+
+@app.exception_handler(RecordIndexError)
+async def _record_index_error(_request: Request, exc: RecordIndexError):
+    """A record of a file that is not a readable SDF: a retry will not help."""
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
 
 # Mount sandbox routes for pyexec data access
 app.include_router(sandbox_router)
@@ -197,9 +266,18 @@ app.include_router(secrets_router)
 # SPA catch-all, like every other API router.
 app.include_router(artifacts_router)
 
+# Mount the browser download route (storage strip button, download_to_browser).
+app.include_router(download_router)
+
 # Mount the free-text feedback email relay. Its POST /api/feedback/email is
 # unrelated to the POST /api/feedback below, which annotates a Phoenix span.
 app.include_router(feedback_router)
+
+# Mount background-job routes (Task strip listing, latest frame, job outputs).
+app.include_router(jobs_router)
+
+# Mount saving a session to a state file and loading one into a new session.
+app.include_router(session_state_router)
 
 
 class Message(BaseModel):
@@ -255,6 +333,9 @@ async def chat(
     if not request.session_id:
         raise HTTPException(status_code=400, detail="session_id is required")
     await assert_owned_session(http_request, request.session_id, ownership)
+    # Pre-warm immediately on incoming chat turns (including returning sessions
+    # whose sandbox was reaped after idle_ttl_s) before streaming begins.
+    _claim_sandbox_in_background(request.session_id)
     return EventSourceResponse(
         stream_chat_with_langgraph(request), media_type="text/event-stream"
     )
@@ -286,22 +367,31 @@ async def _open_turn(
     session_id: str,
     db_session_factory: Any,
     model_id: str,
-) -> tuple[list[dict], Any]:
+) -> tuple[list[dict], Any, Optional[dict]]:
     """Start a turn and return the history to run it against.
 
     Under the current contract the request carries only the new user message
     and history is read back from the record, which is what stops the browser
-    from deciding how much of the trajectory the model gets to see.
+    from deciding how much of the trajectory the model gets to see. Only the
+    turns after the newest compaction are read; the compaction's summary
+    stands in for the rest, so a long conversation costs a bounded read.
 
     Legacy callers post a full transcript instead. Those are honoured as sent
     -- an eval harness constructing an exact prompt must get that prompt -- but
     the turn is still recorded, so the record stays complete either way.
 
     Returns:
-        The conversation history to seed the graph with, and the recorder that
-        will capture this turn.
+        The conversation history to seed the graph with, the recorder that
+        will capture this turn, and the compaction the history starts after.
     """
+    from api.context.coordinator import await_pending_compaction
     from api.conversations import TurnRecorder
+
+    # Wait briefly for any in-flight post-turn compaction BEFORE opening a new
+    # turn (or creating a new conversation on a model switch) so background
+    # compaction finishes cleanly against the previous turn and its new DAG
+    # roots are visible when get_context_transcript runs below.
+    await await_pending_compaction(session_id)
 
     try:
         recorder = await TurnRecorder.open(db_session_factory, session_id, model_id)
@@ -313,22 +403,29 @@ async def _open_turn(
         history = [{"role": m.role, "content": m.content} for m in request.messages]
         if recorder is not None and history and history[-1]["role"] == "user":
             await recorder.record_user(history[-1]["content"])
-        return history, recorder
+        return history, recorder, None
 
     history: list[dict] = []
+    compaction: Optional[dict] = None
     if recorder is not None:
         from api.conversations import ConversationStore
 
         try:
             async with db_session_factory() as db_session:
                 store = ConversationStore(db_session)
-                history = await store.get_transcript(session_id)
+                compaction, history = await store.get_context_transcript(session_id)
         except Exception:
             logger.warning("Could not load conversation history", exc_info=True)
         await recorder.record_user(request.message)
 
-    history.append({"role": "user", "content": request.message})
-    return history, recorder
+    history.append(
+        {
+            "role": "user",
+            "content": request.message,
+            "turn_seq": recorder.turn_seq if recorder is not None else None,
+        }
+    )
+    return history, recorder, compaction
 
 
 async def stream_chat_with_langgraph(request: ChatRequest) -> AsyncGenerator[str, None]:
@@ -422,7 +519,7 @@ async def stream_chat_with_langgraph(request: ChatRequest) -> AsyncGenerator[str
         # tool's execution path is unaffected.
         job_manager = JobManager(db_session)
 
-        conversation_history, recorder = await _open_turn(
+        conversation_history, recorder, compaction = await _open_turn(
             request, session_id, db_session_factory, client.config.id
         )
 
@@ -441,16 +538,47 @@ async def stream_chat_with_langgraph(request: ChatRequest) -> AsyncGenerator[str
             model_name=client.config.name,
             recorder=recorder,
             job_manager=job_manager,
+            compaction=compaction,
         ):
             yield json.dumps(event)
+
+        # Schedule async between-turn LCM leaf/condensed compaction off the hot path
+        if recorder is not None:
+            from api.context.coordinator import schedule_post_turn_compaction
+
+            schedule_post_turn_compaction(
+                session_id=session_id,
+                conversation_id=recorder.conversation_id,
+                db_session_factory=db_session_factory,
+                client=client,
+                rendered_system_prompt=rendered_prompt,
+                tool_schemas=tool_schemas,
+            )
 
     except Exception as e:
         logger.exception(f"Error in LangGraph chat: {e}")
         yield json.dumps({"content": f"Error: {str(e)}"})
     finally:
         if "db_session" in locals():
-            await db_session.commit()
-            await db_session.close()
+            import anyio
+
+            async def _finalize_db_session() -> None:
+                from api.db.session_lock import session_lock
+
+                async with session_lock(db_session):
+                    try:
+                        await db_session.commit()
+                    except Exception:
+                        await db_session.rollback()
+                        raise
+                    finally:
+                        await db_session.close()
+
+            try:
+                with anyio.move_on_after(5.0, shield=True):
+                    await _finalize_db_session()
+            except Exception as close_err:
+                logger.warning("Failed to finalize chat db_session: %s", close_err)
 
 
 @app.get("/api/health")
@@ -475,7 +603,9 @@ async def health():
 @app.get("/api/info")
 async def info():
     """Return application info including active model and feature flags."""
+    from api.artifacts.routes import upload_config
     from api.llm.config import get_active_model, pretty_name
+    from api.storage.downloads import download_config
     model = get_active_model()
     return {
         "model_id": model.id,
@@ -483,11 +613,16 @@ async def info():
         "pretty_name": pretty_name(model),
         "provider": model.provider,
         "supports_reasoning": model.supports_reasoning,
+        "app_version": app_version(),
         "features": {
             "storage_access_api": STORAGE_ACCESS_API_ENABLED,
             "feedback_email": FEEDBACK_ENABLED,
             "http_request_tool": http_request_tool_enabled(),
+            "state_files": STATE_FILES_ENABLED,
         },
+        "upload": upload_config(),
+        "download": download_config(),
+        "state": state_config(),
     }
 
 
@@ -625,7 +760,7 @@ async def submit_feedback(request: FeedbackRequest):
         logger.error(f"Phoenix client not available: {e}")
         raise HTTPException(
             status_code=503,
-            detail="Phoenix client not available. Install arize-phoenix to enable feedback.",
+            detail="Phoenix client not available. Install arize-phoenix-client to enable feedback.",
         )
     except Exception as e:
         logger.exception(f"Failed to submit feedback: {e}")
@@ -759,6 +894,11 @@ async def get_artifact_content(
         data_type = storage.get_data_type(reference)
     except (ArtifactNotFoundError, InvalidReferenceError):
         raise HTTPException(status_code=404, detail=f"Artifact not found: {reference}")
+    except ArtifactTooLargeForMemoryError:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{reference} is too large to return inline; use /api/storage/artifact/{reference}/download",
+        )
 
     if is_text_type(data_type):
         content_str = content.decode("utf-8")
@@ -785,28 +925,43 @@ async def export_artifacts(
     Uses a single batch query instead of N+1 retrieval.
     """
     _require_storage_api()
-    results = await storage.export_artifacts(data_type=data_type, limit=100)
 
     if format == "zip":
-        import io
-        import zipfile
-
-        zip_buffer = io.BytesIO()
-        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            for item in results:
-                ext = item["data_type"]
-                filename = f"{item['reference']}.{ext}"
-                zf.writestr(filename, item["content"])
-
-        zip_buffer.seek(0)
         from fastapi.responses import StreamingResponse
+        from api.storage.export import zip_entries, stream_zip
+
+        # Small artifacts are read now: the request's database session closes
+        # before a streamed body is sent. Blob-backed ones stream from the store.
+        entries = await zip_entries(storage, data_type=data_type, limit=100)
         return StreamingResponse(
-            zip_buffer,
+            stream_zip(entries, storage.blobs),
             media_type="application/zip",
-            headers={"Content-Disposition": "attachment; filename=aevom_export.zip"}
+            headers={"Content-Disposition": "attachment; filename=aevom_export.zip"},
         )
 
+    results = await storage.export_artifacts(data_type=data_type, limit=100)
     return {"artifacts": results, "count": len(results)}
+
+
+@app.get("/api/storage/artifact/{reference}/download")
+async def download_artifact(
+    reference: str,
+    storage: SessionScopedStorage = Depends(get_scoped_storage),
+    range_header: Annotated[str | None, Header(alias="Range")] = None,
+):
+    """Raw bytes of one artifact, streamed, with a single ``Range`` honoured.
+
+    The way to fetch artifacts too large to return inline (ADR 0002). Gated
+    like the other content endpoints; another session's artifact is a 404.
+    """
+    _require_storage_api()
+    try:
+        return await stream_artifact(
+            storage, reference, range_header,
+            extra_headers={"Content-Disposition": f'attachment; filename="{reference}"'},
+        )
+    except (ArtifactNotFoundError, InvalidReferenceError):
+        raise HTTPException(status_code=404, detail=f"Artifact not found: {reference}")
 
 
 @app.get("/api/images/{reference}")

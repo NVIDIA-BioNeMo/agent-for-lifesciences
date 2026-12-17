@@ -68,7 +68,43 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--health-timeout", type=float, default=300.0)
     parser.add_argument("--turn-timeout", type=float, default=1800.0)
+    parser.add_argument(
+        "--max-follow-ups",
+        type=int,
+        default=4,
+        help="Turns to send after background jobs finish; 0 keeps every task one turn.",
+    )
+    parser.add_argument(
+        "--job-wait-timeout",
+        type=float,
+        default=3600.0,
+        help="Longest to wait, across all turns, for background jobs to finish.",
+    )
     return parser.parse_args(argv)
+
+
+# What a user says once the jobs they started have finished. Neutral on purpose:
+# it must not tell the model what to do next, only that its jobs are done --
+# which is what the job notices the backend adds to the next turn then report.
+FOLLOW_UP = "The background jobs have finished. Carry on."
+ACTIVE_JOB_STATES = frozenset({"pending", "queued_upstream", "running"})
+JOB_POLL_S = 15.0
+
+
+def job_ids(jobs: list[dict], active: bool) -> set[str]:
+    return {str(j.get("id")) for j in jobs if (j.get("status") in ACTIVE_JOB_STATES) == active}
+
+
+def should_follow_up(before: set[str], jobs: list[dict]) -> bool:
+    """A follow-up turn is due once nothing is running and something new finished.
+
+    ``before`` is the finished job ids at the start of the turn just ended. A
+    turn that started no background job, or whose jobs were already done when
+    it began, gets no follow-up -- so every synchronous task stays one turn.
+    """
+    if job_ids(jobs, active=True):
+        return False
+    return bool(job_ids(jobs, active=False) - before)
 
 
 def load_instruction(args: argparse.Namespace) -> str:
@@ -97,9 +133,57 @@ def run(args: argparse.Namespace) -> int:
         trajectory.errors.append(f"/api/info failed: {e}")
 
     started = time.monotonic()
+    _turn(client, bridge, trajectory, instruction, session_id, args)
+    _follow_up(client, bridge, trajectory, session_id, args)
+    trajectory.duration_sec = round(time.monotonic() - started, 3)
+    trajectory.bridge_events = bridge.events
+    return _finish(client, trajectory, session_id, args)
+
+
+def _jobs(client: AevomClient, trajectory: Trajectory, session_id: str) -> list[dict] | None:
+    try:
+        return client.jobs(session_id)
+    except Exception as e:  # noqa: BLE001 - recorded; a run that cannot see its jobs stops following up
+        trajectory.errors.append(f"/api/jobs failed: {e}")
+        return None
+
+
+def _follow_up(client, bridge, trajectory: Trajectory, session_id: str, args) -> None:
+    """Wait for the turn's background jobs, then tell the model they are done.
+
+    How a user drives ``md_equilibrate`` and ``md_simulate``: each returns a job
+    id at once and the result only reaches the model as a job notice on its
+    next turn, so a one-turn harness can grade the submission and never the
+    work. Bounded by ``--max-follow-ups`` and ``--job-wait-timeout``.
+    """
+    deadline = time.monotonic() + args.job_wait_timeout
+    before: set[str] = set()
+    for _ in range(max(0, args.max_follow_ups)):
+        while True:
+            jobs = _jobs(client, trajectory, session_id)
+            if jobs is None:
+                return
+            if not job_ids(jobs, active=True):
+                break
+            if time.monotonic() > deadline:
+                trajectory.errors.append(
+                    f"background jobs still running after {args.job_wait_timeout:g} s: "
+                    f"{sorted(job_ids(jobs, active=True))}"
+                )
+                return
+            time.sleep(JOB_POLL_S)
+        if not should_follow_up(before, jobs):
+            return
+        before = job_ids(jobs, active=False)
+        trajectory.follow_ups += 1
+        _turn(client, bridge, trajectory, FOLLOW_UP, session_id, args)
+
+
+def _turn(client, bridge, trajectory: Trajectory, message: str, session_id: str, args) -> None:
+    trajectory.start_turn()
     try:
         for event in client.chat(
-            instruction,
+            message,
             session_id,
             model_id=args.model,
             max_tokens=args.max_tokens,
@@ -123,12 +207,11 @@ def run(args: argparse.Namespace) -> int:
         # the error is recorded and the verifier decides what it means.
         logger.exception("chat stream failed")
         trajectory.errors.append(f"chat stream failed: {e}")
-    finally:
-        trajectory.duration_sec = round(time.monotonic() - started, 3)
-        trajectory.bridge_events = bridge.events
 
-    # End-of-turn API state, gathered after the stream closes so it reflects
-    # everything the turn produced.
+
+def _finish(client: AevomClient, trajectory: Trajectory, session_id: str, args) -> int:
+    # End-of-run API state, gathered after the last stream closes so it reflects
+    # everything every turn produced.
     for label, getter in (
         ("artifacts", lambda: client.artifacts(session_id)),
         ("selections", lambda: client.selections(session_id)),
@@ -153,6 +236,7 @@ def run(args: argparse.Namespace) -> int:
         ],
         "artifacts": len(trajectory.artifacts),
         "answer_chars": len(trajectory.final_content),
+        "follow_ups": trajectory.follow_ups,
         "errors": trajectory.errors,
     }
     print(json.dumps(summary), flush=True)

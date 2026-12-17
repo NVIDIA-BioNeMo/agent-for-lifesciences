@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional
 
+from api.references import RECORD_SEPARATOR
+
 logger = logging.getLogger(__name__)
 
 # Default TTL for sandbox sessions in Redis (10 minutes)
@@ -75,8 +77,15 @@ class SandboxSession:
         return datetime.utcnow() > self.expires_at
     
     def is_ref_allowed(self, reference: str) -> bool:
-        """Check if a reference is allowed for this session."""
-        return reference in self.allowed_refs
+        """Check if a reference is allowed for this session.
+
+        Access to an SDF is access to each of its records, so sandbox code can
+        build ``f"{ref}:{n}"`` for a file it was given.
+        """
+        if reference in self.allowed_refs:
+            return True
+        parent, separator, record = reference.rpartition(RECORD_SEPARATOR)
+        return bool(separator) and record.isdigit() and parent in self.allowed_refs
     
     def can_access(self) -> bool:
         """Check if the session can make more data access requests."""
@@ -164,9 +173,14 @@ class SandboxSessionManager:
         pass
     
     async def _get_redis(self):
-        """Get Redis client."""
+        """Get Redis client (supports both awaitable redis.asyncio.Redis and sync/fake clients)."""
+        import inspect
         from api.redis import get_redis
-        return await get_redis()
+
+        client = get_redis()
+        if inspect.isawaitable(client):
+            return await client
+        return client
     
     async def create_session(
         self,

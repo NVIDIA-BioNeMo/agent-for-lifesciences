@@ -29,6 +29,8 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
+from api.selections.residues import WATER_RESNAMES
+
 from .base import BaseTool, DataIOCategory, ToolResult, ToolType
 
 logger = logging.getLogger(__name__)
@@ -133,6 +135,38 @@ class ViewerState:
             
             if entity_types:
                 lines.append(f"  - Contains: {', '.join(entity_types)}")
+
+            # DockLib pose metadata (synced from live preview / ranked review)
+            meta = struct.metadata or {}
+            if meta.get("kind") == "docklib_pose":
+                dock_bits = []
+                if meta.get("compound"):
+                    dock_bits.append(f"Compound: {meta['compound']}")
+                if meta.get("affinity_kcal_mol") is not None:
+                    dock_bits.append(f"Affinity: {float(meta['affinity_kcal_mol']):.2f} kcal/mol")
+                if meta.get("rank") is not None:
+                    dock_bits.append(f"Rank: #{meta['rank']}")
+                if meta.get("chunk_index") is not None:
+                    dock_bits.append(f"Chunk: {int(meta['chunk_index']) + 1}")
+                if meta.get("posebusters_passed") is True:
+                    dock_bits.append("PoseBusters: passed")
+                elif meta.get("posebusters_passed") is False:
+                    dock_bits.append("PoseBusters: failed")
+                if dock_bits:
+                    lines.append("  - DockLib pose: " + ", ".join(dock_bits))
+                if meta.get("smiles"):
+                    lines.append(f"  - SMILES: {meta['smiles']}")
+                ref_bits = []
+                if meta.get("receptor_ref"):
+                    ref_bits.append(f"receptor={meta['receptor_ref']}")
+                if meta.get("pose_ref"):
+                    ref_bits.append(f"pose_ref={meta['pose_ref']}")
+                if meta.get("saved_ref"):
+                    ref_bits.append(f"saved_ref={meta['saved_ref']}")
+                if meta.get("job_id"):
+                    ref_bits.append(f"job_id={meta['job_id']}")
+                if ref_bits:
+                    lines.append("  - References: " + ", ".join(ref_bits))
         
         # Selection info
         if self.has_selection and self.selection_info:
@@ -171,6 +205,7 @@ class ViewerState:
                     "has_polymer": s.has_polymer,
                     "has_ligand": s.has_ligand,
                     "has_water": s.has_water,
+                    "metadata": s.metadata or {},
                 }
                 for s in self.structures
             ],
@@ -218,6 +253,27 @@ class ViewerState:
             # Ligand indicator
             if struct.has_ligand:
                 struct_parts.append("has ligand")
+
+            # DockLib pose metadata
+            meta = struct.metadata or {}
+            if meta.get("kind") == "docklib_pose":
+                dock_bits = []
+                if meta.get("compound"):
+                    dock_bits.append(f"compound={meta['compound']}")
+                if meta.get("affinity_kcal_mol") is not None:
+                    dock_bits.append(f"affinity={float(meta['affinity_kcal_mol']):.2f} kcal/mol")
+                if meta.get("pose_ref"):
+                    dock_bits.append(f"pose_ref={meta['pose_ref']}")
+                elif meta.get("saved_ref"):
+                    dock_bits.append(f"saved_ref={meta['saved_ref']}")
+                if meta.get("receptor_ref"):
+                    dock_bits.append(f"receptor={meta['receptor_ref']}")
+                if meta.get("smiles"):
+                    dock_bits.append(f"smiles={meta['smiles']}")
+                if meta.get("job_id"):
+                    dock_bits.append(f"job_id={meta['job_id']}")
+                if dock_bits:
+                    struct_parts.append("[" + ", ".join(dock_bits) + "]")
             
             parts.append(" ".join(struct_parts))
         
@@ -324,6 +380,83 @@ async def get_current_viewer_state(request_id: str) -> ViewerState:
         return ViewerState(is_empty=True)
 
 
+def _summarize_structure_data(structure_data: str, fmt: str) -> dict[str, Any]:
+    """Extract lightweight chain/residue/atom/entity counts from PDB, mmCIF, or SDF text."""
+    if not structure_data:
+        return {}
+    fmt_norm = (fmt or "pdb").lower()
+    if fmt_norm == "sdf":
+        lines = structure_data.splitlines()
+        if len(lines) >= 4:
+            try:
+                atom_count = int(lines[3][0:3])
+                return {
+                    "atom_count": atom_count,
+                    "residue_count": 1 if atom_count > 0 else 0,
+                    "has_ligand": atom_count > 0,
+                }
+            except (ValueError, IndexError):
+                return {}
+        return {}
+
+    chains: list[str] = []
+    chains_seen: set[str] = set()
+    residues: set[tuple[str, str, str]] = set()
+    atom_count = 0
+    has_polymer = False
+    has_ligand = False
+    has_water = False
+
+    if fmt_norm == "pdb":
+        for line in structure_data.splitlines():
+            if line.startswith("ENDMDL"):
+                break
+            is_atom = line.startswith("ATOM  ")
+            if not is_atom and not line.startswith("HETATM"):
+                continue
+            atom_count += 1
+            res_name = line[17:20].strip().upper()
+            chain_id = line[21:22].strip()
+            res_seq = line[22:27].strip()
+            if chain_id and chain_id not in chains_seen:
+                chains_seen.add(chain_id)
+                chains.append(chain_id)
+            residues.add((chain_id, res_seq, res_name))
+            if res_name in WATER_RESNAMES:
+                has_water = True
+            elif is_atom:
+                has_polymer = True
+            else:
+                has_ligand = True
+    elif fmt_norm in ("mmcif", "cif", "pdbx", "annotated_cif"):
+        from api.selections.structure import parse_structure_atoms
+
+        for atom in parse_structure_atoms(structure_data):
+            atom_count += 1
+            chain_id = atom.auth_chain
+            if chain_id and chain_id not in chains_seen:
+                chains_seen.add(chain_id)
+                chains.append(chain_id)
+            residues.add((chain_id, str(atom.auth_seq) + atom.ins_code, atom.comp_id))
+            if atom.entity_type == "polymer":
+                has_polymer = True
+            elif atom.entity_type == "water":
+                has_water = True
+            else:
+                has_ligand = True
+
+    if atom_count == 0:
+        return {}
+    return {
+        "chain_ids": chains,
+        "residue_count": len(residues),
+        "atom_count": atom_count,
+        "has_polymer": has_polymer,
+        "has_ligand": has_ligand,
+        "has_water": has_water,
+    }
+
+
 async def add_visualization_to_state(
     request_id: str,
     label: str,
@@ -331,6 +464,8 @@ async def add_visualization_to_state(
     format: str = "pdb",
     metadata: Optional[dict[str, Any]] = None,
     pdb_ref: str = "",
+    replaces: bool = True,
+    structure_data: str = "",
 ) -> None:
     """Update viewer state when a visualization tool sends data to the frontend.
     
@@ -347,32 +482,63 @@ async def add_visualization_to_state(
         pdb_ref: Source artifact reference (e.g. "pdb_abc12345"). Empty when
             the structure is not ref-addressable. Used by structure_query to
             validate that its target is actually loaded.
+        replaces: Whether this load replaced what was shown, which is what
+            ``loadPdb`` and ``loadSdf`` do -- both call ``plugin.clear()``
+            first. Appending instead made this state claim several structures
+            were loaded when the viewer held only the last, and a query
+            validated against that claim then ran against the wrong one.
+        structure_data: Optional raw structure text (PDB, mmCIF, or SDF) used to
+            populate chain/residue/atom counts so ``[VIEWER STATE]`` does not
+            report ``0 chains, 0 residues, 0 atoms`` before frontend round-trip.
     """
     from api.redis import get_redis
     redis = await get_redis()
     
     # Get current state
     current = await get_current_viewer_state(request_id)
-    
+    parsed_stats = _summarize_structure_data(structure_data, format)
+    meta = metadata or {}
+
+    has_polymer = parsed_stats.get(
+        "has_polymer", meta.get("has_polymer", structure_type in ("protein", "complex"))
+    )
+    has_ligand = parsed_stats.get(
+        "has_ligand", meta.get("has_ligand", structure_type in ("small_molecule", "complex"))
+    )
+    has_water = parsed_stats.get("has_water", bool(meta.get("has_water", False)))
+    effective_type = (
+        "complex"
+        if (has_polymer and has_ligand and structure_type == "protein")
+        else structure_type
+    )
+
     # Create new structure info
     new_structure = StructureInfo(
         label=label,
-        structure_type=structure_type,
+        structure_type=effective_type,
         format=format,
         pdb_ref=pdb_ref,
-        has_polymer=(structure_type == "protein"),
-        has_ligand=(structure_type == "small_molecule"),
-        metadata=metadata or {},
+        chain_ids=list(parsed_stats.get("chain_ids") or meta.get("chain_ids") or []),
+        residue_count=int(parsed_stats.get("residue_count", meta.get("residue_count", 0)) or 0),
+        atom_count=int(parsed_stats.get("atom_count", meta.get("atom_count", 0)) or 0),
+        has_polymer=bool(has_polymer),
+        has_ligand=bool(has_ligand),
+        has_water=bool(has_water),
+        metadata=meta,
     )
     
-    current.structures.append(new_structure)
+    if replaces:
+        current.structures = [new_structure]
+    else:
+        current.structures.append(new_structure)
     current.is_empty = False
     
     # Save back
     await redis.set(_redis_key(request_id), json.dumps(current.to_dict()), ex=VIEWER_STATE_TTL)
 
     logger.info(
-        f"[add_visualization_to_state] Added {label} ({structure_type}, {format}, "
+        f"[add_visualization_to_state] {'Replaced with' if replaces else 'Added'} "
+        f"{label} ({structure_type}, {format}, "
         f"pdb_ref={pdb_ref or '-'}) for {request_id} - "
         f"now {len(current.structures)} structures"
     )

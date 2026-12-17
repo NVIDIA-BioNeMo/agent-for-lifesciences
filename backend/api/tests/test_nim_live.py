@@ -16,29 +16,27 @@
 """Checks against a real RFD4-Proteina NIM, skipped when none is running.
 
 The mocked tests elsewhere pin what Aevom *believes* about this NIM. These
-pin what it actually does, and exist because the published documentation was
-wrong about the task enum -- it lists a task named ``generation`` that the
-live service does not have.
+pin what it actually does. The October prerelease advertised ``unconditional``
+for binder design; published NIMs use ``generation``. Requests use the same
+task selection as the production adapter to support both.
 
-What they deliberately do not do is run a design. The model needs an A100,
-H100 or H200; on anything older every request dies with
-``cudaErrorNoKernelImageForDevice`` after the payload has been fully
-accepted. So the strongest assertion available without that hardware is that
-a request gets *past* validation: schema, contig parsing, selection
-resolution and condition application all succeed, and the failure that
-remains is CUDA's. A 422 would mean Aevom built the request wrongly; a 500
-naming an accelerator error means it built it correctly.
+On capable hardware these tests run small designs. Otherwise, they require
+requests to get past validation and fail only with an accelerator error.
+A 422 on a valid request means Aevom built it wrongly.
 
 Point AEVOM_TEST_NIM_URL at a capable host to run these somewhere the model
 can actually execute.
 """
 
+import asyncio
 import json
 import os
 
 import httpx
 import pytest
 
+from api.nim.adapters import NIMEndpoint
+from api.nim.adapters.rfd4_proteina import ADAPTER
 from api.nim.client import NIMClient
 from api.storage.mmcif_numbering import build_numbering_map
 from api.tools.rfd4_proteina import (
@@ -61,6 +59,17 @@ def _nim_is_up() -> bool:
 requires_nim = pytest.mark.skipif(
     not _nim_is_up(), reason=f"no NIM reachable at {NIM_URL}"
 )
+
+
+@pytest.fixture(scope="module")
+def binder_task():
+    """Use the production adapter's task choice for the live deployment."""
+    info = asyncio.run(NIMClient(NIM_URL).probe())
+    endpoint = NIMEndpoint(
+        server_id="live-test", name="Live RFD4", url=NIM_URL, api_key=None, info=info
+    )
+    return ADAPTER.build_tools(endpoint)[0]._binder_task
+
 
 # A two-residue target is enough to exercise parsing and conditioning without
 # shipping a real structure into the test suite. Author numbering runs 16
@@ -110,13 +119,10 @@ class TestLiveDiscovery:
         assert info.model_id
         assert info.ready is True
 
-    async def test_task_enum_matches_the_service_not_the_docs(self):
-        # The docs name a "generation" task. The service does not have one,
-        # which is why the adapter reads /v1/tasks rather than hardcoding.
+    async def test_tasks_advertise_a_current_or_legacy_binder_task(self):
         info = await NIMClient(NIM_URL).probe()
         if info.tasks:
-            assert "generation" not in info.tasks
-            assert "unconditional" in info.tasks
+            assert {"generation", "unconditional"}.intersection(info.tasks)
 
     async def test_unavailable_metric_tags_are_reported_as_such(self):
         info = await NIMClient(NIM_URL).probe()
@@ -130,7 +136,7 @@ class TestLiveRequestAcceptance:
     """The request Aevom builds is one this NIM accepts."""
 
     @staticmethod
-    def _request(**overrides):
+    def _request(task):
         numbering = build_numbering_map(TARGET_CIF)
         selection = {
             "atoms": [
@@ -160,8 +166,8 @@ class TestLiveRequestAcceptance:
             # The checkpoint refuses flat sampling below 20 steps; this is the
             # cheapest request it will actually accept.
             num_steps=20,
+            task=task,
         )
-        request.update(overrides)
         return request
 
     @staticmethod
@@ -179,8 +185,8 @@ class TestLiveRequestAcceptance:
         except ValueError:
             return ""
 
-    def test_the_spec_passes_validation(self):
-        response = self._post(self._request())
+    def test_the_spec_passes_validation(self, binder_task):
+        response = self._post(self._request(binder_task))
 
         if response.status_code == 200:
             # A capable GPU: the design actually ran.
@@ -200,8 +206,8 @@ class TestLiveRequestAcceptance:
         response = self._post(self._request(task="not_a_real_task"))
         assert response.status_code == 422
 
-    def test_a_bad_contig_is_rejected(self):
-        request = self._request()
+    def test_a_bad_contig_is_rejected(self, binder_task):
+        request = self._request(binder_task)
         request["input"]["spec"]["contig"] = "this is not a contig"
         response = self._post(request)
         assert response.status_code >= 400
@@ -209,10 +215,10 @@ class TestLiveRequestAcceptance:
             response.text.lower()
         ), "a malformed contig should fail before the GPU is reached"
 
-    def test_pdb_input_is_refused(self):
+    def test_pdb_input_is_refused(self, binder_task):
         # The NIM takes mmCIF only, which is why the tool checks before
         # calling rather than letting the user discover it here.
-        request = self._request()
+        request = self._request(binder_task)
         request["input"]["files"][0]["content"] = (
             "ATOM      1  CA  ALA A   1       0.000   0.000   0.000\n"
         )
@@ -311,14 +317,14 @@ class TestLiveCompiledRoles:
         )
         assert "cuda" in body or "accelerator" in body, f"{response.text[:500]}\n{sent}"
 
-    def test_a_binder_with_keep_hotspot_and_fixed_sequence(self):
+    def test_a_binder_with_keep_hotspot_and_fixed_sequence(self, binder_task):
         plan = _plan(
             "binder",
             ("hotspot", _TYR_CB, None),
             ("keep", _BOTH, None),
             ("fix_sequence", _TYR, None),
         )
-        self._assert_accepted(self._send(plan, "unconditional"), plan)
+        self._assert_accepted(self._send(plan, binder_task), plan)
 
     def test_a_motif_with_a_layout_and_a_float_group(self):
         from api.selections.design_spec import Layout
@@ -333,15 +339,19 @@ class TestLiveCompiledRoles:
         self._assert_accepted(self._send(plan, "motif_scaffolding"), plan)
 
     def test_a_motif_that_holds_its_position(self):
+        from api.selections.design_spec import Layout
+
         plan = _plan(
             "motif",
             ("keep", _BOTH, None),
             ("fix_position", _BOTH, None),
             ("fix_sequence", _BOTH, None),
+            # Leave residues to generate around the fixed motif.
+            layout=Layout(n_term=(10, 12), c_term=(10, 12)),
         )
         self._assert_accepted(self._send(plan, "motif_scaffolding"), plan)
 
-    def test_chemistry_and_secondary_structure_conditions(self):
+    def test_chemistry_and_secondary_structure_conditions(self, binder_task):
         plan = _plan(
             "binder",
             ("hotspot", _TYR_CB, None),
@@ -352,14 +362,14 @@ class TestLiveCompiledRoles:
         )
         for condition in ("C_HB", "C_RAS", "C_SEC"):
             assert condition in plan.conditions
-        self._assert_accepted(self._send(plan, "unconditional"), plan)
+        self._assert_accepted(self._send(plan, binder_task), plan)
 
-    def test_a_bad_condition_value_is_still_caught(self):
+    def test_a_bad_condition_value_is_still_caught(self, binder_task):
         # Proves the checks above are meaningful: the NIM does validate these,
         # so reaching CUDA with the real names was not it skipping validation.
         plan = _plan("binder", ("hotspot", _TYR_CB, None), ("keep", _BOTH, None))
         plan.conditions["C_SEC"] = {"STRAND": [{"select": "sel('A/*/2')"}]}
-        response = self._send(plan, "unconditional")
+        response = self._send(plan, binder_task)
         body = response.text.lower()
         assert response.status_code >= 400
         assert response.status_code == 422 or "member" in body or "strand" in body
@@ -382,7 +392,7 @@ class TestLiveBrokenTarget:
     """A chain with unmodelled residues is not bonded across, which the NIM checks."""
 
     @staticmethod
-    def _post(contig, conditions):
+    def _post(contig, conditions, task):
         request = build_condition_spec(
             example_id="aevom_live_broken",
             contig=contig,
@@ -390,22 +400,24 @@ class TestLiveBrokenTarget:
             num_designs=1,
             num_steps=20,
             conditions=conditions,
+            task=task,
         )
         return httpx.post(
             f"{NIM_URL}/biology/ipd/rfd4-proteina/generative", json=request, timeout=300.0
         )
 
-    def test_bonding_across_the_break_is_what_the_nim_rejects(self):
+    def test_bonding_across_the_break_is_what_the_nim_rejects(self, binder_task):
         plan = _plan_on(BROKEN_CIF, ("hotspot", _TYR_CB, None))
-        response = self._post("20, /0, A1-3", plan.conditions)
-        assert response.status_code == 500
+        response = self._post("20, /0, A1-3", plan.conditions, binder_task)
+        # Published NIMs classify this as invalid input; the prerelease used 500.
+        assert response.status_code in (422, 500)
         assert "bond_length" in response.text, response.text[:400]
 
-    def test_the_compiled_target_stops_at_the_break_and_is_accepted(self):
+    def test_the_compiled_target_stops_at_the_break_and_is_accepted(self, binder_task):
         plan = _plan_on(BROKEN_CIF, ("hotspot", _TYR_CB, None))
         assert plan.contig == "20, /0, A1-2"
         assert any("broken" in w for w in plan.warnings)
-        response = self._post(plan.contig, plan.conditions)
+        response = self._post(plan.contig, plan.conditions, binder_task)
         if response.status_code == 200:
             return
         body = response.text.lower()

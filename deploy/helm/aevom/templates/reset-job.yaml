@@ -1,0 +1,101 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+{{- /*
+Pre-upgrade database hook, run with the new image before the api pods roll:
+
+- Default (`api.resetSessionDataOnUpgrade: false`): runs
+  `python -m api.db.migrate` (`ensure_schema()`, including `alembic upgrade
+  head` under a PostgreSQL advisory lock) so schema migrations land once before
+  the new pods start while existing sessions in Postgres, S3 and Redis survive
+  the rollout and expire via the hourly TTL sweeper.
+- Opt-in (`api.resetSessionDataOnUpgrade: true`): runs `python -m api.db.reset`,
+  dropping and recreating the ephemeral tables, running `ensure_schema()`,
+  emptying the blob store's sessions/ prefix, clearing session keys in Redis,
+  and asking the md service to cancel its jobs.
+
+No pre-install hook: a fresh install has empty tables, and every api pod runs
+`ensure_schema()` itself at boot (config AEVOM_RESET_EPHEMERAL_ON_START is
+"false", so pods never drop them).
+*/}}
+{{- if .Values.api.enabled }}
+{{- $reset := .Values.api.resetSessionDataOnUpgrade | default false }}
+{{- $jobName := ternary "aevom-reset-session-data" "aevom-db-migrate" $reset }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $jobName }}
+  labels:
+    {{- include "aevom.labels" (dict "root" $ "name" $jobName) | nindent 4 }}
+  annotations:
+    helm.sh/hook: pre-upgrade
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  ttlSecondsAfterFinished: 600
+  template:
+    metadata:
+      labels:
+        app: {{ $jobName }}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: wait-for-postgres
+          image: {{ .Values.postgres.image }}
+          command:
+            - sh
+            - -c
+            - |
+              until pg_isready -h postgres -U aevom -d aevom; do
+                echo "Waiting for postgres..."
+                sleep 2
+              done
+      containers:
+        - name: {{ ternary "reset" "migrate" $reset }}
+          image: {{ include "aevom.image" (dict "root" $ "component" "api") }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["python", "-m", {{ ternary "api.db.reset" "api.db.migrate" $reset | quote }}]
+          envFrom:
+            - configMapRef:
+                name: aevom-config
+          env:
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.secrets.app.secretName }}
+                  key: POSTGRES_PASSWORD
+            {{- if $reset }}
+            {{- with (include "aevom.s3CredentialsEnv" . | trim) }}
+            {{- . | nindent 12 }}
+            {{- end }}
+            {{- end }}
+            {{- range $key, $value := .Values.apiEnv }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+{{- end }}

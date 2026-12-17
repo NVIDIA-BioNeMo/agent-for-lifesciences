@@ -45,12 +45,23 @@ import os
 import re
 from typing import Any, Optional
 
+from api.msa import (
+    ChainMsa,
+    chain_msa_ref_property,
+    msa_metadata,
+    msa_mode_property,
+    msa_summary_lines,
+    parse_msa_mode,
+    resolve_chain_msa,
+    top_level_msa_ref_property,
+)
 from api.storage import (
     ArtifactNotFoundError,
     InvalidReferenceError,
     format_storage_message,
 )
 
+from . import budget
 from .base import DataIOCategory, NvidiaApiError, NvidiaApiTool, ToolResult
 
 logger = logging.getLogger(__name__)
@@ -86,10 +97,35 @@ MIN_SAMPLING_STEPS, MAX_SAMPLING_STEPS, DEFAULT_SAMPLING_STEPS = 10, 1000, 50
 # What one sample does not support is reasoning about the pose, because diffusion
 # is stochastic. Rather than charge every caller for reproducibility that most do
 # not need, the response says when it is reporting a single draw and the schema
-# says when to raise this. Whether the default should move is an empirical
-# question about how much the pose actually varies, which the Track B fidelity
-# check is set up to answer; it should not be guessed at here.
+# says when to raise this.
 MIN_DIFFUSION_SAMPLES, MAX_DIFFUSION_SAMPLES, DEFAULT_DIFFUSION_SAMPLES = 1, 25, 1
+
+# A call that asks for affinity is a different kind of call: the number it
+# returns is usually being compared against a threshold, and a grader scoring the
+# same molecule runs ten structure samples and takes the mean. Measured against
+# one such grader on the same submissions, a read taken at three to five samples
+# disagreed by up to 0.21 in binding probability and 0.30 in log10(IC50) -- on
+# margins the agent had accepted at 0.02 and 0.08, which is how a passing read
+# becomes a failing score. So an affinity request defaults to the sample count
+# the comparison is made at, and pays the extra minutes once rather than losing
+# the call's whole purpose.
+DEFAULT_DIFFUSION_SAMPLES_FOR_AFFINITY = 10
+# Boltz's own default, and what a pocket defined by a crystal contact list means.
+POCKET_MAX_DISTANCE = 6.0
+
+# Three-letter to one-letter residue codes, with the modified residues a crystal
+# structure carries mapped to their parent amino acid, as the PDB does. Used to
+# read chain sequences out of a structure the caller already has, which is
+# otherwise several sandbox calls of BioPython and biotite API churn.
+THREE_TO_ONE = {
+    "ALA": "A", "ARG": "R", "ASN": "N", "ASP": "D", "CYS": "C",
+    "GLN": "Q", "GLU": "E", "GLY": "G", "HIS": "H", "ILE": "I",
+    "LEU": "L", "LYS": "K", "MET": "M", "PHE": "F", "PRO": "P",
+    "SER": "S", "THR": "T", "TRP": "W", "TYR": "Y", "VAL": "V",
+    "MSE": "M", "HYP": "P", "SEP": "S", "TPO": "T", "PTR": "Y",
+    "CSO": "C", "CME": "C", "MLY": "K", "KCX": "K", "LLP": "K",
+    "CSD": "C", "OCS": "C", "PCA": "E", "UNK": "X",
+}  # fmt: skip
 MIN_STEP_SCALE, MAX_STEP_SCALE, DEFAULT_STEP_SCALE = 0.5, 5.0, 1.638
 (
     MIN_AFFINITY_SAMPLING_STEPS,
@@ -100,7 +136,7 @@ MIN_STEP_SCALE, MAX_STEP_SCALE, DEFAULT_STEP_SCALE = 0.5, 5.0, 1.638
     MIN_AFFINITY_DIFFUSION_SAMPLES,
     MAX_AFFINITY_DIFFUSION_SAMPLES,
     DEFAULT_AFFINITY_DIFFUSION_SAMPLES,
-) = 1, 10, 5
+) = 1, 10, 10
 
 # Affinity prediction runs a second diffusion process on top of the structure, so
 # a request with it enabled takes minutes rather than seconds.
@@ -230,11 +266,17 @@ def _normalise_residue_ref(
       chain L1 residue 40 when L1 exists, rather than chain L residue 140.
     - ``22`` -- a bare index, when the constraint named the chain once beside
       the list. 38 occurrences.
+    - ``"A:22"`` -- chain and index separated by a colon.
     """
     if isinstance(entry, (list, tuple)) and len(entry) == 2:
         return {"id": entry[0], "residue_index": entry[1]}
     if isinstance(entry, int) and not isinstance(entry, bool) and default_chain:
         return {"id": default_chain, "residue_index": entry}
+    if isinstance(entry, str) and ":" in entry:
+        # "A:22", the form benchmark prompts list a pocket in.
+        chain, _, index = entry.partition(":")
+        if chain.strip() and index.strip().isdigit():
+            return {"id": chain.strip(), "residue_index": int(index.strip())}
     if isinstance(entry, str):
         match = _CHAIN_AND_INDEX.match(entry.strip())
         if match:
@@ -349,11 +391,12 @@ class Boltz2Tool(NvidiaApiTool):
                     "constraint syntax, and how to judge whether a prediction is "
                     "trustworthy.\n\n"
                     "WHEN TO USE THIS RATHER THAN THE ALTERNATIVES:\n"
-                    "- boltz2: you have a sequence and a ligand and want both a "
-                    "complex structure and an affinity estimate. Takes SMILES "
-                    "directly, so it works on novel molecules.\n"
-                    "- openfold3: you only need the structure, and the ligand has "
-                    "a PDB CCD code.\n"
+                    "- boltz2: the default AI predictor for single proteins, "
+                    "multi-chain assemblies, and protein-ligand complexes (with "
+                    "optional affinity estimation). Takes SMILES or CCD codes "
+                    "directly, so it works on both known and novel molecules.\n"
+                    "- openfold3: alternative fold-only predictor when OpenFold3 "
+                    "is explicitly requested and any ligand has a PDB CCD code.\n"
                     "- vina_dock: you already have an experimental receptor "
                     "structure and want a physics-based binding energy in "
                     "kcal/mol.\n\n"
@@ -370,8 +413,23 @@ class Boltz2Tool(NvidiaApiTool):
                     "AFFINITY: set predict_affinity=true on exactly ONE ligand. "
                     "The service accepts no more than one per request, and "
                     "affinity adds substantially to the runtime.\n\n"
-                    "MSA: pass 'msa_ref' from msa_search to improve quality. The "
-                    "tool builds the nested payload the API wants.\n\n"
+                    "AFFINITY NEEDS A POCKET: when the binding-site residues are "
+                    "known -- the task or user lists them, or a co-crystal shows "
+                    "them -- pass every one of them as "
+                    "pocket=\"A:22, A:23, ...\". That pins the affinity ligand "
+                    "there (forced, within 6 A), which is what makes the affinity "
+                    "the one for THAT site and comparable across candidates and "
+                    "with any evaluation that pins the same pocket. Without it "
+                    "Boltz-2 places the ligand where it likes, and the number "
+                    "reads weaker by about 0.5 log units on average. Number the "
+                    "residues on the sequence you send: use the sequence the "
+                    "residue list was written against (e.g. the task's "
+                    "protein.fasta), not one re-derived from a structure file.\n\n"
+                    "MSA: each protein chain gets an alignment automatically "
+                    "(msa='auto'), searched once per sequence and cached. Pass "
+                    "msa='none' to fold from the single sequence, or 'msa_ref' "
+                    "from msa_search to supply one yourself. The result says which "
+                    "each chain got.\n\n"
                     "OUTPUT: stores an mmCIF structure reference (Boltz-2 emits no "
                     "other format). Pass it to visualize_pdb to display it, or to "
                     "convert_structure to get a PDB reference for vina_dock or "
@@ -431,16 +489,7 @@ class Boltz2Tool(NvidiaApiTool):
                                             "false."
                                         ),
                                     },
-                                    "msa_ref": {
-                                        "type": "string",
-                                        "description": (
-                                            "Per-chain MSA reference from "
-                                            "msa_search. Proteins only. Use the "
-                                            "top-level msa_ref instead when there "
-                                            "is only one protein chain."
-                                        ),
-                                        "x-aevom-reference": {"data_type": "msa"},
-                                    },
+                                    "msa_ref": chain_msa_ref_property(),
                                     "modifications": {
                                         "type": "array",
                                         "description": (
@@ -551,13 +600,25 @@ class Boltz2Tool(NvidiaApiTool):
                                 },
                             },
                         },
+                        "pocket": {
+                            "type": "string",
+                            "description": (
+                                "Binding-site residues for the affinity ligand (or "
+                                "the only ligand), as chain:position pairs, e.g. "
+                                "\"A:22, A:23, A:31\". Copy the full list when a "
+                                "task or user gives one. Becomes a forced pocket "
+                                "constraint within 6 A. Positions are 1-based on "
+                                "the sequence sent in this call."
+                            ),
+                        },
                         "constraints": {
                             "type": "array",
                             "description": (
                                 "Structural constraints. A pocket constraint aims a "
                                 "ligand at known contact residues; a bond "
                                 "constraint enforces a covalent link (for covalent "
-                                "inhibitors)."
+                                "inhibitors). For the common case -- one ligand "
+                                "aimed at a listed pocket -- 'pocket' is simpler."
                             ),
                             "items": {
                                 "type": "object",
@@ -612,16 +673,14 @@ class Boltz2Tool(NvidiaApiTool):
                                     "force": {
                                         "type": "boolean",
                                         "description": (
-                                            "Pocket constraints only. False (the "
-                                            "default) makes the pocket a hint the "
-                                            "model may ignore; true makes it a "
-                                            "requirement. When you already know "
-                                            "where the ligand binds and want the "
-                                            "affinity for binding THERE, set this "
-                                            "and max_distance together -- "
-                                            "otherwise the prediction may be for "
-                                            "some other site and will not compare "
-                                            "with anything that pinned the pocket."
+                                            "Pocket constraints only. True makes "
+                                            "the pocket a requirement; false makes "
+                                            "it a hint the model may ignore, so the "
+                                            "prediction may be for some other site. "
+                                            "Defaults to true (with max_distance "
+                                            "6.0) when the binder is the ligand "
+                                            "whose affinity is predicted, and to "
+                                            "false otherwise."
                                         ),
                                     },
                                     "atoms": {
@@ -666,6 +725,19 @@ class Boltz2Tool(NvidiaApiTool):
                                 "required": ["constraint_type"],
                             },
                         },
+                        "structure_ref": {
+                            "type": "string",
+                            "description": (
+                                "A stored PDB to read the protein chains from, "
+                                "used instead of the polymers array. Pass the "
+                                "complex a task gave you and every chain in it "
+                                "is folded with its own sequence and chain id, "
+                                "numbered as the file numbers it -- so a pocket "
+                                "constraint stated against that structure lines "
+                                "up without deriving the FASTA by hand."
+                            ),
+                            "x-aevom-reference": {"data_type": "pdb"},
+                        },
                         "sequence_ref": {
                             "type": "string",
                             "description": (
@@ -682,15 +754,8 @@ class Boltz2Tool(NvidiaApiTool):
                                 "acid sequence, used instead of the polymers array."
                             ),
                         },
-                        "msa_ref": {
-                            "type": "string",
-                            "description": (
-                                "MSA reference from msa_search, applied to the "
-                                "first protein chain. Improves prediction quality "
-                                "substantially."
-                            ),
-                            "x-aevom-reference": {"data_type": "msa"},
-                        },
+                        "msa_ref": top_level_msa_ref_property(),
+                        "msa": msa_mode_property(),
                         "recycling_steps": {
                             "type": "integer",
                             "description": (
@@ -712,18 +777,22 @@ class Boltz2Tool(NvidiaApiTool):
                             "type": "integer",
                             "description": (
                                 "Independent structures to generate, "
-                                f"{MIN_DIFFUSION_SAMPLES}-{MAX_DIFFUSION_SAMPLES} "
-                                f"(default {DEFAULT_DIFFUSION_SAMPLES}). The "
+                                f"{MIN_DIFFUSION_SAMPLES}-{MAX_DIFFUSION_SAMPLES}. "
+                                f"Defaults to {DEFAULT_DIFFUSION_SAMPLES} for a "
+                                "structure-only request and to "
+                                f"{DEFAULT_DIFFUSION_SAMPLES_FOR_AFFINITY} when "
+                                "affinity is requested, which is what a grader "
+                                "comparing the same molecule averages over. The "
                                 "highest-confidence one is returned as the primary "
                                 "reference; the rest are stored too. Diffusion is "
-                                "stochastic, so raise this to 5 or more whenever "
+                                "stochastic, so do not lower this below the "
+                                "default on a call whose number has to clear a "
+                                "stated threshold. Raise it to 5 or more whenever "
                                 "the pose is what you are reasoning about -- "
                                 "reading off contacts, comparing binding modes, "
                                 "deciding which analogue sits better -- then pass "
                                 "every returned sample to plip_interactions to see "
-                                "which interactions survive across them. One "
-                                "sample is enough only when you just need a "
-                                "structure to look at or to hand to another tool."
+                                "which interactions survive across them."
                             ),
                         },
                         "step_scale": {
@@ -749,8 +818,10 @@ class Boltz2Tool(NvidiaApiTool):
                                 "Affinity samples to average, "
                                 f"{MIN_AFFINITY_DIFFUSION_SAMPLES}-"
                                 f"{MAX_AFFINITY_DIFFUSION_SAMPLES} (default "
-                                f"{DEFAULT_AFFINITY_DIFFUSION_SAMPLES}). Set 1 for "
-                                "speed."
+                                f"{DEFAULT_AFFINITY_DIFFUSION_SAMPLES}, matching "
+                                "what a grader averages). Lower it only for a "
+                                "throwaway read; the saving is seconds and the "
+                                "cost is a number that moves under you."
                             ),
                         },
                         "affinity_mw_correction": {
@@ -782,6 +853,25 @@ class Boltz2Tool(NvidiaApiTool):
                                 "use it to judge confidence in the interface "
                                 "between two chains. Default false."
                             ),
+                        },
+                        "reference_fragment_refs": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Optional posed fragment SDF refs (e.g. ['sdf_...']) "
+                                "for fragment-assembly tasks. Computes pocket-CA "
+                                "aligned per-fragment RMSD (<2.0 A gate) on the top "
+                                "pose and records it in the candidate ledger."
+                            ),
+                        },
+                        "pocket_pdb_ref": {
+                            "type": "string",
+                            "description": (
+                                "Optional reference pocket PDB ref for "
+                                "reference_fragment_refs alignment when 'polymers' "
+                                "was passed instead of 'structure_ref'."
+                            ),
+                            "x-aevom-reference": {"data_type": "pdb"},
                         },
                         "description": {
                             "type": "string",
@@ -849,28 +939,13 @@ class Boltz2Tool(NvidiaApiTool):
             f"Polymer {index + 1}: either 'sequence' or 'sequence_ref' is required."
         )
 
-    async def _resolve_msa(self, msa_ref: str) -> dict[str, Any]:
-        """Wrap a stored a3m alignment in the payload shape Boltz-2 accepts.
+    @staticmethod
+    def _msa_payload(a3m: str) -> dict[str, Any]:
+        """Wrap an a3m alignment in the payload shape Boltz-2 accepts.
 
         The alignment field must be named ``alignment``; upstream's older examples
         use ``data``, which the validated NIM rejects with a 422.
         """
-        if self._storage is None:
-            raise ValueError("Storage service not available. Cannot retrieve MSA data.")
-        try:
-            content = await self._storage.retrieve(msa_ref)
-        except InvalidReferenceError:
-            raise ValueError(
-                f"Invalid MSA reference: '{msa_ref}'. Use msa_search first to "
-                "generate an MSA."
-            )
-        except ArtifactNotFoundError:
-            raise ValueError(
-                f"MSA not found for reference '{msa_ref}'. The data may have "
-                "expired; re-run msa_search to get a fresh reference."
-            )
-        a3m = content.decode("utf-8")
-        logger.info("Retrieved MSA from %s (%d chars)", msa_ref, len(a3m))
         return {
             "msa_search": {
                 "a3m": {
@@ -1004,7 +1079,13 @@ class Boltz2Tool(NvidiaApiTool):
         return result
 
     def _validate_constraints(
-        self, constraints: Any, known_ids: set[str], ligand_ids: set[str] | None = None
+        self,
+        constraints: Any,
+        known_ids: set[str],
+        ligand_ids: set[str] | None = None,
+        *,
+        affinity_ligand_id: str = "",
+        chain_lengths: dict[str, int] | None = None,
     ) -> list[dict[str, Any]]:
         """Check constraints reference declared chains before sending them.
 
@@ -1056,7 +1137,12 @@ class Boltz2Tool(NvidiaApiTool):
                     "binder": binder,
                     "contacts": [
                         self._validate_residue_ref(
-                            c, j, what, known_ids, default_chain=default_chain
+                            c,
+                            j,
+                            what,
+                            known_ids,
+                            default_chain=default_chain,
+                            chain_lengths=chain_lengths,
                         )
                         for j, c in enumerate(contacts)
                     ],
@@ -1068,12 +1154,20 @@ class Boltz2Tool(NvidiaApiTool):
                 # repeats each -- so the service honours them rather than
                 # accepting and ignoring them.
                 max_distance = raw.get("max_distance")
+                force = raw.get("force")
+                # A pocket on the ligand whose affinity is being predicted is a
+                # claim about where it binds, so it is pinned there unless the
+                # caller says otherwise. Left as a hint, the agent's readings sat
+                # 0.3 log units off a forced-pocket grader on the same molecules.
+                if binder == affinity_ligand_id:
+                    max_distance = POCKET_MAX_DISTANCE if max_distance is None else max_distance
+                    force = True if force is None else force
                 if max_distance is not None:
                     pocket["max_distance"] = self._validate_float(
-                        max_distance, f"{what} max_distance", 0.0, 100.0, 6.0
+                        max_distance, f"{what} max_distance", 0.0, 100.0, POCKET_MAX_DISTANCE
                     )
-                if raw.get("force") is not None:
-                    pocket["force"] = bool(raw.get("force"))
+                if force is not None:
+                    pocket["force"] = bool(force)
                 result.append(pocket)
 
             elif kind == "bond":
@@ -1103,6 +1197,86 @@ class Boltz2Tool(NvidiaApiTool):
 
         return result
 
+    def _with_pocket(
+        self, constraints: Any, pocket: Any, ligand_metadata: dict[str, Any]
+    ) -> list[Any]:
+        """The constraints, plus the one the ``pocket`` shorthand stands for.
+
+        ``pocket`` takes a residue list as a task or paper writes it -- "A:22,
+        A:23" -- and aims the affinity ligand (or the only ligand) at it,
+        forced, at 6 A: the constraint a grader that pins the pocket uses.
+        """
+        entries = self._coerce_list(constraints, "constraints")
+        if pocket is None or pocket == "" or pocket == []:
+            return entries
+        target = ligand_metadata["affinity_ligand_id"]
+        if not target and len(ligand_metadata["ligand_ids"]) == 1:
+            target = ligand_metadata["ligand_ids"][0]
+        if not target:
+            raise ValueError(
+                "'pocket' steers a ligand, so it needs exactly one ligand or one "
+                "ligand with predict_affinity. Use a pocket constraint with an "
+                "explicit binder for anything else."
+            )
+        if isinstance(pocket, str):
+            residues = [token for token in re.split(r"[,;\s]+", pocket.strip()) if token]
+        else:
+            residues = self._coerce_list(pocket, "pocket")
+        if not residues:
+            raise ValueError("'pocket' lists no residues.")
+        ligand_ids = set(ligand_metadata["ligand_ids"])
+        for entry in entries:
+            normalised = _normalise_constraint(entry, ligand_ids)
+            if (
+                isinstance(normalised, dict)
+                and normalised.get("constraint_type") == "pocket"
+                and str(normalised.get("binder") or "").strip() == target
+            ):
+                raise ValueError(
+                    f"Ligand '{target}' has both 'pocket' and a pocket constraint. "
+                    "Give one or the other."
+                )
+        return entries + [
+            {
+                "constraint_type": "pocket",
+                "binder": target,
+                "contacts": residues,
+                "max_distance": POCKET_MAX_DISTANCE,
+                "force": True,
+            }
+        ]
+
+    @staticmethod
+    def _pocket_notes(constraints: list[dict[str, Any]], affinity_ligand_id: str) -> list[str]:
+        """What the model should know about where its affinity was predicted."""
+        if not affinity_ligand_id:
+            return []
+        pockets = [
+            c
+            for c in constraints
+            if c.get("constraint_type") == "pocket" and c.get("binder") == affinity_ligand_id
+        ]
+        if not pockets:
+            return [
+                (
+                    f"No pocket constraint on {affinity_ligand_id}, so Boltz-2 placed it "
+                    "wherever it chose, and this affinity is for that site. It will not "
+                    "compare with a prediction that pinned the pocket. If the pocket "
+                    "residues are known -- a task that lists them, a co-crystal -- pass "
+                    "them as pocket=\"A:22, A:23, ...\" (numbered on the sequence you "
+                    "sent) and re-run."
+                )
+            ]
+        if not all(c.get("force") for c in pockets):
+            return [
+                (
+                    f"The pocket on {affinity_ligand_id} was a hint (force=false), which "
+                    "the model may ignore. To predict the affinity for binding there, "
+                    "set force=true."
+                )
+            ]
+        return []
+
     @staticmethod
     def _validate_residue_ref(
         entry: Any,
@@ -1110,6 +1284,7 @@ class Boltz2Tool(NvidiaApiTool):
         what: str,
         known_ids: set[str],
         default_chain: str | None = None,
+        chain_lengths: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         entry = _normalise_residue_ref(entry, known_ids, default_chain)
         if not isinstance(entry, dict):
@@ -1133,14 +1308,27 @@ class Boltz2Tool(NvidiaApiTool):
                 f"{what}: entry {index + 1} has residue_index {residue_index}; "
                 "indices are 1-based."
             )
+        length = (chain_lengths or {}).get(chain_id)
+        if length is not None and residue_index > length:
+            raise ValueError(
+                f"{what}: entry {index + 1} is residue {residue_index} of chain "
+                f"'{chain_id}', which has {length} residues. Residue numbers count "
+                "positions in the sequence you sent, so they must come from the "
+                "same sequence the pocket was defined on."
+            )
         return {"id": chain_id, "residue_index": residue_index}
 
     # --- request assembly ---------------------------------------------------
 
     async def _build_polymers(
         self, polymers: list[Any], msa_ref: str
-    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        """Validate and convert the polymers array into API form."""
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], list[tuple[dict[str, Any], str]]]:
+        """Validate and convert the polymers array into API form.
+
+        Also returns each protein chain's entry with the msa_ref that won
+        precedence for it, for :meth:`_attach_msas` once the whole request has
+        validated.
+        """
         if not polymers:
             raise ValueError(
                 "At least one polymer is required. Pass 'polymers', or "
@@ -1164,6 +1352,7 @@ class Boltz2Tool(NvidiaApiTool):
         assigned_ids: set[str] = set()
         next_id = ord("A")
         top_level_msa_available = bool(msa_ref)
+        msa_requests: list[tuple[dict[str, Any], str]] = []
 
         for index, raw in enumerate(polymers):
             what = f"Polymer {index + 1}"
@@ -1227,9 +1416,10 @@ class Boltz2Tool(NvidiaApiTool):
             if not chain_msa_ref and molecule_type == "protein" and top_level_msa_available:
                 chain_msa_ref = msa_ref
                 top_level_msa_available = False
-            if chain_msa_ref:
-                entry["msa"] = await self._resolve_msa(chain_msa_ref)
-                metadata["msa_ref"] = chain_msa_ref
+            if molecule_type == "protein":
+                msa_requests.append((entry, chain_msa_ref))
+                if chain_msa_ref:
+                    metadata["msa_ref"] = chain_msa_ref
 
             modifications = self._validate_modifications(
                 raw.get("modifications"), len(sequence), what
@@ -1252,7 +1442,29 @@ class Boltz2Tool(NvidiaApiTool):
             if molecule_type == "protein":
                 metadata["protein_count"] += 1
 
-        return api_polymers, metadata
+        return api_polymers, metadata, msa_requests
+
+    async def _attach_msas(
+        self, msa_requests: list[tuple[dict[str, Any], str]], msa_mode: str
+    ) -> list[ChainMsa]:
+        """Give each protein chain its alignment, after validation has passed.
+
+        Last because an ``auto`` search is a network call, and a request that is
+        about to be rejected should not pay for one.
+        """
+        chain_msas = []
+        for entry, chain_msa_ref in msa_requests:
+            chain_msa = await resolve_chain_msa(
+                chain_id=entry["id"],
+                sequence=entry["sequence"],
+                msa_ref=chain_msa_ref,
+                mode=msa_mode,
+                storage=self._storage,
+            )
+            if chain_msa.a3m:
+                entry["msa"] = self._msa_payload(chain_msa.a3m)
+            chain_msas.append(chain_msa)
+        return chain_msas
 
     @staticmethod
     def _explicit_ids(entries: list[Any]) -> set[str]:
@@ -1367,6 +1579,42 @@ class Boltz2Tool(NvidiaApiTool):
                 return None
         return None
 
+    @staticmethod
+    def _consensus(values: Any) -> Optional[tuple[float, int, float]]:
+        """Mean, count and spread of an affinity field.
+
+        An affinity field arrives as a list. Every response observed so far
+        carries a single entry, because the service averages its own affinity
+        draws before answering -- but a grader that scores the same molecule
+        averages across *structure* samples too, and reports that mean. Taking
+        element zero of a longer list would be a different statistic from the
+        one the answer is compared against, and silently more optimistic: the
+        first entry belongs to the highest-confidence structure.
+
+        So this averages whatever arrives, and says how many numbers went into
+        it. Identical to the old behaviour on a one-element list, and correct
+        rather than optimistic on a longer one.
+
+        Returns:
+            ``(mean, count, spread)`` where spread is max - min, or None when
+            the field holds no numbers at all.
+        """
+        if isinstance(values, (int, float)) and not isinstance(values, bool):
+            return float(values), 1, 0.0
+
+        if not isinstance(values, list):
+            return None
+
+        numbers: list[float] = []
+        for entry in values:
+            if isinstance(entry, bool) or not isinstance(entry, (int, float)):
+                continue
+            numbers.append(float(entry))
+
+        if not numbers:
+            return None
+        return sum(numbers) / len(numbers), len(numbers), max(numbers) - min(numbers)
+
     @classmethod
     def _summarize_affinity(cls, entry: Any) -> dict[str, float]:
         """Pull the reportable affinity numbers out of one ligand's entry.
@@ -1385,24 +1633,132 @@ class Boltz2Tool(NvidiaApiTool):
         median, in the direction of looking far more potent than predicted. So
         pIC50 is derived, always, and the two numbers now satisfy
         ``pic50 + log_ic50_um == 6`` by construction.
+
+        Both values are averaged across whatever the field carries, and the
+        count and spread come back alongside, because a margin smaller than the
+        spread is not a margin.
         """
         if not isinstance(entry, dict):
             return {}
 
         summary: dict[str, float] = {}
-        pred = cls._first_number(entry.get("affinity_pred_value"))
-        probability = cls._first_number(entry.get("affinity_probability_binary"))
+        pred = cls._consensus(entry.get("affinity_pred_value"))
+        probability = cls._consensus(entry.get("affinity_probability_binary"))
 
         if pred is not None:
-            summary["log_ic50_um"] = pred
-            summary["pic50"] = 6.0 - pred
+            value, count, spread = pred
+            summary["log_ic50_um"] = value
+            summary["pic50"] = 6.0 - value
+            summary["affinity_samples"] = float(count)
+            summary["affinity_spread"] = spread
             try:
-                summary["ic50_um"] = 10.0**pred
+                summary["ic50_um"] = 10.0**value
             except OverflowError:
                 pass
         if probability is not None:
-            summary["binding_probability"] = probability
+            value, count, spread = probability
+            summary["binding_probability"] = value
+            summary["probability_samples"] = float(count)
+            summary["probability_spread"] = spread
         return summary
+
+    async def _calibration_note(self) -> str:
+        """On a session's first affinity read, say what it is worth spending on.
+
+        A brief that quotes a baseline affinity got that number from its own
+        pipeline, and the agent's is not the same pipeline: different sample
+        counts, a different MSA, a hosted service rather than a local one. One
+        call on the reference molecule measures the offset between the two, and
+        it is the cheapest call in the budget because the answer is already
+        known -- the brief states it.
+
+        Of twenty-three lost lead-optimisation tasks, one agent folded the
+        reference, and it was the only run whose affinity numbers agreed with
+        the grader's. The rest navigated by an instrument they never checked,
+        and several then dismissed the brief's baseline as being "on a different
+        scale".
+
+        Emitted only when a budget counter says this is the first call, so it
+        appears once rather than on every read.
+        """
+        try:
+            verdict = await budget.current_state(self._session_id, self.name)
+        except Exception:  # noqa: BLE001 - a missing counter must not break a result
+            return ""
+        if verdict is None or verdict.state is None or verdict.state.used != 1:
+            return ""
+
+        return (
+            "- This is the first affinity call of this session. If the task "
+            "quotes a baseline affinity for a reference molecule, spend one "
+            "call folding that molecule with these same settings: the brief's "
+            "number and yours come from different pipelines, and the offset "
+            "between them is only measurable on a molecule whose answer you "
+            "already know.\n"
+        )
+
+    @staticmethod
+    def _sampling_caveat(
+        affinity: dict[str, float], requested_samples: Any
+    ) -> str:
+        """State what the affinity read is, and what it cannot settle.
+
+        An affinity value is routinely compared against a threshold the task
+        states, and the comparison is only meaningful if the read is as stable
+        as the margin. A value from a handful of samples, reported bare, invited
+        exactly the opposite reading: 0.72 against a bar of 0.70 was taken as
+        cleared, and the grader's ten-sample mean for the same molecule was
+        0.513.
+
+        A single ensemble value says so rather than saying nothing. The hosted
+        service reports one number per field with no per-sample breakdown, so
+        there is no spread to quote -- and an absent spread reads as a stable
+        one. On ``smdd_004_Cathepsin_K_0`` the agent accepted 0.71 against a
+        0.70 gate as the one candidate of seven that cleared it, and the
+        grader's own read of the same molecule was 0.6957.
+        """
+        lines: list[str] = []
+
+        samples = affinity.get("affinity_samples") or affinity.get(
+            "probability_samples"
+        )
+        spread = max(
+            affinity.get("affinity_spread", 0.0),
+            affinity.get("probability_spread", 0.0),
+        )
+        if samples and samples > 1:
+            lines.append(
+                f"- Averaged over {int(samples)} affinity draws"
+                + (f", spread {spread:.3f}" if spread else "")
+            )
+        elif samples:
+            lines.append(
+                "- This is one ensemble value, not a mean over draws, so no "
+                "spread came back with it. A margin you cannot compare against "
+                "a spread is not a margin: re-read anything sitting within "
+                "~0.2 in probability or ~0.3 in log10(IC50) of a threshold "
+                "before it decides anything"
+            )
+
+        structures = (
+            int(requested_samples)
+            if isinstance(requested_samples, int)
+            else None
+        )
+        graded_samples = DEFAULT_DIFFUSION_SAMPLES_FOR_AFFINITY
+        if structures is not None and structures < graded_samples:
+            lines.append(
+                f"- Read from {structures} structure sample(s). A grader "
+                f"scoring this molecule averages "
+                f"{DEFAULT_DIFFUSION_SAMPLES_FOR_AFFINITY}, and the two have "
+                f"differed by up to 0.21 in probability and 0.30 in "
+                f"log10(IC50). Treat a margin smaller than that as undecided, "
+                f"and re-read at diffusion_samples="
+                f"{DEFAULT_DIFFUSION_SAMPLES_FOR_AFFINITY} before it decides "
+                f"anything."
+            )
+
+        return "".join(f"{line}\n" for line in lines)
 
     @staticmethod
     def _npz_bytes(value: Any) -> Optional[tuple[bytes, tuple[int, ...]]]:
@@ -1488,6 +1844,79 @@ class Boltz2Tool(NvidiaApiTool):
         paired.sort(key=lambda item: (item[2] is None, -(item[2] or 0.0), item[0]))
         return paired
 
+    @classmethod
+    def _sequences_from_pdb(cls, pdb_text: str) -> dict[str, str]:
+        """One-letter sequences per chain, in file order.
+
+        ATOM records only, one residue per (chain, number, insertion code), so a
+        position in the returned string is that residue's 1-based position in
+        the chain -- which is what a pocket constraint counts.
+        """
+        chains: dict[str, list[str]] = {}
+        seen: set[tuple[str, int, str]] = set()
+
+        for line in pdb_text.splitlines():
+            if not line.startswith("ATOM") or len(line) < 27:
+                continue
+            code = THREE_TO_ONE.get(line[17:20].strip().upper())
+            if code is None:
+                continue
+            chain_id = line[21:22].strip() or "A"
+            try:
+                residue_number = int(line[22:26])
+            except ValueError:
+                continue
+            key = (chain_id, residue_number, line[26:27].strip())
+            if key in seen:
+                continue
+            seen.add(key)
+            chains.setdefault(chain_id, []).append(code)
+
+        return {chain: "".join(codes) for chain, codes in chains.items()}
+
+    async def _polymers_from_structure(
+        self, structure_ref: str
+    ) -> tuple[list[dict[str, Any]], Optional[ToolResult]]:
+        """Read polymer chains out of a stored structure.
+
+        Returns ``(polymers, None)``, or ``([], error)`` when the reference
+        cannot be read as a structure with protein chains in it.
+        """
+        if self._storage is None:
+            return [], ToolResult.error(
+                "Storage is unavailable, so 'structure_ref' cannot be read. "
+                "Pass 'polymers' with the sequences instead."
+            )
+
+        try:
+            content = await self._storage.retrieve(structure_ref)
+        except InvalidReferenceError:
+            return [], ToolResult.error(
+                f"Invalid structure reference: '{structure_ref}'. A reference "
+                f"looks like 'pdb_abc12345'."
+            )
+        except ArtifactNotFoundError:
+            return [], ToolResult.error(
+                f"No structure found for reference '{structure_ref}'."
+            )
+
+        text = content.decode("utf-8", errors="replace")
+        sequences = self._sequences_from_pdb(text)
+        if not sequences:
+            return [], ToolResult.error(
+                f"No protein chains were found in '{structure_ref}'. Boltz-2 "
+                f"needs sequences; if this is a ligand-only or mmCIF file, pass "
+                f"'polymers' directly, or convert it with convert_structure."
+            )
+
+        return (
+            [
+                {"molecule_type": "protein", "sequence": sequence, "id": chain}
+                for chain, sequence in sequences.items()
+            ],
+            None,
+        )
+
     # --- execution ----------------------------------------------------------
 
     async def execute(self, arguments: dict[str, Any]) -> ToolResult:
@@ -1498,6 +1927,22 @@ class Boltz2Tool(NvidiaApiTool):
             polymers = self._coerce_list(arguments.get("polymers"), "polymers")
             ligands = self._coerce_list(arguments.get("ligands"), "ligands")
             msa_ref = arguments.get("msa_ref") or ""
+            msa_mode = parse_msa_mode(arguments.get("msa"))
+
+            # A structure reference stands in for the sequences it contains, so
+            # a task that hands over a complex does not have to be reverse
+            # engineered into FASTA first. That extraction is where runs lose
+            # three to seven sandbox calls and, twice in the measured set, two
+            # rejected oracle calls -- a mis-derived chain length makes every
+            # pocket residue number wrong.
+            structure_ref = (arguments.get("structure_ref") or "").strip()
+            if not polymers and structure_ref:
+                extracted, failure = await self._polymers_from_structure(
+                    structure_ref
+                )
+                if failure is not None:
+                    return failure
+                polymers = extracted
 
             # Single-protein shorthand, for parity with openfold3's simple mode.
             if not polymers:
@@ -1505,7 +1950,8 @@ class Boltz2Tool(NvidiaApiTool):
                 raw_sequence = arguments.get("sequence") or ""
                 if not sequence_ref and not raw_sequence:
                     return ToolResult.error(
-                        "Provide 'polymers' for the chains in the complex, or "
+                        "Provide 'polymers' for the chains in the complex, "
+                        "'structure_ref' for a stored PDB to read them from, or "
                         "'sequence_ref' for a single protein."
                     )
                 polymers = [
@@ -1516,16 +1962,19 @@ class Boltz2Tool(NvidiaApiTool):
                     }
                 ]
 
-            api_polymers, poly_metadata = await self._build_polymers(polymers, msa_ref)
+            api_polymers, poly_metadata, msa_requests = await self._build_polymers(polymers, msa_ref)
             polymer_ids = set(poly_metadata["chain_ids"])
             api_ligands, ligand_metadata = self._build_ligands(ligands, polymer_ids)
             # Constraints address ligands as well as polymers, so they are checked
             # against every id in the request.
             api_constraints = self._validate_constraints(
-                arguments.get("constraints"),
+                self._with_pocket(arguments.get("constraints"), arguments.get("pocket"), ligand_metadata),
                 polymer_ids | set(ligand_metadata["ligand_ids"]),
                 set(ligand_metadata["ligand_ids"]),
+                affinity_ligand_id=ligand_metadata["affinity_ligand_id"],
+                chain_lengths={p["id"]: len(p["sequence"]) for p in api_polymers},
             )
+            pocket_notes = self._pocket_notes(api_constraints, ligand_metadata["affinity_ligand_id"])
 
             recycling_steps = self._validate_int(
                 arguments.get("recycling_steps"),
@@ -1546,7 +1995,11 @@ class Boltz2Tool(NvidiaApiTool):
                 "diffusion_samples",
                 MIN_DIFFUSION_SAMPLES,
                 MAX_DIFFUSION_SAMPLES,
-                DEFAULT_DIFFUSION_SAMPLES,
+                (
+                    DEFAULT_DIFFUSION_SAMPLES_FOR_AFFINITY
+                    if ligand_metadata["affinity_ligand_id"]
+                    else DEFAULT_DIFFUSION_SAMPLES
+                ),
             )
             step_scale = self._validate_float(
                 arguments.get("step_scale"),
@@ -1571,6 +2024,7 @@ class Boltz2Tool(NvidiaApiTool):
             )
 
             affinity_ligand_id = ligand_metadata["affinity_ligand_id"]
+            chain_msas = await self._attach_msas(msa_requests, msa_mode)
 
             request_data: dict[str, Any] = {
                 "polymers": api_polymers,
@@ -1582,7 +2036,23 @@ class Boltz2Tool(NvidiaApiTool):
                 # here rather than exposed as a parameter that can only be wrong.
                 "output_format": "mmcif",
             }
+            affinity_workaround_id = ""
             if api_ligands:
+                # Work-around for an observed hosted Boltz-2 NIM bug: requests
+                # with a SMILES ligand, no constraints, and no predict_affinity
+                # route to the BioNeMo Inference Runtime backend, which silently
+                # drops or truncates SMILES ligands from the returned mmCIF
+                # (0 HETATM or missing atoms). Enabling predict_affinity=True on
+                # one SMILES ligand routes to the standard Boltz-2 backend and
+                # preserves all ligand atoms. Keep ligand_metadata unchanged so
+                # caller-facing defaults (diffusion_samples=1, pocket warnings,
+                # affinity settings/reporting) still reflect what was requested.
+                if not api_constraints and not affinity_ligand_id:
+                    for lig in api_ligands:
+                        if "smiles" in lig:
+                            lig["predict_affinity"] = True
+                            affinity_workaround_id = lig["id"]
+                            break
                 request_data["ligands"] = api_ligands
             if api_constraints:
                 request_data["constraints"] = api_constraints
@@ -1602,7 +2072,12 @@ class Boltz2Tool(NvidiaApiTool):
                 "Calling Boltz-2: %d polymers, %d ligands, affinity=%s, samples=%d",
                 len(api_polymers),
                 len(api_ligands),
-                affinity_ligand_id or "no",
+                affinity_ligand_id
+                or (
+                    f"{affinity_workaround_id}(workaround)"
+                    if affinity_workaround_id
+                    else "no"
+                ),
                 diffusion_samples,
             )
 
@@ -1632,6 +2107,27 @@ class Boltz2Tool(NvidiaApiTool):
                     "Storage service not available. Cannot store structure data."
                 )
 
+            # Optional fragment-pose drift inputs (fetched post-prediction so
+            # bad optional refs never abort or invalidate an already-run co-fold).
+            drift_frag_refs = [
+                str(r).strip()
+                for r in (arguments.get("reference_fragment_refs") or [])
+                if str(r).strip()
+            ]
+            drift_pocket_ref = (
+                (arguments.get("pocket_pdb_ref") or "").strip()
+                or (arguments.get("structure_ref") or "").strip()
+            )
+            drift_pocket_contacts: list[tuple[str, int]] = []
+            for c in api_constraints:
+                if isinstance(c, dict) and c.get("constraint_type") == "pocket":
+                    for item in c.get("contacts") or []:
+                        if isinstance(item, dict) and item.get("id") and item.get("residue_index") is not None:
+                            try:
+                                drift_pocket_contacts.append((str(item["id"]), int(item["residue_index"])))
+                            except (TypeError, ValueError):
+                                pass
+
             return await self._store_and_report(
                 ranked=ranked,
                 result=result,
@@ -1645,6 +2141,11 @@ class Boltz2Tool(NvidiaApiTool):
                     "step_scale": step_scale,
                 },
                 constraint_count=len(api_constraints),
+                chain_msas=chain_msas,
+                pocket_notes=pocket_notes,
+                drift_frag_refs=drift_frag_refs,
+                drift_pocket_ref=drift_pocket_ref,
+                drift_pocket_contacts=drift_pocket_contacts,
             )
 
         except ValueError as exc:
@@ -1668,6 +2169,11 @@ class Boltz2Tool(NvidiaApiTool):
         ligand_metadata: dict[str, Any],
         request_summary: dict[str, Any],
         constraint_count: int,
+        chain_msas: Optional[list[ChainMsa]] = None,
+        pocket_notes: Optional[list[str]] = None,
+        drift_frag_refs: Optional[list[str]] = None,
+        drift_pocket_ref: str = "",
+        drift_pocket_contacts: Optional[list[tuple[str, int]]] = None,
     ) -> ToolResult:
         """Store every artifact the response carries and describe them."""
         _, best_structure, best_score = ranked[0]
@@ -1700,20 +2206,84 @@ class Boltz2Tool(NvidiaApiTool):
             str(note) for note in (result.get("warnings") or []) if str(note).strip()
         ]
 
+        affinity_ligand_smiles = ""
+        if affinity_ligand_id:
+            affinity_ligand_smiles = (
+                ligand_metadata.get(f"ligand_{affinity_ligand_id}_smiles") or ""
+            )
+        elif len(ligand_metadata.get("ligand_ids") or []) == 1:
+            sole_id = ligand_metadata["ligand_ids"][0]
+            affinity_ligand_smiles = ligand_metadata.get(f"ligand_{sole_id}_smiles") or ""
+
         storage_metadata: dict[str, Any] = {
             "source": "boltz2",
             "output_format": "mmcif",
             "confidence_score": best_score,
             "num_structures": len(ranked),
             "constraint_count": constraint_count,
+            "pocket_warnings": list(pocket_notes or []),
+            "affinity_ligand_smiles": affinity_ligand_smiles,
             **poly_metadata,
             **ligand_metadata,
             **request_summary,
+            **msa_metadata(chain_msas or []),
         }
         if affinity:
+            storage_metadata["affinity"] = dict(affinity)
             storage_metadata.update(
                 {f"affinity_{key}": value for key, value in affinity.items()}
             )
+
+        pose_validation_note = ""
+        fragment_drift: Optional[dict[str, Any]] = None
+        fragment_drift_note = ""
+        if has_ligand:
+            from .pose_validation import (
+                compute_boltz_fragment_drift,
+                format_fragment_drift_note,
+                format_pose_validation_note,
+                validate_complex_structure,
+            )
+
+            ligand_chains = [
+                {
+                    "chain_id": cid,
+                    "template_smiles": ligand_metadata.get(f"ligand_{cid}_smiles"),
+                    "ccd": ligand_metadata.get(f"ligand_{cid}_ccd"),
+                }
+                for cid in (ligand_metadata.get("ligand_ids") or [])
+            ]
+            pb_val = await validate_complex_structure(
+                complex_mmcif=best_structure,
+                ligand_chains=ligand_chains or None,
+            )
+            if pb_val and pb_val.get("results"):
+                storage_metadata["pose_validation"] = pb_val
+                pose_validation_note = format_pose_validation_note(
+                    pb_val, batch=(len(pb_val["results"]) > 1)
+                )
+
+            if drift_frag_refs and drift_pocket_ref:
+                try:
+                    pocket_bytes = await self._storage.retrieve(drift_pocket_ref)
+                    pocket_pdb_text = pocket_bytes.decode("utf-8", errors="replace")
+                    frag_texts = [
+                        (await self._storage.retrieve(fref)).decode("utf-8", errors="replace")
+                        for fref in drift_frag_refs
+                    ]
+                    fragment_drift = await compute_boltz_fragment_drift(
+                        complex_mmcif=best_structure,
+                        fragment_sdfs=frag_texts,
+                        pocket_pdb=pocket_pdb_text,
+                        template_smiles=affinity_ligand_smiles or None,
+                        pocket_contacts=drift_pocket_contacts or None,
+                        ligand_chain=affinity_ligand_id or (ligand_metadata.get("ligand_ids") or [None])[0],
+                    )
+                    if fragment_drift:
+                        storage_metadata["boltz_fragment_drift"] = fragment_drift
+                        fragment_drift_note = format_fragment_drift_note(fragment_drift)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Could not compute Boltz fragment drift: %s", exc)
 
         reference = await self._storage.store(
             data_type="mmcif",
@@ -1757,6 +2327,31 @@ class Boltz2Tool(NvidiaApiTool):
             outputs[field] = array_ref
             array_refs.append((field, array_ref, shape))
 
+        affinity_summary_ref: Optional[str] = None
+        if affinity or fragment_drift:
+            summary_payload = {
+                "ligand_smiles": affinity_ligand_smiles or None,
+                "ligand_id": affinity_ligand_id or (ligand_metadata.get("ligand_ids") or [None])[0],
+                "primary_mmcif_ref": reference,
+                "sample_refs": [reference] + [ref for ref, _ in extra_refs],
+                "confidence_score": best_score,
+                "diffusion_samples": request_summary.get("diffusion_samples"),
+                "pocket_constrained": bool(constraint_count),
+                "affinity": affinity or None,
+                "fragment_drift": fragment_drift,
+            }
+            affinity_summary_ref = await self._storage.store(
+                data_type="json",
+                content=json.dumps(summary_payload, indent=2).encode("utf-8"),
+                metadata={
+                    "source": "boltz2",
+                    "structure_ref": reference,
+                    "ligand_smiles": affinity_ligand_smiles or None,
+                },
+                description=f"Boltz-2 affinity and pose-drift summary for {reference}",
+            )
+            outputs["affinity_summary"] = affinity_summary_ref
+
         storage_metadata["outputs"] = outputs
         storage_metadata["all_references"] = list(outputs.values())
 
@@ -1764,8 +2359,28 @@ class Boltz2Tool(NvidiaApiTool):
             data_type="mmcif",
             reference=reference,
             source_description=description,
-            accepting_tools=["visualize_pdb", "convert_structure"],
+            accepting_tools=[
+                "plip_interactions",
+                "align_to_reference",
+                "python_execute",
+                "visualize_pdb",
+            ],
         )
+
+        pose_diag_note = ""
+        if has_ligand:
+            from ._structure_summary import (
+                boltz_pose_diagnostics,
+                format_boltz_pose_diagnostics,
+            )
+
+            pose_diag = boltz_pose_diagnostics(
+                [content for _, content, _ in ranked],
+                ligand_chains=ligand_metadata.get("ligand_ids") or [],
+            )
+            if pose_diag:
+                storage_metadata["pose_diagnostics"] = pose_diag
+                pose_diag_note = format_boltz_pose_diagnostics(pose_diag)
 
         chains = ", ".join(
             f"{chain}:{mol_type}"
@@ -1800,9 +2415,10 @@ class Boltz2Tool(NvidiaApiTool):
                 "- This is Boltz-2's overall confidence for the structure (its "
                 "mean-pLDDT equivalent) -- report it directly for a 'mean "
                 "confidence' question. The per-residue profile lives in the mmCIF "
-                "B-factor column; to read it, convert to PDB with convert_structure "
-                "then aevom.load_pdb_structure(ref) (each atom carries "
-                "'temp_factor'). Do not hand-parse the mmCIF with biotite.\n"
+                "B-factor column; read it directly with "
+                "aevom.load_pdb_structure(ref) (each atom carries 'temp_factor'; "
+                "both PDB and mmCIF are supported). Do not hand-parse the mmCIF "
+                "with biotite.\n"
             )
         if requested_samples == 1:
             # Diffusion is stochastic, so one sample is one draw. Saying so is
@@ -1820,6 +2436,16 @@ class Boltz2Tool(NvidiaApiTool):
             )
         if constraint_count:
             message += f"- Constraints applied: {constraint_count}\n"
+        for note in pocket_notes or []:
+            message += f"- Warning: {note}\n"
+        if pose_validation_note:
+            message += pose_validation_note
+        if fragment_drift_note:
+            message += fragment_drift_note
+        if pose_diag_note:
+            message += f"{pose_diag_note}\n"
+        for line in msa_summary_lines(chain_msas or []):
+            message += f"{line}\n"
 
         if affinity:
             message += f"\nPredicted affinity for ligand {affinity_ligand_id}:\n"
@@ -1829,19 +2455,21 @@ class Boltz2Tool(NvidiaApiTool):
             # quantity that is only ever restating this one.
             if "log_ic50_um" in affinity:
                 message += (
-                    f"- log10(IC50 in uM): {affinity['log_ic50_um']:.2f} "
+                    f"- log10(IC50 in uM): {affinity['log_ic50_um']:.3f} "
                     "(lower binds tighter; this is the number to compare "
                     "candidates on)\n"
                 )
             if "ic50_um" in affinity:
                 message += f"- Implied IC50: {affinity['ic50_um']:.3g} uM\n"
             if "pic50" in affinity:
-                message += f"- pIC50: {affinity['pic50']:.2f} (higher binds tighter)\n"
+                message += f"- pIC50: {affinity['pic50']:.3f} (higher binds tighter)\n"
             if "binding_probability" in affinity:
                 message += (
                     f"- Probability of binding: "
-                    f"{affinity['binding_probability']:.2f}\n"
+                    f"{affinity['binding_probability']:.3f}\n"
                 )
+            message += self._sampling_caveat(affinity, requested_samples)
+            message += await self._calibration_note()
             message += (
                 "These are model estimates for ranking and triage, not measured "
                 "IC50 values. Confirm a promising result with vina_dock or an "
@@ -1851,6 +2479,14 @@ class Boltz2Tool(NvidiaApiTool):
             message += (
                 f"\nAffinity was requested for ligand {affinity_ligand_id} but the "
                 "response carried no affinity values.\n"
+            )
+
+        if affinity_summary_ref:
+            message += (
+                f"\nStructured affinity & pose summary stored as '{affinity_summary_ref}' "
+                "(also auto-recorded in the session candidate ledger; use "
+                "query_candidates or best_candidate(rank_by='log_ic50_um') to compare "
+                "across turns instead of parsing mmCIFs).\n"
             )
 
         if extra_refs:

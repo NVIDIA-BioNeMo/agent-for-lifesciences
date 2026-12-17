@@ -131,3 +131,63 @@ class TestTier3Skipped:
     def test_anext_not_available(self):
         result = execute_code("result = anext")
         assert result["success"] is False
+
+
+class TestArrayAndFrameWrites:
+    """Item assignment into arrays and frames is analysis, not an escape."""
+
+    @pytest.mark.parametrize("code, expected", [
+        ("import numpy as np\na = np.zeros(3)\na[0] = 1\nresult = a.tolist()", [1.0, 0.0, 0.0]),
+        ("import numpy as np\na = np.zeros(3)\na[a < 1] = 2\nresult = a.tolist()", [2.0, 2.0, 2.0]),
+        ("import numpy as np\na = np.zeros((2, 2))\na[:, 0] = 5\nresult = a.tolist()", [[5.0, 0.0], [5.0, 0.0]]),
+    ])
+    def test_numpy_item_assignment(self, code, expected):
+        result = execute_code(code)
+        assert result["success"] is True, result["error"]
+        assert result["result"] == expected
+
+    def test_pandas_column_assignment(self):
+        result = execute_code("import pandas as pd\ndf = pd.DataFrame({'a': [1, 2]})\ndf['b'] = df['a'] * 2\nresult = df['b'].tolist()")
+        assert result["success"] is True, result["error"]
+        assert result["result"] == [2, 4]
+
+    def test_other_objects_stay_read_only(self):
+        result = execute_code("import json\njson.dumps = None")
+        assert result["success"] is False
+        assert "Write operations are restricted" in result["error"]
+        assert "module" in result["error"]
+
+    def test_error_names_rejected_object_type(self):
+        class ReadOnlyBox:
+            x = 1
+
+        result = execute_code("box.x = 2", context={"box": ReadOnlyBox()})
+        assert result["success"] is False
+        assert "Write operations are restricted" in result["error"]
+        assert "ReadOnlyBox" in result["error"]
+
+    def test_builtins_import_remains_blocked_for_user_code(self):
+        from RestrictedPython import compile_restricted
+        from app.sandbox import (
+            ScientificComputingTransformer,
+            _SAFE_BUILTINS_MODULE,
+            _guarded_import,
+        )
+
+        res = execute_code("import builtins")
+        assert res["success"] is False
+
+        # RestrictedPython reserves `builtins` at compile time, and _guarded_import
+        # rejects Python bytecode fromlist shapes (None or tuple).
+        with pytest.raises(SyntaxError):
+            compile_restricted(
+                "import builtins", "<test>", "exec", policy=ScientificComputingTransformer
+            )
+        for fl in (None, ("open",)):
+            with pytest.raises(ImportError):
+                _guarded_import("builtins", {}, {}, fl, 0)
+
+        # And the C-API fallback module itself never contains dangerous builtins.
+        for forbidden in ("open", "eval", "exec", "compile", "__import__", "globals", "locals", "vars"):
+            assert not hasattr(_SAFE_BUILTINS_MODULE, forbidden)
+

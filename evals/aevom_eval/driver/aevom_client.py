@@ -88,6 +88,15 @@ class AevomClient:
             f"{self.base_url}/api/chat", payload, timeout=timeout, token=self.owner_token
         )
 
+    def jobs(self, session_id: str) -> list[dict]:
+        """The session's background jobs, as the frontend's Task strip reads them."""
+        body = get_json(
+            f"{self.base_url}/api/jobs?session_id={session_id}",
+            timeout=30.0,
+            token=self.owner_token,
+        )
+        return (body or {}).get("jobs") or []
+
     def conversation(self, session_id: str) -> dict:
         return get_json(
             f"{self.base_url}/api/conversation/{session_id}",

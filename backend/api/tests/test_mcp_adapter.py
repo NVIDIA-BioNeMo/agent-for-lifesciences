@@ -300,6 +300,116 @@ class TestRegexDetectorInputs:
         assert len(results) == 0
 
 
+class TestConstrainedStringParams:
+    """Strings limited to a fixed set or a few characters are not heavy data.
+
+    Name and description patterns match on words like "amino acid" or "DNA",
+    which also appear in the schema of a one-letter residue code or a
+    "dna"/"rna" switch. A declared enum or a small maxLength rules those out.
+    """
+
+    @pytest.fixture
+    def detector(self):
+        return RegexDetector()
+
+    @staticmethod
+    def _schema(**props):
+        return {"type": "object", "properties": props}
+
+    @pytest.mark.asyncio
+    async def test_plain_string_residue_code_is_still_flagged(self, detector):
+        """Baseline: without a constraint the name pattern fires (unchanged)."""
+        schema = self._schema(
+            amino_acid={"type": "string", "description": "Single-letter amino acid code"}
+        )
+        results = await detector.detect_inputs(schema)
+        assert [(r.param_name, r.detected_type) for r in results] == [
+            ("amino_acid", "sequence")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_enum_residue_code_is_not_heavy(self, detector):
+        schema = self._schema(
+            amino_acid={
+                "type": "string",
+                "enum": list("ACDEFGHIKLMNPQRSTVWY") + ["*"],
+                "description": "Single-letter amino acid code",
+            }
+        )
+        assert await detector.detect_inputs(schema) == []
+
+    @pytest.mark.asyncio
+    async def test_enum_dna_rna_switch_is_not_heavy(self, detector):
+        schema = self._schema(
+            seq_type={
+                "type": "string",
+                "enum": ["dna", "rna"],
+                "description": '"dna" (default) or "rna", for display only.',
+            }
+        )
+        assert await detector.detect_inputs(schema) == []
+
+    @pytest.mark.asyncio
+    async def test_enum_wins_over_an_exact_name_match(self, detector):
+        schema = self._schema(
+            sequence={"type": "string", "enum": ["a", "b"], "description": "protein sequence"}
+        )
+        assert await detector.detect_inputs(schema) == []
+
+    @pytest.mark.asyncio
+    async def test_short_max_length_is_not_heavy(self, detector):
+        schema = self._schema(
+            amino_acid={"type": "string", "maxLength": 1, "description": "residue code"}
+        )
+        assert await detector.detect_inputs(schema) == []
+
+    @pytest.mark.asyncio
+    async def test_max_length_at_the_cutoff_is_still_checked(self, detector):
+        schema = self._schema(
+            dna_sequence={"type": "string", "maxLength": 20, "description": "DNA sequence"}
+        )
+        results = await detector.detect_inputs(schema)
+        assert [(r.param_name, r.detected_type) for r in results] == [
+            ("dna_sequence", "dna")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_large_max_length_is_still_heavy(self, detector):
+        schema = self._schema(
+            smiles={"type": "string", "maxLength": 10000, "description": "molecule"}
+        )
+        results = await detector.detect_inputs(schema)
+        assert [(r.param_name, r.detected_type) for r in results] == [("smiles", "smiles")]
+
+    @pytest.mark.asyncio
+    async def test_free_text_sequence_is_still_heavy(self, detector):
+        schema = self._schema(
+            dna_sequence={"type": "string", "description": "DNA sequence to score"}
+        )
+        results = await detector.detect_inputs(schema)
+        assert [(r.param_name, r.detected_type) for r in results] == [
+            ("dna_sequence", "dna")
+        ]
+
+    @pytest.mark.asyncio
+    async def test_constraint_only_affects_its_own_parameter(self, detector):
+        schema = self._schema(
+            seq_type={"type": "string", "enum": ["dna", "rna"], "description": "dna or rna"},
+            ref_seq={"type": "string", "description": "Wild-type DNA codon sequence"},
+        )
+        results = await detector.detect_inputs(schema)
+        assert [(r.param_name, r.detected_type) for r in results] == [("ref_seq", "dna")]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", [True, "5", None, 1.5])
+    async def test_malformed_max_length_does_not_skip_or_crash(self, detector, bad):
+        schema = self._schema(
+            dna_sequence={"type": "string", "maxLength": bad, "description": "DNA sequence"}
+        )
+        results = await detector.detect_inputs(schema)
+        assert [r.param_name for r in results] == ["dna_sequence"]
+
+
 # ---------------------------------------------------------------------------
 # Coverage of every first-class data type, and pattern ordering
 # ---------------------------------------------------------------------------

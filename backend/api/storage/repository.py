@@ -23,10 +23,12 @@ from abc import ABC, abstractmethod
 from datetime import datetime
 from typing import Any, Optional
 
-from sqlalchemy import delete, or_, select
+from sqlalchemy import delete, func, or_, select
+from sqlalchemy.orm import defer
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api.db.models import DataArtifact
+from api.db.session_lock import serialized_on_session
 from .envelope import extract_envelope_fields
 
 
@@ -38,13 +40,21 @@ class AbstractDataArtifactRepository(ABC):
         self,
         artifact_id: str,
         data_type: str,
-        content: bytes,
+        content: Optional[bytes],
         metadata: Optional[dict[str, Any]] = None,
         description: Optional[str] = None,
         expires_at: Optional[datetime] = None,
         session_id: Optional[str] = None,
+        storage_uri: Optional[str] = None,
+        size_bytes: Optional[int] = None,
+        created_at: Optional[datetime] = None,
     ) -> DataArtifact:
-        """Create a new data artifact."""
+        """Create a new data artifact.
+
+        Exactly one of ``content`` and ``storage_uri`` is given: the bytes are
+        either in the row or in a blob store (ADR 0002). ``created_at`` is
+        given only when restoring a saved session; otherwise it is now.
+        """
         pass
     
     @abstractmethod
@@ -95,17 +105,49 @@ class AbstractDataArtifactRepository(ABC):
         self,
         query: str | None = None,
         data_type: str | None = None,
-        limit: int = 20,
+        limit: int | None = 20,
         session_id: str | None = None,
     ) -> list[DataArtifact]:
         """Find artifacts by description, reference, or type (metadata only)."""
         pass
 
+    @abstractmethod
+    async def total_bytes(self, session_id: str) -> int:
+        """Bytes a session's live artifacts hold, wherever they are stored."""
+        pass
 
+    @abstractmethod
+    async def usage(self) -> tuple[int, int]:
+        """(bytes, sessions) held by every live artifact in the deployment."""
+        pass
+
+    @abstractmethod
+    async def list_expired(self) -> list[DataArtifact]:
+        """Expired artifacts (metadata only), so their blobs can be deleted too."""
+        pass
+
+    @abstractmethod
+    async def delete_by_storage_uris(self, uris: list[str]) -> int:
+        """Delete the rows whose bytes are at ``uris``. Returns count deleted."""
+        pass
+
+    @abstractmethod
+    async def update_metadata(self, artifact_id: str, patch: dict[str, Any]) -> bool:
+        """Merge ``patch`` into an artifact's metadata. Content is never touched.
+
+        Only an artifact's own index (an SDF's record count and manifest) is
+        written this way; everything else about an artifact is fixed at store.
+        """
+        pass
+
+
+@serialized_on_session
 class DataArtifactRepository(AbstractDataArtifactRepository):
     """SQLAlchemy implementation of data artifact repository.
     
-    Provides CRUD operations for data artifacts stored in PostgreSQL.
+    Provides CRUD operations for data artifacts stored in PostgreSQL. Every
+    method holds its session's lock (see api.db.session_lock): the request's
+    session is shared by tool calls LangGraph runs concurrently.
     """
     
     def __init__(self, session: AsyncSession):
@@ -120,21 +162,27 @@ class DataArtifactRepository(AbstractDataArtifactRepository):
         self,
         artifact_id: str,
         data_type: str,
-        content: bytes,
+        content: Optional[bytes],
         metadata: Optional[dict[str, Any]] = None,
         description: Optional[str] = None,
         expires_at: Optional[datetime] = None,
         session_id: Optional[str] = None,
+        storage_uri: Optional[str] = None,
+        size_bytes: Optional[int] = None,
+        created_at: Optional[datetime] = None,
     ) -> DataArtifact:
         envelope = extract_envelope_fields(metadata)
         artifact = DataArtifact(
             id=artifact_id,
             data_type=data_type,
             content=content,
+            storage_uri=storage_uri,
+            size_bytes=size_bytes if size_bytes is not None else (len(content) if content is not None else None),
             description=description,
             metadata_json=metadata or {},
             session_id=session_id,
             expires_at=expires_at,
+            **({"created_at": created_at} if created_at is not None else {}),
             provenance_json=envelope.get("provenance"),
             units=envelope.get("units"),
             uncertainty=envelope.get("uncertainty"),
@@ -211,7 +259,7 @@ class DataArtifactRepository(AbstractDataArtifactRepository):
     
     async def list_all(self, limit: int = 50, session_id: str | None = None) -> list[DataArtifact]:
         now = datetime.utcnow()
-        query = select(DataArtifact).where(
+        query = select(DataArtifact).options(defer(DataArtifact.content)).where(
             or_(DataArtifact.expires_at.is_(None), DataArtifact.expires_at > now)
         )
         if session_id is not None:
@@ -239,18 +287,16 @@ class DataArtifactRepository(AbstractDataArtifactRepository):
         self,
         query: str | None = None,
         data_type: str | None = None,
-        limit: int = 20,
+        limit: int | None = 20,
         session_id: str | None = None,
     ) -> list[DataArtifact]:
         """Find artifacts by description, reference, or type.
 
-        Content is loaded along with the row -- the column is on the same
-        table -- but callers are expected to read metadata only. Pulling
-        payloads into the prompt is the thing the reference pattern exists to
-        avoid.
+        Content is not loaded: callers read metadata only. Pulling payloads
+        into the prompt is the thing the reference pattern exists to avoid.
         """
         now = datetime.utcnow()
-        statement = select(DataArtifact).where(
+        statement = select(DataArtifact).options(defer(DataArtifact.content)).where(
             or_(DataArtifact.expires_at.is_(None), DataArtifact.expires_at > now)
         )
         if session_id is not None:
@@ -268,9 +314,53 @@ class DataArtifactRepository(AbstractDataArtifactRepository):
                 )
             )
 
-        statement = statement.order_by(DataArtifact.created_at.desc()).limit(limit)
+        statement = statement.order_by(DataArtifact.created_at.desc())
+        if limit is not None:
+            statement = statement.limit(limit)
         result = await self._session.execute(statement)
         return list(result.scalars().all())
 
+    async def total_bytes(self, session_id: str) -> int:
+        result = await self._session.execute(
+            select(func.coalesce(func.sum(DataArtifact.size_bytes), 0)).where(
+                DataArtifact.session_id == session_id
+            )
+        )
+        return int(result.scalar_one())
 
+    async def usage(self) -> tuple[int, int]:
+        result = await self._session.execute(
+            select(
+                func.coalesce(func.sum(DataArtifact.size_bytes), 0),
+                func.count(func.distinct(DataArtifact.session_id)),
+            )
+        )
+        total, sessions = result.one()
+        return int(total), int(sessions)
 
+    async def list_expired(self) -> list[DataArtifact]:
+        result = await self._session.execute(
+            select(DataArtifact)
+            .options(defer(DataArtifact.content))
+            .where(DataArtifact.expires_at.isnot(None), DataArtifact.expires_at < datetime.utcnow())
+        )
+        return list(result.scalars().all())
+
+    async def delete_by_storage_uris(self, uris: list[str]) -> int:
+        if not uris:
+            return 0
+        result = await self._session.execute(
+            delete(DataArtifact).where(DataArtifact.storage_uri.in_(uris))
+        )
+        await self._session.flush()
+        return result.rowcount
+
+    async def update_metadata(self, artifact_id: str, patch: dict[str, Any]) -> bool:
+        artifact = await self.get(artifact_id)
+        if artifact is None:
+            return False
+        # Reassigned rather than mutated: SQLAlchemy does not see changes made
+        # inside a plain JSON column's dict.
+        artifact.metadata_json = {**(artifact.metadata_json or {}), **patch}
+        await self._session.flush()
+        return True

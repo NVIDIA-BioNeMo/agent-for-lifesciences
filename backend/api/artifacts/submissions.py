@@ -41,6 +41,7 @@ def build_submission_record(
     artifact_data_type: str,
     label: Optional[str] = None,
     notes: Optional[str] = None,
+    criteria: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     """Build the JSON body of a submission record.
 
@@ -50,17 +51,25 @@ def build_submission_record(
             format without parsing the reference.
         label: Short human-facing name for the deliverable.
         notes: The agent's own account of why this is the answer.
+        criteria: Verdicts from the pre-submission check, when the agent stated
+            the task's requirements. Recorded in the body rather than the
+            metadata because it is evidence about the answer rather than
+            something a submission listing filters on -- and because a
+            submission made over a known failure should say so permanently.
 
     Returns:
         A JSON-serializable dict.
     """
-    return {
+    record: dict[str, Any] = {
         "artifact_ref": artifact_ref,
         "data_type": artifact_data_type,
         "label": label or "",
         "notes": notes or "",
         "submitted_at": datetime.now(timezone.utc).isoformat(),
     }
+    if criteria:
+        record["criteria"] = criteria
+    return record
 
 
 def build_submission_metadata(

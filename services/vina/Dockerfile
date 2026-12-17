@@ -40,6 +40,32 @@ COPY conformer_worker/pins.env conformer_worker/build_env.sh conformer_worker/in
 RUN bash /build/conformer_worker/build_env.sh
 
 # =============================================================================
+# AutoGrid4 builder (shared by cpu-final and gpu-final, amd64 and arm64)
+#
+# Built on ubuntu:22.04 (glibc 2.35) with static libstdc++/libgcc so the same
+# binary runs cleanly on both gpu-final (ubuntu:22.04) and cpu-final (Debian).
+# Required for AutoDock4 (--scoring ad4 --maps) and Forli & Olson hydrated
+# docking (W.map synthesized from OA.map + HD.map).
+# =============================================================================
+FROM ubuntu:22.04 AS autogrid
+ARG AUTOGRID_REF=v4.2.9
+ARG AUTOGRID_COMMIT=6d2847beaeac8ff43ca99094707fd74e3ca1ff37
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      ca-certificates git autoconf automake make g++ tcsh \
+    && rm -rf /var/lib/apt/lists/* \
+    && git clone -q --depth 1 --branch "$AUTOGRID_REF" https://github.com/ccsb-scripps/AutoGrid.git /tmp/autogrid \
+    && [ "$(git -C /tmp/autogrid rev-parse HEAD)" = "$AUTOGRID_COMMIT" ] \
+    && cd /tmp/autogrid \
+    && autoreconf -fi \
+    && ./configure CXXFLAGS="-O2" LDFLAGS="-static-libgcc -static-libstdc++" \
+    && make -j"$(nproc)" \
+    && install -m 0755 autogrid4 /usr/local/bin/autogrid4 \
+    && install -d /usr/local/share/autogrid \
+    && install -m 0644 ad4_shared/AD4_parameters.dat /usr/local/share/autogrid/AD4_parameters.dat \
+    && /usr/local/bin/autogrid4 --version \
+    && rm -rf /tmp/autogrid
+
+# =============================================================================
 # CPU-only stage: Uses pre-built Vina binary
 # =============================================================================
 FROM python:3.11-slim AS cpu-final
@@ -50,10 +76,11 @@ ARG TARGETARCH
 
 WORKDIR /app
 
-# Install system dependencies including OpenBabel runtime libs
+# Install system dependencies including OpenBabel and AutoGrid4 OpenMP runtime libs
 RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     wget \
+    libgomp1 \
     libxrender1 \
     libxext6 \
     && rm -rf /var/lib/apt/lists/*
@@ -71,6 +98,11 @@ RUN case "${TARGETARCH:-$(dpkg --print-architecture)}" in \
     chmod +x /usr/local/bin/vina && \
     /usr/local/bin/vina --version
 
+# AutoGrid4 for AD4 scoring & hydrated (W.map) docking
+COPY --from=autogrid /usr/local/bin/autogrid4 /usr/local/bin/autogrid4
+COPY --from=autogrid /usr/local/share/autogrid/AD4_parameters.dat /usr/local/share/autogrid/AD4_parameters.dat
+RUN /usr/local/bin/autogrid4 --version
+
 # Copy requirements first for layer caching
 COPY requirements.txt .
 
@@ -78,13 +110,19 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application code. The worker script ships for parity, but this image has
-# no worker environment: VINA_GPU=true here falls back to RDKit with a logged reason.
+# no worker environment: asking for unidock here falls back to RDKit with a
+# logged reason.
 COPY app/ ./app/
 COPY conformer_worker/ ./conformer_worker/
 
-# Set environment variables for CPU mode
-ENV VINA_GPU=false
+# No AEVOM_DOCKING_ENGINE here on purpose. The code already defaults to CPU
+# Vina, which is the only engine this image carries, and baking the variable
+# would make the image outrank an operator passing the deprecated
+# `VINA_GPU=true` -- silently giving them CPU Vina, which is the one breakage
+# the alias exists to prevent. The run context (compose, Helm, k8s) sets it.
 ENV VINA_BINARY=/usr/local/bin/vina
+ENV AUTOGRID_BINARY=/usr/local/bin/autogrid4
+ENV AD4_PARAMETERS_FILE=/usr/local/share/autogrid/AD4_parameters.dat
 
 # Expose port
 EXPOSE 8000
@@ -190,6 +228,11 @@ COPY --from=unidock /usr/local/bin/unidock /usr/local/bin/unidock
 RUN missing="$(ldd /usr/local/bin/unidock | grep 'not found' | grep -v 'libcuda\.so\.1' || true)" \
     && if [ -n "$missing" ]; then echo "unidock has unresolved libraries: $missing" >&2; exit 1; fi
 
+# AutoGrid4 for AD4 scoring & hydrated (W.map) docking
+COPY --from=autogrid /usr/local/bin/autogrid4 /usr/local/bin/autogrid4
+COPY --from=autogrid /usr/local/share/autogrid/AD4_parameters.dat /usr/local/share/autogrid/AD4_parameters.dat
+RUN /usr/local/bin/autogrid4 --version
+
 # Python requirements for the service process (pip RDKit, Meeko, Open Babel).
 # nvMolKit, torch and CUDA libraries are NOT installed here.
 COPY requirements.txt .
@@ -203,9 +246,13 @@ COPY --from=conformer-worker-env /opt/aevom-conformer-worker /opt/aevom-conforme
 COPY app/ ./app/
 COPY conformer_worker/ ./conformer_worker/
 
-# Set environment variables for GPU mode
-ENV VINA_GPU=true
+# Not baked, for the reason given in cpu-final: an image-level default would
+# outrank a deployment still passing the deprecated `VINA_GPU`. This image
+# carries `unidock`; docker-compose.gpu.yml, the Helm values and the training
+# configs are what select it.
 ENV VINA_BINARY=/usr/local/bin/vina
+ENV AUTOGRID_BINARY=/usr/local/bin/autogrid4
+ENV AD4_PARAMETERS_FILE=/usr/local/share/autogrid/AD4_parameters.dat
 ENV UNIDOCK_BINARY=/usr/local/bin/unidock
 ENV LD_LIBRARY_PATH="/usr/local/cuda/lib64:${LD_LIBRARY_PATH}"
 ENV CONFORMER_WORKER_PYTHON=/opt/aevom-conformer-worker/bin/python

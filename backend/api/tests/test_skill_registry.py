@@ -48,13 +48,33 @@ class TestBuiltinSkillLoading:
     def test_fragment_assembly_names_only_tools_that_exist(self):
         # A skill naming a tool that is not registered tells the model to call
         # something it cannot call.
-        from api.tools.registry import get_registry
+        import os
+        from api.tools.registry import ToolRegistry, _register_default_tools
+
+        prev_md = os.environ.get("MD_SERVICE_URL")
+        prev_gnina = os.environ.get("GNINA_SERVICE_URL")
+        os.environ["MD_SERVICE_URL"] = "http://md:8000"
+        os.environ["GNINA_SERVICE_URL"] = "http://gnina:8000"
+        try:
+            tool_reg = ToolRegistry()
+            _register_default_tools(tool_reg)
+        finally:
+            if prev_md is None:
+                os.environ.pop("MD_SERVICE_URL", None)
+            else:
+                os.environ["MD_SERVICE_URL"] = prev_md
+            if prev_gnina is None:
+                os.environ.pop("GNINA_SERVICE_URL", None)
+            else:
+                os.environ["GNINA_SERVICE_URL"] = prev_gnina
 
         registry = SkillRegistry()
         registry.load_builtin_skills()
-        skill = registry.get("fragment-assembly")
-
-        assert set(skill.allowed_tools) <= set(get_registry().tool_names)
+        for skill in registry.list():
+            assert set(skill.allowed_tools) <= set(tool_reg._tools.keys()), (
+                f"Skill {skill.id!r} names unregistered allowed_tools: "
+                f"{set(skill.allowed_tools) - set(tool_reg._tools.keys())}"
+            )
 
     def test_load_is_idempotent(self):
         registry = SkillRegistry()

@@ -220,3 +220,193 @@ class TestRequestValidation:
             ligand="NAG",
         )
         assert body["structures"][0]["designated"].startswith("NAG")
+
+
+class TestAlignEndpoint:
+    """The HTTP surface of the superposition. Its arithmetic is test_align.py.
+
+    Worth pinning separately because this is the path `align_to_reference`
+    takes, and because a failure here has to come back as an error field rather
+    than a 500 -- the two structures are supplied by a model, so "these are not
+    the same target" is an ordinary outcome and not a bug.
+    """
+
+    def test_aligns_a_structure_on_itself(self, client, structure):
+        response = client.post(
+            "/align",
+            json={"reference_pdb": structure, "candidate_pdb": structure},
+        )
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["success"]
+        assert body["rmsd"] == pytest.approx(0.0, abs=1e-3)
+        assert body["matched_residues"] > 10
+        assert body["overlay_pdb"]
+
+    def test_the_overlay_puts_the_ligands_on_reserved_chains(
+        self, client, structure
+    ):
+        body = client.post(
+            "/align",
+            json={"reference_pdb": structure, "candidate_pdb": structure},
+        ).json()
+        chains = {
+            line[21]
+            for line in body["overlay_pdb"].splitlines()
+            if line.startswith("HETATM")
+        }
+        assert chains == {body["reference_ligand_chain"], body["candidate_ligand_chain"]}
+
+    def test_contact_points_come_back_as_displacements(self, client, structure):
+        reference = post(client, structures=[{"name": "ref", "content": structure}])
+        points = reference["contact_points"]
+        assert points, "the reference profile should carry contact points"
+        body = client.post(
+            "/align",
+            json={
+                "reference_pdb": structure,
+                "candidate_pdb": structure,
+                "contact_points": points,
+            },
+        ).json()
+        assert len(body["displacements"]) == len(points)
+        # Aligned against itself, every contact must read as reproduced -- which
+        # is the calibration the "reached" bar exists to satisfy.
+        assert body["num_far"] == 0
+        assert body["num_reached"] + body["num_near"] == len(points)
+
+    def test_a_structure_with_no_ligand_is_an_error_not_a_crash(
+        self, client, structure
+    ):
+        receptor_only = "\n".join(
+            line for line in structure.splitlines() if not line.startswith("HETATM")
+        )
+        body = client.post(
+            "/align",
+            json={"reference_pdb": structure, "candidate_pdb": receptor_only},
+        ).json()
+        assert body["success"] is False
+        assert "ligand" in body["error"]
+
+    def test_unparseable_input_is_an_error_not_a_crash(self, client, structure):
+        body = client.post(
+            "/align",
+            json={"reference_pdb": structure, "candidate_pdb": "not a structure"},
+        ).json()
+        assert body["success"] is False
+        assert body["error"]
+
+    def test_rejects_an_out_of_range_pocket_radius(self, client, structure):
+        response = client.post(
+            "/align",
+            json={
+                "reference_pdb": structure,
+                "candidate_pdb": structure,
+                "pocket_radius": 0.0,
+            },
+        )
+        assert response.status_code == 422
+
+
+class TestTheOverlayComesWithTheComparison:
+    """A reference structure gets superposed, not just fingerprinted.
+
+    The comparison is the answer and the overlay illustrates it, so a pair that
+    will not superpose has to leave the comparison intact -- which is why the
+    overlay is None rather than an error when the fit fails.
+    """
+
+    def test_a_reference_structure_produces_an_overlay(self, client, structure):
+        body = post(
+            client,
+            structures=[{"name": "pose", "content": structure}],
+            reference_structures=[{"name": "ref", "content": structure}],
+            ligand=DONEPEZIL,
+        )
+        assert body["overlay"]["overlay_pdb"]
+        assert body["overlay"]["rmsd"] == pytest.approx(0.0, abs=1e-3)
+
+    def test_the_overlay_measures_the_target_contacts(self, client, structure):
+        body = post(
+            client,
+            structures=[{"name": "pose", "content": structure}],
+            reference_structures=[{"name": "ref", "content": structure}],
+            ligand=DONEPEZIL,
+        )
+        target = body["reference"]["class_fingerprint"]
+        assert len(body["overlay"]["displacements"]) == len(target)
+        # Compared against itself, nothing can be in the wrong subpocket.
+        assert body["overlay"]["num_far"] == 0
+
+    def test_a_hand_quoted_fingerprint_gets_no_overlay(self, client, structure):
+        body = post(
+            client,
+            structures=[{"name": "pose", "content": structure}],
+            reference_fingerprint=["A:84:aromatic"],
+        )
+        assert body["comparison"] is not None
+        assert body["overlay"] is None
+
+    def test_an_unalignable_reference_leaves_the_comparison_standing(
+        self, client, structure
+    ):
+        # The reference profiles fine but its receptor is stripped, so there is
+        # nothing to superpose on. The fingerprint comparison must survive it.
+        ligand_only = "\n".join(
+            line for line in structure.splitlines() if not line.startswith("ATOM")
+        )
+        body = post(
+            client,
+            structures=[{"name": "pose", "content": structure}],
+            reference_structures=[{"name": "ref", "content": ligand_only}],
+        )
+        assert body["success"]
+        assert body["overlay"] is None
+
+
+class TestTheComparisonDeclaresItsEnsemble:
+    """Whether this is the quantity a grader folding ten samples computes.
+
+    A fold over one structure keeps every contact that pose made, so a
+    one-against-one comparison is a different measurement from a ten-against-ten
+    one. The counts travel with the result so the caller can say so.
+    """
+
+    def test_a_single_pose_comparison_is_not_grader_comparable(
+        self, client, structure
+    ):
+        body = post(
+            client,
+            structures=[{"name": "pose", "content": structure}],
+            reference_structures=[{"name": "ref", "content": structure}],
+            ligand=DONEPEZIL,
+        )
+        assert body["comparison"]["candidate_structures"] == 1
+        assert body["comparison"]["reference_structures"] == 1
+        assert body["comparison"]["graded_comparable"] is False
+
+    def test_a_full_ensemble_is_grader_comparable(self, client, structure):
+        ten = [{"name": f"pose{i}", "content": structure} for i in range(10)]
+        body = post(
+            client,
+            structures=ten,
+            reference_structures=ten,
+            ligand=DONEPEZIL,
+        )
+        assert body["comparison"]["candidate_structures"] == 10
+        assert body["comparison"]["reference_structures"] == 10
+        assert body["comparison"]["graded_comparable"] is True
+
+    def test_a_hand_quoted_fingerprint_counts_as_grader_sized(
+        self, client, structure
+    ):
+        # The caller supplied the target directly; where it came from is not
+        # something this can second-guess, and warning about it would cry wolf.
+        ten = [{"name": f"pose{i}", "content": structure} for i in range(10)]
+        body = post(
+            client,
+            structures=ten,
+            reference_fingerprint=["A:84:aromatic"],
+        )
+        assert body["comparison"]["reference_structures"] == 10
+        assert body["comparison"]["graded_comparable"] is True

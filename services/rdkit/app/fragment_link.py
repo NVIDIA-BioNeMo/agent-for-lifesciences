@@ -154,30 +154,157 @@ PROXIMITY_SCALE = 6.0
 # =============================================================================
 
 
-def parse_pocket_coords(pdb_text: str) -> np.ndarray:
-    """Heavy-atom coordinates from a PDB, as an (N, 3) array.
+_BACKBONE_POLAR = frozenset({"N", "O", "OXT"})
+_POLAR_ELEMENTS = frozenset({"N", "O", "S"})
+
+
+def parse_pocket_atoms(pdb_text: str) -> tuple[np.ndarray, list[dict]]:
+    """Heavy-atom coordinates and residue/atom metadata from a PDB.
 
     A hand-rolled column parse rather than ``Chem.MolFromPDBBlock`` because the
-    only thing wanted is coordinates, and RDKit's PDB reader returns None for
-    the truncated pockets and non-standard residues that turn up in practice --
-    turning "the clash check has no protein" into "the request failed".
-    Hydrogens and waters are dropped: contacts are judged heavy-atom to
-    heavy-atom, and a crystallographic water is not a wall.
+    only thing wanted is coordinates and atom labels, and RDKit's PDB reader
+    returns None for the truncated pockets and non-standard residues that turn
+    up in practice. Hydrogens and waters are dropped: contacts are judged
+    heavy-atom to heavy-atom, and a crystallographic water is not a wall.
     """
     coords: list[tuple[float, float, float]] = []
+    atoms: list[dict] = []
     for line in pdb_text.splitlines():
-        if not line.startswith(("ATOM", "HETATM")):
+        if not line.startswith(("ATOM", "HETATM")) or len(line) < 54:
             continue
-        if line[17:20].strip().upper() in ("HOH", "WAT", "DOD"):
+        resname = line[17:20].strip().upper()
+        if resname in ("HOH", "WAT", "DOD"):
             continue
-        element = line[76:78].strip() or line[12:16].strip()[:1]
-        if element.upper() in ("H", "D"):
+        atom_name = line[12:16].strip()
+        element = (line[76:78].strip() or atom_name[:1]).upper()
+        if element in ("H", "D"):
             continue
         try:
-            coords.append((float(line[30:38]), float(line[38:46]), float(line[46:54])))
+            x, y, z = float(line[30:38]), float(line[38:46]), float(line[46:54])
         except (ValueError, IndexError):
             continue
-    return np.array(coords, dtype=float) if coords else np.zeros((0, 3))
+        coords.append((x, y, z))
+        atoms.append(
+            {
+                "chain": line[21:22].strip() or "A",
+                "resseq": line[22:26].strip(),
+                "resname": resname,
+                "atom_name": atom_name,
+                "element": element,
+            }
+        )
+    arr = np.array(coords, dtype=float) if coords else np.zeros((0, 3))
+    return arr, atoms
+
+
+def parse_pocket_coords(pdb_text: str) -> np.ndarray:
+    """Heavy-atom coordinates from a PDB, as an (N, 3) array."""
+    coords, _ = parse_pocket_atoms(pdb_text)
+    return coords
+
+
+def _atom_env_label(atom: Chem.Atom) -> str:
+    """Concise chemical-environment label for a substitutable fragment atom."""
+    sym = atom.GetSymbol()
+    nh = atom.GetTotalNumHs(includeNeighbors=True)
+    in_ring = atom.IsInRing()
+    arom = atom.GetIsAromatic()
+    if sym == "C":
+        if arom:
+            return "aromatic CH"
+        if nh == 3:
+            return "terminal -CH3"
+        if nh == 2:
+            return "ring -CH2-" if in_ring else "aliphatic -CH2-"
+        if nh == 1:
+            return "ring CH" if in_ring else "aliphatic CH"
+        return "C"
+    if sym == "N":
+        if arom:
+            return "aromatic NH"
+        if nh == 2:
+            return "primary -NH2"
+        if nh == 1:
+            return "ring -NH-" if in_ring else "secondary -NH-"
+        return "N"
+    if sym == "O":
+        return "hydroxyl -OH" if nh >= 1 else "O"
+    if sym == "S":
+        return "thiol -SH" if nh >= 1 else "S"
+    return sym
+
+
+def _corridor_residues(
+    point_a: np.ndarray,
+    point_b: np.ndarray,
+    protein: np.ndarray,
+    protein_atoms: Optional[list[dict]],
+    radius: float = 4.5,
+) -> dict:
+    """Summarize steric walls and polar H-bond partners lining a corridor segment."""
+    if len(protein) == 0 or not protein_atoms:
+        return {}
+    vec = point_b - point_a
+    span = float(np.linalg.norm(vec))
+    if span <= 2 * TUBE_MARGIN:
+        return {}
+    axis = vec / span
+    rel = protein - point_a
+    proj = rel @ axis
+    in_span = (proj >= TUBE_MARGIN) & (proj <= span - TUBE_MARGIN)
+    if not np.any(in_span):
+        return {}
+    perp = np.linalg.norm(rel - proj[:, None] * axis[None, :], axis=1)
+    hits = np.nonzero(in_span & (perp <= radius))[0]
+    if len(hits) == 0:
+        return {}
+
+    steric_walls: list[dict] = []
+    polar_opportunities: list[dict] = []
+    seen_wall: set[tuple[str, str]] = set()
+    seen_polar: set[tuple[str, str, str]] = set()
+    for idx in hits[np.argsort(perp[hits])]:
+        idx = int(idx)
+        a = protein_atoms[idx]
+        d = float(perp[idx])
+        t_frac = float(proj[idx] / span)
+        el = a["element"]
+        res_label = f"{a['resname']}{a['resseq']}"
+        if d < 2.8:
+            rkey = (a["chain"], a["resseq"])
+            if rkey not in seen_wall and len(steric_walls) < 5:
+                seen_wall.add(rkey)
+                steric_walls.append(
+                    {
+                        "residue": res_label,
+                        "chain": a["chain"],
+                        "atom": a["atom_name"],
+                        "clearance_A": round(d, 2),
+                        "axial_fraction": round(t_frac, 2),
+                    }
+                )
+        elif el in _POLAR_ELEMENTS:
+            pkey = (a["chain"], a["resseq"], a["atom_name"])
+            if pkey not in seen_polar and len(polar_opportunities) < 6:
+                seen_polar.add(pkey)
+                polar_opportunities.append(
+                    {
+                        "residue": res_label,
+                        "chain": a["chain"],
+                        "atom": a["atom_name"],
+                        "backbone_or_sidechain": (
+                            "backbone"
+                            if a["atom_name"].upper() in _BACKBONE_POLAR
+                            else "sidechain"
+                        ),
+                        "clearance_A": round(d, 2),
+                        "axial_fraction": round(t_frac, 2),
+                    }
+                )
+    return {
+        "steric_walls": steric_walls,
+        "polar_opportunities": polar_opportunities,
+    }
 
 
 def load_fragment(sdf_text: str) -> tuple[Optional[Chem.Mol], Optional[str]]:
@@ -237,6 +364,7 @@ class Site:
     burial: Optional[float] = None
     target_alignment: Optional[float] = None
     target_distance: Optional[float] = None
+    env_label: str = ""
 
     @property
     def score(self) -> float:
@@ -275,6 +403,7 @@ class Site:
             "fragment": self.fragment,
             "atom_index": self.atom_index,
             "element": self.element,
+            "env_label": self.env_label,
             "aromatic": self.aromatic,
             "in_ring": self.in_ring,
             "num_hydrogens": self.num_hydrogens,
@@ -465,6 +594,7 @@ def enumerate_sites(
                 outwardness=float(np.dot(direction, _unit(anchor - centroid))),
                 target_alignment=alignment,
                 target_distance=target_distance,
+                env_label=_atom_env_label(atom),
             )
             if best is None or site.score > best.score:
                 best = site
@@ -562,6 +692,7 @@ class Pair:
     templates: dict = field(default_factory=dict)
     linkers: list = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    corridor_residues: dict = field(default_factory=dict)
 
     @property
     def score(self) -> float:
@@ -631,6 +762,11 @@ class Pair:
             "templates": self.templates,
             "linkers": [entry.as_dict() for entry in self.linkers],
             "warnings": self.warnings,
+            "corridor_residues": self.corridor_residues,
+            "env_a": self.site_a.env_label,
+            "env_b": self.site_b.env_label,
+            "anchor_a_coords": [round(float(v), 3) for v in self.site_a.anchor],
+            "anchor_b_coords": [round(float(v), 3) for v in self.site_b.anchor],
         }
 
 
@@ -663,6 +799,7 @@ def pair_sites(
     protein: np.ndarray,
     rb_headroom: int,
     separation: Optional[float] = None,
+    protein_atoms: Optional[list[dict]] = None,
 ) -> Pair:
     """Descriptors for bridging one pair of sites.
 
@@ -691,6 +828,9 @@ def pair_sites(
         linker_max=linker_max,
         rb_headroom=rb_headroom,
         separation=separation,
+        corridor_residues=_corridor_residues(
+            site_a.anchor, site_b.anchor, protein, protein_atoms
+        ),
     )
 
 
@@ -849,7 +989,9 @@ def analyze(
             return None, f"fragment {index}: {error}"
         mols.append(mol)
 
-    protein = parse_pocket_coords(pocket_pdb) if pocket_pdb else np.zeros((0, 3))
+    protein, protein_atoms = (
+        parse_pocket_atoms(pocket_pdb) if pocket_pdb else (np.zeros((0, 3)), [])
+    )
     targets = (
         np.array(target_points, dtype=float)
         if target_points
@@ -920,7 +1062,12 @@ def analyze(
 
     if len(mols) == 1:
         report["growth"] = _growth_report(
-            mols[0], all_sites, max_sites_per_fragment, rb_headroom
+            mols[0],
+            all_sites,
+            max_sites_per_fragment,
+            rb_headroom,
+            protein=protein,
+            protein_atoms=protein_atoms,
         )
         report["fragment_separation"] = None
         return report, None
@@ -944,6 +1091,7 @@ def analyze(
                     protein,
                     rb_headroom,
                     separation=closest.get((site_a.fragment, site_b.fragment)),
+                    protein_atoms=protein_atoms,
                 )
             )
     pairs.sort(key=lambda pair: -pair.score)
@@ -1077,8 +1225,94 @@ def _fragment_separations(mols: list[Chem.Mol]) -> list[dict]:
     return separations
 
 
+def _cone_pocket_anchors(
+    anchor: np.ndarray,
+    direction: np.ndarray,
+    protein: np.ndarray,
+    protein_atoms: list[dict],
+    max_dist: float = 11.0,
+    min_cos: float = 0.5,
+) -> dict:
+    """Summarize pocket polar anchors and hydrophobic residues inside a forward 60-deg cone."""
+    if not len(protein) or not protein_atoms:
+        return {}
+    vecs = protein - anchor
+    dists = np.linalg.norm(vecs, axis=1)
+    valid = (dists >= 2.2) & (dists <= max_dist)
+    if not np.any(valid):
+        return {}
+    idxs = np.where(valid)[0]
+    unit = vecs[idxs] / dists[idxs, None]
+    cos_vals = unit @ direction
+    in_cone = cos_vals >= min_cos
+    if not np.any(in_cone):
+        return {}
+    cone_idxs = idxs[in_cone]
+    cone_dists = dists[cone_idxs]
+    cone_angles = np.degrees(np.arccos(np.clip(cos_vals[in_cone], -1.0, 1.0)))
+
+    polar_anchors: list[dict] = []
+    hydrophobic: list[dict] = []
+    seen_polar: set[tuple[str, str, str]] = set()
+    seen_hydro: set[tuple[str, str]] = set()
+
+    order = np.argsort(cone_dists)
+    for pos in order:
+        pi = int(cone_idxs[pos])
+        dist = float(cone_dists[pos])
+        ang = float(cone_angles[pos])
+        atom = protein_atoms[pi]
+        elem = (atom.get("element") or "").upper()
+        aname = atom.get("atom_name", "")
+        res = f"{atom.get('resname', '')}{atom.get('resseq', '')}"
+        chain = atom.get("chain", "A")
+        if elem in ("N", "O"):
+            key = (res, chain, aname)
+            if key in seen_polar:
+                continue
+            seen_polar.add(key)
+            polar_anchors.append(
+                {
+                    "residue": res,
+                    "chain": chain,
+                    "atom": aname,
+                    "element": elem,
+                    "backbone_or_sidechain": (
+                        "backbone" if aname in ("N", "O", "OXT") else "sidechain"
+                    ),
+                    "distance_A": round(dist, 2),
+                    "angle_deg": round(ang, 1),
+                    "coords": [round(float(v), 2) for v in protein[pi]],
+                }
+            )
+        elif elem == "C":
+            key_h = (res, chain)
+            if key_h in seen_hydro:
+                continue
+            seen_hydro.add(key_h)
+            hydrophobic.append(
+                {
+                    "residue": res,
+                    "chain": chain,
+                    "atom": aname,
+                    "distance_A": round(dist, 2),
+                    "angle_deg": round(ang, 1),
+                }
+            )
+    return {
+        "polar_anchors": polar_anchors[:8],
+        "hydrophobic_subpocket": hydrophobic[:8],
+    }
+
+
 def _growth_report(
-    mol: Chem.Mol, sites: list[Site], max_sites: int, rb_headroom: int
+    mol: Chem.Mol,
+    sites: list[Site],
+    max_sites: int,
+    rb_headroom: int,
+    *,
+    protein: Optional[np.ndarray] = None,
+    protein_atoms: Optional[list[dict]] = None,
 ) -> dict:
     """Growth templates for a one-fragment task.
 
@@ -1087,17 +1321,53 @@ def _growth_report(
     The mask bounds come from the free depth rather than from a partner's
     position, since there is no partner to reach.
     """
+    frag_noh = Chem.RemoveHs(mol)
+    frag_ha = frag_noh.GetNumHeavyAtoms()
+    frag_mw = round(float(rdMolDescriptors.CalcExactMolWt(frag_noh)), 1)
+    # Typical drug-like leads span ~26-40 HA (350-550 Da). Compute remaining
+    # headroom so GenMol masks and multi-stage planning do not stall at ~220 Da.
+    remaining_ha_low = max(8, 25 - frag_ha)
+    remaining_ha_high = max(remaining_ha_low + 8, 38 - frag_ha)
+
     entries = []
     for site in sites[:max_sites]:
         depth = site.free_depth if site.free_depth is not None else MAX_DEPTH
         path_min, path_max = linker_atom_range(max(depth, 1.5))
         mask_min, mask_max = mask_atom_range(path_min, path_max)
+        # Ensure deep open vectors (>6 A) allow lead-scale growth rather than tiny tails
+        if depth >= 6.0:
+            mask_min = max(mask_min, min(10, remaining_ha_low))
+            mask_max = max(mask_max, min(28, remaining_ha_high))
         safe_string, safe_error = safe_template(mol, site.atom_index, mask_min, mask_max)
         marker, marker_error = marker_template(mol, site.atom_index)
+        corridor = (
+            _corridor_residues(
+                site.anchor,
+                site.anchor + site.direction * max(depth, 3.5),
+                protein,
+                protein_atoms,
+            )
+            if protein is not None and len(protein) and protein_atoms
+            else {}
+        )
+        cone_anchors = (
+            _cone_pocket_anchors(
+                site.anchor,
+                site.direction,
+                protein,
+                protein_atoms,
+                max_dist=max(depth + 2.0, 9.0),
+            )
+            if protein is not None and len(protein) and protein_atoms
+            else {}
+        )
         entries.append(
             {
                 "site_id": site.site_id,
                 "atom_index": site.atom_index,
+                "env_label": site.env_label,
+                "anchor_coords": [round(float(v), 3) for v in site.anchor],
+                "exit_direction": [round(float(v), 3) for v in site.direction],
                 "free_depth": None if site.free_depth is None else round(site.free_depth, 2),
                 "burial": None if site.burial is None else round(site.burial, 3),
                 "blocked": site.blocked,
@@ -1106,6 +1376,8 @@ def _growth_report(
                 "linker_atoms_max": path_max,
                 "mask_min": mask_min,
                 "mask_max": mask_max,
+                "corridor_residues": corridor,
+                "cone_anchors": cone_anchors,
                 "templates": {
                     "safe": safe_string,
                     "safe_error": safe_error,
@@ -1114,4 +1386,14 @@ def _growth_report(
                 },
             }
         )
-    return {"rb_headroom": rb_headroom, "vectors": entries}
+    return {
+        "rb_headroom": rb_headroom,
+        "lead_headroom": {
+            "fragment_heavy_atoms": frag_ha,
+            "fragment_mw": frag_mw,
+            "recommended_total_heavy_atoms": [25, 38],
+            "recommended_added_heavy_atoms": [remaining_ha_low, remaining_ha_high],
+            "recommended_total_mw": [350, 550],
+        },
+        "vectors": entries,
+    }

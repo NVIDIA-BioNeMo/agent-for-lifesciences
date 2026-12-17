@@ -34,6 +34,8 @@ from .base import (
 from .registry import ToolRegistry, get_registry
 from .rdkit import RDKitMoleculeInfoTool
 from .safe_notation import SafeToSmilesTool, SmilesToSafeTool
+from .chembl import ChEMBLSearchTool
+from .sar_ranking import RankByLabeledActivesTool
 
 __all__ = [
     # Base classes
@@ -52,4 +54,7 @@ __all__ = [
     # SAFE notation tools
     "SmilesToSafeTool",
     "SafeToSmilesTool",
+    # ChEMBL & SAR ranking tools
+    "ChEMBLSearchTool",
+    "RankByLabeledActivesTool",
 ]

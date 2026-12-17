@@ -51,12 +51,21 @@ logger = logging.getLogger(__name__)
 LOWER_IS_BETTER = frozenset(
     {
         "affinity_kcal_mol",
+        # On-target score minus off-target score, in kcal/mol, from the
+        # selectivity workflow. More negative is more selective, for the same
+        # reason affinity is: both sides of the difference are binding energies.
+        "selectivity_delta",
         "log_ic50_um",
         "ic50_um",
+        "boltz_fragment_rmsd_max",
         "herg",
         "ames",
         "clearance",
         "sa_score",
+        "del_pu_uncertainty",
+        "del_selectivity_uncertainty",
+        "cnn_variance",
+        "sar_uncertainty",
     }
 )
 
@@ -65,6 +74,10 @@ LOWER_IS_BETTER = frozenset(
 # silently stop populating the ledger.
 _GATE_TOOLS = frozenset({"molecule_gates"})
 _ADMET_TOOLS = frozenset({"admet_predict"})
+_SAR_TOOLS = frozenset({"rank_by_labeled_actives", "predict_sar_model"})
+_DEL_TOOLS = frozenset({"del_analyze"})
+_DOCK_LIBRARY_TOOLS = frozenset({"dock_library", "ensemble_dock", "gnina_rescore", "synthon_screen", "job_status"})
+_BOLTZ_TOOLS = frozenset({"boltz2"})
 
 
 def is_lower_better(score_name: str) -> bool:
@@ -116,6 +129,14 @@ def capture_from_result(tool_name: str, result: Any) -> list[dict[str, Any]]:
         return _capture_gates(tool_name, metadata)
     if tool_name in _ADMET_TOOLS:
         return _capture_admet(tool_name, metadata)
+    if tool_name in _SAR_TOOLS:
+        return _capture_sar(tool_name, metadata)
+    if tool_name in _DEL_TOOLS:
+        return _capture_del(tool_name, metadata)
+    if tool_name in _DOCK_LIBRARY_TOOLS:
+        return _capture_dock_library(tool_name, metadata)
+    if tool_name in _BOLTZ_TOOLS:
+        return _capture_boltz(tool_name, metadata)
     return []
 
 
@@ -165,16 +186,21 @@ def _gate_rows(verdict: dict) -> list[dict[str, Any]]:
     :mod:`api.conversations.exclusions` derives its rules from.
     """
     alerts = verdict.get("alerts")
-    rows = [
-        {
+    rows: list[dict[str, Any]] = []
+    for gate in verdict.get("gates") or []:
+        if not isinstance(gate, dict):
+            continue
+        row: dict[str, Any] = {
             "name": gate.get("name"),
             "value": gate.get("value"),
             "bound": gate.get("bound"),
             "passed": bool(gate.get("passed")),
         }
-        for gate in (verdict.get("gates") or [])
-        if isinstance(gate, dict)
-    ]
+        if gate.get("hits"):
+            row["hits"] = [str(hit) for hit in gate["hits"]]
+        if gate.get("missing"):
+            row["missing"] = [str(item) for item in gate["missing"]]
+        rows.append(row)
     if isinstance(alerts, dict):
         for family, hits in alerts.items():
             if isinstance(hits, list) and hits:
@@ -214,6 +240,183 @@ def _capture_admet(tool_name: str, metadata: dict) -> list[dict[str, Any]]:
         if numeric:
             rows.append({"smiles": smiles, "origin": tool_name, "scores": numeric})
     return rows
+
+
+def _capture_sar(tool_name: str, metadata: dict) -> list[dict[str, Any]]:
+    """Turn rank_by_labeled_actives candidate scores into ledger rows."""
+    predictions = metadata.get("sar_predictions")
+    if not isinstance(predictions, dict):
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for smiles, scores in predictions.items():
+        if not isinstance(scores, dict):
+            continue
+        numeric = {
+            name: float(value)
+            for name, value in scores.items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        }
+        if numeric:
+            rows.append({"smiles": smiles, "origin": tool_name, "scores": numeric})
+    return rows
+
+
+def _capture_del(tool_name: str, metadata: dict) -> list[dict[str, Any]]:
+    """Turn del_analyze PU-bagged / selectivity scores into candidate ledger rows."""
+    del_scores = metadata.get("del_scores")
+    if not isinstance(del_scores, dict):
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for smiles, scores in del_scores.items():
+        if not isinstance(scores, dict):
+            continue
+        numeric = {
+            name: float(value)
+            for name, value in scores.items()
+            if isinstance(value, (int, float)) and not isinstance(value, bool)
+        }
+        if numeric:
+            rows.append({"smiles": smiles, "origin": tool_name, "scores": numeric})
+    return rows
+
+
+def _capture_dock_library(tool_name: str, metadata: dict) -> list[dict[str, Any]]:
+    """Capture top docked / GNINA-rescored hits from dock_library, ensemble_dock, gnina_rescore, or job_status."""
+    if tool_name == "job_status":
+        if metadata.get("status") != "completed":
+            return []
+        payload = metadata.get("result")
+        if not isinstance(payload, dict) or not (
+            payload.get("poses_ref") or payload.get("poses_sdf_ref") or payload.get("gnina_scores")
+        ):
+            return []
+        jtype = metadata.get("job_type") or ""
+        origin = (
+            "gnina_rescore"
+            if jtype == "GninaRescore"
+            else "ensemble_dock"
+            if jtype == "EnsembleDock"
+            else "synthon_screen"
+            if jtype == "SynthonScreen"
+            else "dock_library"
+        )
+    else:
+        payload = metadata
+        origin = tool_name
+
+    rows: list[dict[str, Any]] = []
+    by_smiles: dict[str, dict[str, Any]] = {}
+
+    top_hits = payload.get("top_hits") or payload.get("hits")
+    if isinstance(top_hits, list):
+        for hit in top_hits:
+            if not isinstance(hit, dict):
+                continue
+            smiles = (hit.get("smiles") or "").strip()
+            if not smiles:
+                continue
+            scores: dict[str, float] = {}
+            for key in (
+                "affinity_kcal_mol",
+                "vina_affinity",
+                "cnn_score",
+                "cnn_affinity",
+                "cnn_vs",
+                "cnn_variance",
+            ):
+                val = hit.get(key)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    out_key = "affinity_kcal_mol" if key == "vina_affinity" else key
+                    scores[out_key] = float(val)
+            if not scores:
+                continue
+            row: dict[str, Any] = {
+                "smiles": smiles,
+                "origin": origin,
+                "scores": scores,
+            }
+            rows.append(row)
+            by_smiles.setdefault(smiles, row)
+
+    gnina_scores = payload.get("gnina_scores")
+    if isinstance(gnina_scores, dict):
+        for smiles, scores in gnina_scores.items():
+            smi = (smiles or "").strip()
+            if not smi or not isinstance(scores, dict):
+                continue
+            numeric = {
+                name: float(value)
+                for name, value in scores.items()
+                if isinstance(value, (int, float)) and not isinstance(value, bool)
+            }
+            if not numeric:
+                continue
+            existing = by_smiles.get(smi)
+            if existing is not None:
+                existing["scores"].update(numeric)
+            else:
+                row = {"smiles": smi, "origin": origin, "scores": numeric}
+                rows.append(row)
+                by_smiles[smi] = row
+
+    return rows
+
+
+def _capture_boltz(tool_name: str, metadata: dict) -> list[dict[str, Any]]:
+    """Capture Boltz-2 affinity and fragment pose-drift metrics into the candidate ledger."""
+    smiles = (metadata.get("affinity_ligand_smiles") or "").strip()
+    if not smiles:
+        lig_ids = metadata.get("ligand_ids") or []
+        if len(lig_ids) == 1:
+            smiles = (metadata.get(f"ligand_{lig_ids[0]}_smiles") or "").strip()
+    if not smiles:
+        return []
+
+    scores: dict[str, float] = {}
+    for meta_key, score_key in (
+        ("affinity_log_ic50_um", "log_ic50_um"),
+        ("affinity_pic50", "pic50"),
+        ("affinity_ic50_um", "ic50_um"),
+        ("affinity_binding_probability", "boltz_binding_probability"),
+        ("confidence_score", "boltz_confidence"),
+    ):
+        val = metadata.get(meta_key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            scores[score_key] = float(val)
+
+    drift = metadata.get("boltz_fragment_drift")
+    if isinstance(drift, dict):
+        max_r = drift.get("max_fragment_rmsd")
+        if isinstance(max_r, (int, float)) and not isinstance(max_r, bool):
+            scores["boltz_fragment_rmsd_max"] = float(max_r)
+
+    if not scores:
+        return []
+
+    note_parts = []
+    primary_ref = (metadata.get("outputs") or {}).get("structure")
+    if primary_ref:
+        note_parts.append(f"mmcif={primary_ref}")
+    nsamp = metadata.get("diffusion_samples")
+    if nsamp is not None:
+        note_parts.append(f"samples={nsamp}")
+    if metadata.get("constraint_count"):
+        note_parts.append("pocket_constrained")
+    if isinstance(drift, dict) and drift.get("max_fragment_rmsd") is not None:
+        note_parts.append(
+            f"frag_rmsd_max={drift['max_fragment_rmsd']}A({'PASS' if drift.get('all_within_2A') else 'FAIL'})"
+        )
+
+    return [
+        {
+            "smiles": smiles,
+            "origin": tool_name,
+            "scores": scores,
+            "notes": ", ".join(note_parts) if note_parts else None,
+        }
+    ]
 
 
 def rank(

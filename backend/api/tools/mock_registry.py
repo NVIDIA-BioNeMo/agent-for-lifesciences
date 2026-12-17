@@ -308,6 +308,8 @@ class CachingRegistry(ToolRegistry):
             "visualize_sdf",
             "python_execute",
             "search_session_history",
+            "screen_binder_candidates",
+            "select_residues",
         }
     )
 

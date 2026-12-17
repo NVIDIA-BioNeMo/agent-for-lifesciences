@@ -149,11 +149,21 @@ config:
   VINA_SERVICE_URL: "http://vina:8000"
   ADMET_SERVICE_URL: "http://admet:8000"
   PLIP_SERVICE_URL: "http://plip:8000"
+  # The headless MolQL engine. structure_query resolves its pdb_ref and runs
+  # the expression here; unset, it asks the browser instead, which answers
+  # about whatever is loaded.
+  MOLSTAR_SERVICE_URL: "http://molstar-headless:8020"
   REDIS_URL: "redis://redis:6379/0"
   # The pyexec sandbox calls back to the api by Service name to store artifacts
   # and trigger visualization.
   SANDBOX_BACKEND_URL: "http://aevom-api:8000"
   AEVOM_FEAT_STORAGE_ACCESS_API: "false"
+  # API pods never drop ephemeral tables on start: with the autoscaler on, a
+  # new replica would otherwise wipe every active session. Upgrades run schema
+  # migration only (templates/reset-job.yaml, a pre-upgrade hook) unless
+  # api.resetSessionDataOnUpgrade is set true; expired sessions are reaped by
+  # the hourly TTL sweeper instead.
+  AEVOM_RESET_EPHEMERAL_ON_START: "false"
   # "true" offers the model the generic http_request tool (any host in
   # HTTP_TOOL_ALLOWED_HOSTS). Skill endpoint tools do not need it.
   AEVOM_FEAT_HTTP_REQUEST_TOOL: "false"
@@ -180,6 +190,19 @@ config:
   # means no limits, which is the default: a limit low enough to matter is a
   # decision about a particular deployment's costs, not something to guess.
   AEVOM_TOOL_BUDGETS: ""
+  # How boltz2 and openfold3 align a protein chain the caller gave no msa_ref:
+  # "auto" searches (cached per sequence), "none" folds single-sequence. A
+  # training run sets "none" when a minute per new sequence is too slow.
+  AEVOM_MSA_DEFAULT: "auto"
+  # Where alignments come from: "nim" (NVIDIA's hosted ColabFold MSA Search,
+  # under the NVIDIA API key) or "colabfold" (the MMseqs2 server at
+  # AEVOM_COLABFOLD_URL, the one boltz --use_msa_server queries).
+  AEVOM_MSA_BACKEND: "nim"
+  AEVOM_COLABFOLD_URL: "https://api.colabfold.com"
+  # "true" serves AEVOM_MSA_BACKEND from seeded cache only; the fallback
+  # backend, if set, answers what the first has nothing for.
+  AEVOM_MSA_CACHE_ONLY: "false"
+  AEVOM_MSA_FALLBACK_BACKEND: ""
 
 # Literal env on the api Deployment, kept out of the ConfigMap because these are
 # wiring rather than configuration. DATABASE_URL's $(POSTGRES_PASSWORD) is
@@ -189,6 +212,7 @@ apiEnv:
   NVIDIA_API_KEY_FILE: "/run/secrets/nvidia_api_key"
   PHOENIX_COLLECTOR_ENDPOINT: "http://phoenix:4317"
   PHOENIX_PROJECT_NAME: "aevom"
+  PHOENIX_OPS_PROJECT_NAME: "aevom-ops"
   # Overrides the PHOENIX_PORT Kubernetes injects for the phoenix Service, which
   # the Phoenix client otherwise misreads as its own listen port.
   PHOENIX_PORT: "6006"
@@ -210,6 +234,11 @@ pyexecEnv:
 
 api:
   enabled: true
+  # Pre-upgrade hook runs `python -m api.db.migrate` (schema migrations only)
+  # so active sessions survive routine rollouts and expire via the hourly TTL
+  # sweeper. Set true only when an upgrade deliberately needs a clean slate
+  # (`python -m api.db.reset`, wiping ephemeral tables, S3 sessions/ and Redis).
+  resetSessionDataOnUpgrade: false
   service:
     port: 8000
   autoscaling:
@@ -268,6 +297,13 @@ rdkit:
     limits:
       memory: 2Gi
       cpu: 1000m
+  # Optional read-only mount for a self-hosted open chemical space index
+  # built with scripts/build_chemspace_index.py (Enamine catalogs excluded).
+  chemspace:
+    enabled: false
+    mountPath: /data/chemspace
+    existingClaim: ""
+    hostPath: ""
 
 pyexec:
   enabled: true
@@ -327,8 +363,10 @@ openshell:
   # services/pyexec/Dockerfile.openshell.
   sandboxImage: ""
   # Warm sandboxes kept ready for new sessions, and the ceiling on sandboxes
-  # of every kind. Each sandbox holds about 550Mi with two pyexec workers.
-  sparePool: 2
+  # of every kind. Each sandbox holds ~300Mi with one pyexec worker (one
+  # worker avoids 2-worker CPU contention during PYEXEC_WARMUP under 1 CPU).
+  sparePool: 4
+  pyexecWorkers: 1
   maxActive: 20
   idleTtlSeconds: 1800
   # How long a sandbox may take to start, and a session to wait for one. Each
@@ -348,10 +386,27 @@ openshell:
 vina:
   enabled: true
   env:
-    VINA_GPU: "false"
+    # unidock needs the gpu-final image and a GPU; vina is CPU-only and runs
+    # anywhere. The old VINA_GPU boolean is still read, with a deprecation
+    # warning -- an existing override keeps working and says so in the log.
+    AEVOM_DOCKING_ENGINE: "vina"
     CONFORMER_COUNT: "50"
     ROT_BOND_THRESHOLD: "15"
     UNIDOCK_SEARCH_MODE: "balance"
+  gpu:
+    # Run on a GPU node: switches the image to `vina-gpu` (the Dockerfile's
+    # gpu-final target, which carries unidock), requests one nvidia.com/gpu per
+    # pod, and schedules onto nodes matching nodeSelector. It does not pick the
+    # engine; set env.AEVOM_DOCKING_ENGINE to "unidock" as well. With autoscaling
+    # on, every replica holds a GPU, so maxReplicas is also a GPU budget.
+    enabled: false
+    runtimeClassName: nvidia
+    nodeSelector:
+      nvidia.com/gpu.present: "true"
+    tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
   autoscaling:
     enabled: true
     minReplicas: 1
@@ -383,6 +438,22 @@ vina:
 
 admet:
   enabled: true
+  gpu:
+    # Opt-in GPU acceleration for project SAR training (XGBoost GPU hist +
+    # Chemprop v2 MPNN). Defaults to false so CPU-only clusters run cpu-final.
+    enabled: false
+    image:
+      repository: ""
+      tag: ""
+    resources:
+      requests:
+        memory: 4Gi
+        cpu: 1000m
+        nvidia.com/gpu: 1
+      limits:
+        memory: 8Gi
+        cpu: 4000m
+        nvidia.com/gpu: 1
   env:
     # Build the ensemble during startup rather than on the first request, so a
     # cold pod is slow to become ready instead of slow to answer. The readiness
@@ -423,6 +494,122 @@ plip:
       memory: 2Gi
       cpu: 1000m
 
+molstar-headless:
+  # Keyed by the hyphenated name because a workload's values section is named
+  # for its eval Compose service (test_eval_compose_parity.py); templates read
+  # it with `index .Values "molstar-headless"`.
+  #
+  # The headless MolQL engine that answers structure_query. On by default and
+  # not optional in practice: without it the query falls back to the browser,
+  # which can only see the one structure the viewer holds and therefore
+  # answers about that one rather than about the pdb_ref it was given.
+  enabled: true
+  env: {}
+  # No HPA. A query is one structure parse and one expression, and the service
+  # keeps nothing between requests; latency comes from the parse, not from
+  # queuing.
+  autoscaling:
+    enabled: false
+  resources:
+    requests:
+      # Node plus one parsed structure. A large assembly is the floor here.
+      memory: 512Mi
+      cpu: 100m
+    limits:
+      memory: 2Gi
+      cpu: 1000m
+
+md:
+  # OpenMM molecular dynamics (md_equilibrate, md_simulate). Off by default: it
+  # wants a GPU, and the api only offers the MD tools when config.MD_SERVICE_URL
+  # names it (enabling md without that fails the render; disabling md blanks it).
+  # One replica, never autoscaled: the service owns a local job queue.
+  enabled: false
+  # MD_ENGINE: openmm turns cuPotential off for every job without a rebuild;
+  # auto (the default) uses it where it can and falls back to stock OpenMM.
+  env: {}
+  gpu:
+    # Same shape as vina.gpu. On: the `md-gpu` image (the Dockerfile's
+    # gpu-final target: OpenMM 8.4 with cuPotential, CUDA 13.4, NVIDIA driver
+    # R615, or R535 to R610 through the image's forward-compatibility libraries
+    # on data center and professional GPUs), one
+    # nvidia.com/gpu, and scheduling onto the GPU node. Off: the `md` CPU image,
+    # which refuses explicit-solvent runs it cannot finish in reasonable time.
+    enabled: false
+    runtimeClassName: nvidia
+    nodeSelector:
+      nvidia.com/gpu.present: "true"
+    tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+  workDir:
+    # Node-local scratch for job state, checkpoints and the chunk being written
+    # (about 0.5 GB per 10 ns chunk of a 25k-atom system), deleted with the pod.
+    sizeLimit: 100Gi
+  resources:
+    requests:
+      # System preparation (PDBFixer, Modeller, OpenFF) runs on the CPU before
+      # the GPU takes over, and NAGL or AM1-BCC charges are CPU work too.
+      memory: 4Gi
+      cpu: 2000m
+    limits:
+      memory: 16Gi
+      cpu: 8000m
+
+gnina:
+  # GNINA v1.3.2 3D CNN pose rescoring & docking (gnina_rescore). Off by default:
+  # like md, it benefits strongly from a GPU, and the api only offers
+  # gnina_rescore when config.GNINA_SERVICE_URL names it (enabling gnina without
+  # that fails the render; disabling gnina blanks it).
+  enabled: false
+  env: {}
+  gpu:
+    enabled: false
+    runtimeClassName: nvidia
+    nodeSelector:
+      nvidia.com/gpu.present: "true"
+    tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+  resources:
+    requests:
+      memory: 4Gi
+      cpu: 2000m
+    limits:
+      memory: 16Gi
+      cpu: 8000m
+
+s3:
+  # Object store for large artifacts (MD trajectories and checkpoints). Off by
+  # default: artifacts then stay in Postgres under its size cap. On, it needs
+  # config.AEVOM_BLOB_BACKEND "s3" and config.AEVOM_S3_ENDPOINT/BUCKET/REGION
+  # (the render fails otherwise).
+  enabled: false
+  # bundled: SeaweedFS in this release, on a Longhorn volume (endpoint
+  # http://s3:8333). external: an S3 endpoint elsewhere, named in config, with
+  # credentials in existingSecret; the md pods must reach it for presigned PUTs.
+  mode: bundled
+  # A Secret with keys accessKey and secretKey (and s3.json, the SeaweedFS
+  # identity file, if bundled). Empty with mode bundled: the chart generates
+  # aevom-s3 once and keeps it.
+  existingSecret: ""
+  image: chrislusf/seaweedfs:4.50
+  persistence:
+    # Longhorn replicates the volume (three copies by default), so this much is
+    # reserved on each of three nodes. Sizes the deployment's artifact capacity:
+    # keep config.AEVOM_BLOB_TOTAL_MAX_BYTES below it.
+    size: 80Gi
+    storageClass: ""
+  resources:
+    requests:
+      memory: 256Mi
+      cpu: 100m
+    limits:
+      memory: 2Gi
+      cpu: 1000m
+
 postgres:
   enabled: true
   image: postgres:16-alpine
@@ -449,7 +636,7 @@ phoenix:
   # Telemetry. Turning this off also needs apiEnv.PHOENIX_COLLECTOR_ENDPOINT
   # cleared, or the api spends its time retrying spans against nothing.
   enabled: true
-  image: arizephoenix/phoenix:version-13.0.3
+  image: arizephoenix/phoenix:version-15.7.0
   resources:
     requests:
       memory: 256Mi

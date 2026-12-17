@@ -43,11 +43,13 @@ logger = logging.getLogger("alembic.runtime.migration")
 
 
 def upgrade() -> None:
-    if op.get_bind().dialect.name != "postgresql":
+    bind = op.get_bind()
+    if bind.dialect.name != "postgresql":
         return
 
     try:
-        op.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
+        with bind.begin_nested():
+            op.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
     except Exception as exc:
         logger.warning(
             f"Could not create the pg_trgm extension ({exc}). Session-history "

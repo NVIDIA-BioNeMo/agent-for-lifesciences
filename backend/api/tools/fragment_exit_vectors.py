@@ -37,7 +37,9 @@ from typing import Any
 from api.storage import (
     ArtifactNotFoundError,
     InvalidReferenceError,
+    MultiRecordError,
     format_storage_message,
+    retrieve_molecule,
 )
 
 from .base import ContainerTool, DataIOCategory, ToolResult
@@ -206,7 +208,9 @@ class FragmentExitVectorsTool(ContainerTool):
     async def _fetch(self, reference: str, kind: str) -> str:
         """Retrieve a reference as text, or raise with advice for the model."""
         try:
-            content = await self._storage.retrieve(reference)
+            content = await retrieve_molecule(self._storage, reference)
+        except MultiRecordError as exc:
+            raise ValueError(str(exc)) from exc
         except InvalidReferenceError:
             raise ValueError(
                 f"Invalid {kind} reference: '{reference}'. Expected something like "
@@ -276,6 +280,35 @@ class FragmentExitVectorsTool(ContainerTool):
             )
 
         stored = await self._store_templates(response, fragment_refs)
+        import json as _json
+
+        geometry_json_ref = await self._storage.store(
+            data_type="json",
+            content=_json.dumps(
+                {
+                    "fragment_refs": list(fragment_refs),
+                    "pocket_ref": pocket_ref or None,
+                    "fragments": response.get("fragments") or [],
+                    "fragment_separation": response.get("fragment_separation"),
+                    "pairs": response.get("pairs") or [],
+                    "growth": response.get("growth"),
+                    "candidates": response.get("candidates") or [],
+                    "rb_headroom": response.get("rb_headroom"),
+                    "rotatable_bonds_used": response.get("rotatable_bonds_used"),
+                    "template_refs": stored,
+                },
+                indent=2,
+            ).encode("utf-8"),
+            metadata={
+                "source": "fragment_exit_vectors",
+                "fragment_refs": list(fragment_refs),
+                "pocket_ref": pocket_ref or None,
+            },
+            description="Fragment exit-vector and pocket corridor geometry",
+        )
+
+        outputs = dict(stored)
+        outputs["geometry_json"] = geometry_json_ref
         metadata = {
             "source": "fragment_exit_vectors",
             "fragment_refs": list(fragment_refs),
@@ -287,11 +320,14 @@ class FragmentExitVectorsTool(ContainerTool):
             "candidates": response.get("candidates") or [],
             "fragment_separation": response.get("fragment_separation"),
             "template_refs": stored,
-            "outputs": stored,
-            "all_references": list(stored.values()),
+            "geometry_json_ref": geometry_json_ref,
+            "outputs": outputs,
+            "all_references": list(outputs.values()),
         }
 
-        message = self._format_message(response, stored)
+        message = self._format_message(
+            response, stored, geometry_json_ref=geometry_json_ref
+        )
         if stored:
             first = next(iter(stored.values()))
             return ToolResult.data_reference(
@@ -305,7 +341,7 @@ class FragmentExitVectorsTool(ContainerTool):
     async def _store_templates(
         self, response: dict, fragment_refs: list[str]
     ) -> dict[str, str]:
-        """Store the best pairs' SAFE templates, keyed by pair id.
+        """Store the best pairs' or growth vectors' SAFE templates.
 
         Only the SAFE form is stored, and only when the service managed to build
         it: that is the encoding genmol_generate_molecules accepts as ``safe_ref``.
@@ -338,10 +374,65 @@ class FragmentExitVectorsTool(ContainerTool):
                 ),
             )
             stored[str(pair.get("pair_id"))] = reference
+
+        if not stored:
+            growth_vectors = ((response.get("growth") or {}).get("vectors")) or []
+            for vec in growth_vectors[:MAX_STORED_TEMPLATES]:
+                templates = vec.get("templates") or {}
+                safe_string = templates.get("safe")
+                if not safe_string:
+                    continue
+                site_id = str(vec.get("site_id") or f"F0:atom{vec.get('atom_index')}")
+                reference = await self._storage.store(
+                    data_type="safe",
+                    content=safe_string.encode("utf-8"),
+                    metadata={
+                        "source": "fragment_exit_vectors",
+                        "site_id": site_id,
+                        "atom_index": vec.get("atom_index"),
+                        "free_depth": vec.get("free_depth"),
+                        "mask_min": vec.get("mask_min"),
+                        "mask_max": vec.get("mask_max"),
+                        "fragment_refs": list(fragment_refs),
+                    },
+                    description=(
+                        f"GenMol growth template for {site_id} "
+                        f"({vec.get('free_depth')} A open depth, mask "
+                        f"{vec.get('mask_min')}-{vec.get('mask_max')} atoms)"
+                    ),
+                )
+                stored[site_id] = reference
         return stored
 
     @staticmethod
-    def _format_message(response: dict, stored: dict[str, str]) -> str:
+    def _format_corridor_lines(corridor: dict | None) -> list[str]:
+        if not corridor:
+            return []
+        out: list[str] = []
+        polar = corridor.get("polar_opportunities") or []
+        if polar:
+            shown = ", ".join(
+                f"{p['residue']}({p['chain']}):{p['atom']} [{p.get('backbone_or_sidechain', 'sidechain')}, {p['clearance_A']:.1f} A]"
+                for p in polar[:4]
+            )
+            out.append(f"  Corridor polar H-bond partners: {shown}")
+        walls = corridor.get("steric_walls") or []
+        if walls:
+            shown = ", ".join(
+                f"{w['residue']}({w['chain']}):{w['atom']} ({w['clearance_A']:.1f} A)"
+                for w in walls[:4]
+            )
+            out.append(f"  Corridor steric walls (<2.8 A): {shown}")
+        return out
+
+    @classmethod
+    def _format_message(
+        cls,
+        response: dict,
+        stored: dict[str, str],
+        *,
+        geometry_json_ref: str | None = None,
+    ) -> str:
         fragments = response.get("fragments") or []
         pairs = response.get("pairs") or []
         growth = response.get("growth")
@@ -353,6 +444,13 @@ class FragmentExitVectorsTool(ContainerTool):
             f"by the fragments, {response.get('rb_headroom')} left for a linker under "
             f"RB <= {response.get('rb_max')}."
         ]
+        for frag in fragments:
+            smi = frag.get("smiles")
+            if smi:
+                lines.append(
+                    f"  Fragment {frag.get('index')}: {smi} "
+                    f"({frag.get('num_heavy_atoms')} heavy atoms, MW {frag.get('molecular_weight')})"
+                )
         if response.get("pocket_atoms"):
             lines.append(f"Pocket: {response['pocket_atoms']} heavy atoms.")
 
@@ -366,9 +464,11 @@ class FragmentExitVectorsTool(ContainerTool):
             lines.append("\nRanked attachment pairs:")
             for pair in pairs:
                 clearance = pair.get("tube_clearance")
+                env_a = f" ({pair['env_a']})" if pair.get("env_a") else ""
+                env_b = f" ({pair['env_b']})" if pair.get("env_b") else ""
                 lines.append(
-                    f"- {pair['pair_id']}: atom {pair['atom_a']} on fragment "
-                    f"{pair['fragment_a']} to atom {pair['atom_b']} on fragment "
+                    f"- {pair['pair_id']}: atom {pair['atom_a']}{env_a} on fragment "
+                    f"{pair['fragment_a']} to atom {pair['atom_b']}{env_b} on fragment "
                     f"{pair['fragment_b']}, {pair['anchor_distance']} A apart, exit "
                     f"vectors {pair['exit_vector_angle']} deg apart"
                     + (
@@ -380,6 +480,7 @@ class FragmentExitVectorsTool(ContainerTool):
                     f"atoms on the path; a saturated chain would cost "
                     f"{pair['saturated_chain_rb_cost']} rotatable bonds."
                 )
+                lines.extend(cls._format_corridor_lines(pair.get("corridor_residues")))
                 if pair.get("requires_rigid_linker"):
                     lines.append(
                         "  A chain that long breaks the rotatable-bond gate, so the "
@@ -401,11 +502,22 @@ class FragmentExitVectorsTool(ContainerTool):
                     lines.append(f"  Note: {warning}")
 
         if growth:
-            lines.append("\nGrowth vectors (single fragment, so nothing to link to):")
+            lines.append("\nGrowth vectors (single fragment — plan multi-stage growth into distinct subpockets):")
+            headroom = growth.get("lead_headroom") or {}
+            if headroom:
+                add_lo, add_hi = headroom.get("recommended_added_heavy_atoms") or [12, 24]
+                mw_lo, mw_hi = headroom.get("recommended_total_mw") or [350, 550]
+                lines.append(
+                    f"  Lead-scale budget: fragment is {headroom.get('fragment_mw')} Da "
+                    f"({headroom.get('fragment_heavy_atoms')} HA); aim to add ~{add_lo}-{add_hi} "
+                    f"heavy atoms across 1-2 growth vectors to reach ~{mw_lo}-{mw_hi} Da lead potency."
+                )
             for entry in (growth.get("vectors") or [])[:5]:
                 depth = entry.get("free_depth")
+                env = f" ({entry['env_label']})" if entry.get("env_label") else ""
+                site_id = entry.get("site_id") or f"F0:atom{entry['atom_index']}"
                 lines.append(
-                    f"- atom {entry['atom_index']}: "
+                    f"- {site_id} (atom {entry['atom_index']}{env}): "
                     + (
                         f"{depth} A of open space in front of it"
                         if depth is not None
@@ -413,6 +525,25 @@ class FragmentExitVectorsTool(ContainerTool):
                     )
                     + f", mask {entry['mask_min']}-{entry['mask_max']} atoms."
                 )
+                cone = entry.get("cone_anchors") or {}
+                cone_polar = cone.get("polar_anchors") or []
+                if cone_polar:
+                    shown = ", ".join(
+                        f"{p['residue']}({p['chain']}):{p['atom']} [{p.get('backbone_or_sidechain', 'sidechain')}, {p['distance_A']:.1f} A]"
+                        for p in cone_polar[:4]
+                    )
+                    lines.append(f"  Forward-cone polar anchors: {shown}")
+                cone_hydro = cone.get("hydrophobic_subpocket") or []
+                if cone_hydro:
+                    shown_h = ", ".join(
+                        f"{h['residue']}({h['chain']}) ({h['distance_A']:.1f} A)"
+                        for h in cone_hydro[:4]
+                    )
+                    lines.append(f"  Forward-cone hydrophobic lining: {shown_h}")
+                lines.extend(cls._format_corridor_lines(entry.get("corridor_residues")))
+                marker = (entry.get("templates") or {}).get("marker")
+                if marker:
+                    lines.append(f"  GenMol v2 marker form: {marker}")
 
         candidates = response.get("candidates") or []
         if candidates:
@@ -431,21 +562,28 @@ class FragmentExitVectorsTool(ContainerTool):
             )
 
         if stored:
+            kind_label = "growth" if (growth and not pairs) else "linker"
             lines.append("")
-            for pair_id, reference in stored.items():
+            for key_id, reference in stored.items():
                 lines.append(
                     format_storage_message(
                         data_type="safe",
                         reference=reference,
-                        source_description=f"GenMol linker template for {pair_id}",
+                        source_description=f"GenMol {kind_label} template for {key_id}",
                         accepting_tools=["genmol_generate_molecules"],
                     )
                 )
             lines.append(
-                "Pass one of these as safe_ref to genmol_generate_molecules; the "
-                "mask is already sized and placed between the fragments. Then verify "
-                "what comes back with fragment_link, which is the step that decides "
-                "whether the pose survives."
+                f"Pass one of these as safe_ref to genmol_generate_molecules; the "
+                f"mask is already sized for {kind_label}. Then verify what comes back "
+                "with fragment_link (and inspect_pose / boltz2 pose_drift)."
+            )
+
+        if geometry_json_ref:
+            lines.append(
+                f"\nFull exit-vector coordinates and corridor geometry stored as "
+                f"'{geometry_json_ref}' (load in python_execute with "
+                f"aevom.load_json('{geometry_json_ref}') or aevom.load('{geometry_json_ref}'))."
             )
 
         for warning in response.get("warnings") or []:

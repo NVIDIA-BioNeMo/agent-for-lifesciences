@@ -30,6 +30,9 @@ import remarkGfm from "remark-gfm";
 import rehypeHighlight from "rehype-highlight";
 import "highlight.js/styles/github-dark.css";
 import { ToolCallTimeline, getBriefSummary } from "./ToolCallTimeline";
+import DataUploadModal from "./DataUploadModal";
+import type { StoredArtifact, UploadConfig } from "../lib/files";
+import type { PharmacophoreScene } from "../lib/molstar/pharmacophore";
 
 // Timeline item representing a step in the reasoning/tool chain
 export interface TimelineItem {
@@ -61,8 +64,20 @@ interface Message {
 }
 
 // Tool event types from the backend
+/** The part of a `tool_call_end` frame callers outside the chat use. */
+export interface ToolCallEnd {
+  id: string;
+  name: string;
+  /** Present when the call was tracked as a job (e.g. a background MD job). */
+  job_id?: string | null;
+  job_status?: string | null;
+}
+
 export interface ToolEvent {
   type: string;
+  /** visualize_trajectory: the job to show, live (its latest frame) or played back. */
+  job_id?: string;
+  mode?: "live" | "play";
   sdf?: string;
   pdb?: string;
   label?: string;
@@ -76,11 +91,23 @@ export interface ToolEvent {
   query?: StructureQuery;
   // show_selection fields: residues are addressed by label ids
   selection_ref?: string;
-  residues?: { chain: string; seq: number }[];
+  /** The structure a selection belongs to, and the one a load is of. */
+  pdb_ref?: string;
+  residues?: { chain: string; seq: number; numbering?: "label" | "auth"; insCode?: string; entityType?: string }[];
   // Residues with only some atoms chosen arrive here instead of in `residues`.
-  atoms?: { chain: string; seq: number; name: string }[];
+  atoms?: { chain: string; seq: number; name: string; numbering?: "label" | "auth"; insCode?: string; entityType?: string }[];
   focus?: boolean;
   colour?: string;
+  /** download_artifact: the artifact the agent sent to the browser to save. */
+  reference?: string;
+  /** download_artifact: the file it saves as, and the label that named it. */
+  filename?: string;
+  stem?: string;
+  /** visualize_pharmacophore: the event is a whole scene; see lib/molstar/pharmacophore. */
+  receptor?: PharmacophoreScene["receptor"];
+  features?: PharmacophoreScene["features"];
+  excluded_volumes?: PharmacophoreScene["excluded_volumes"];
+  ligands?: PharmacophoreScene["ligands"];
 }
 
 // MolQL structure query specification
@@ -158,6 +185,8 @@ interface ChatProps {
   onResponseComplete?: () => void;
   /** Called when storage is updated between tool calls (for real-time strip updates) */
   onStorageUpdate?: (artifacts: StorageUpdateArtifact[]) => void;
+  /** Called as each tool call ends; a job_id means a background job was started or tracked */
+  onToolCallEnd?: (end: ToolCallEnd) => void;
   /** Available artifacts for @ autocomplete */
   availableArtifacts?: AvailableArtifact[];
   /** Custom options to include in fetch requests (for training mode) */
@@ -168,8 +197,18 @@ interface ChatProps {
   selectedModel?: string;
   /** Last model used for a request (to detect model switch) */
   activeModel?: string;
-  /** Called when submitting with a different model; resets state, resolves to the new sessionId */
-  onModelSwitch?: (newModelId: string) => Promise<string>;
+  /**
+   * Called when submitting with a different model; resolves to the session to
+   * send in. keepSession is true when nothing has been sent yet, so the
+   * current session (and anything uploaded into it) can carry on.
+   */
+  onModelSwitch?: (newModelId: string, keepSession: boolean) => Promise<string>;
+  /** What the upload picker may offer; the upload button is hidden without it */
+  uploadConfig?: UploadConfig;
+  /** Called after files are stored from the upload modal */
+  onUploaded?: (stored: StoredArtifact[]) => void;
+  /** Called when a response starts or stops streaming */
+  onStreamingChange?: (streaming: boolean) => void;
 }
 
 /** Imperative handle for Chat component */
@@ -178,6 +217,13 @@ export interface ChatRef {
   insertBubble: (reference: string) => void;
   /** Set the input text content */
   setInputText: (text: string) => void;
+  /** Whether any message is on show */
+  hasMessages: () => boolean;
+  /**
+   * Forget the messages on show. For a switch to another session's record,
+   * which is fetched when the session changes but replaces nothing when empty.
+   */
+  clearMessages: () => void;
 }
 
 /**
@@ -289,17 +335,17 @@ const MoleculeImage = ({ src, alt }: { src?: string; alt?: string }) => {
         {showLoader && isLoading && !hasError && (
           <div className="molecule-loading-overlay">
             <span className="loading-spinner"></span>
-            <span>Loading molecule...</span>
+            <span>Loading image...</span>
           </div>
         )}
         {hasError ? (
           <div className="molecule-error">
-            <span>Failed to load molecule image</span>
+            <span>Failed to load image</span>
           </div>
         ) : (
           <img
             src={src}
-            alt={alt || "Molecule structure"}
+            alt={alt || "Image"}
             className={`molecule-image ${isLoading ? "loading" : "loaded"}`}
             onLoad={handleLoad}
             onError={handleError}
@@ -429,6 +475,21 @@ const ThumbDownIcon = ({ selected = false }: { selected?: boolean }) => (
 const StopIcon = () => (
   <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor">
     <rect x="6" y="6" width="12" height="12" rx="2" />
+  </svg>
+);
+
+const PlusIcon = () => (
+  <svg
+    width="20"
+    height="20"
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+  >
+    <line x1="12" y1="5" x2="12" y2="19" />
+    <line x1="5" y1="12" x2="19" y2="12" />
   </svg>
 );
 
@@ -726,17 +787,22 @@ const Chat = forwardRef<ChatRef, ChatProps>(function Chat(
     sessionId,
     onResponseComplete,
     onStorageUpdate,
+    onToolCallEnd,
     availableArtifacts = [],
     customFetchOptions,
     onFeedbackSubmitted,
     selectedModel,
     activeModel,
     onModelSwitch,
+    uploadConfig,
+    onUploaded,
+    onStreamingChange,
   },
   ref,
 ) {
   const [messages, setMessages] = useState<Message[]>([]);
   const [isLoading, setIsLoading] = useState(false);
+  const [showUpload, setShowUpload] = useState(false);
   const [isEmpty, setIsEmpty] = useState(true);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const messagesContainerRef = useRef<HTMLDivElement>(null);
@@ -895,6 +961,14 @@ const Chat = forwardRef<ChatRef, ChatProps>(function Chat(
     [createBubbleElement],
   );
 
+  const handleUploaded = useCallback(
+    (stored: StoredArtifact[]) => {
+      for (const artifact of stored) insertBubble(artifact.reference);
+      onUploaded?.(stored);
+    },
+    [insertBubble, onUploaded],
+  );
+
   /**
    * Set the input text content programmatically
    */
@@ -916,10 +990,20 @@ const Chat = forwardRef<ChatRef, ChatProps>(function Chat(
   }, []);
 
   // Expose imperative methods via ref
-  useImperativeHandle(ref, () => ({ insertBubble, setInputText }), [
-    insertBubble,
-    setInputText,
-  ]);
+  useImperativeHandle(
+    ref,
+    () => ({
+      insertBubble,
+      setInputText,
+      hasMessages: () => messages.length > 0,
+      clearMessages: () => setMessages([]),
+    }),
+    [insertBubble, setInputText, messages.length],
+  );
+
+  useEffect(() => {
+    onStreamingChange?.(isLoading);
+  }, [isLoading, onStreamingChange]);
 
   /**
    * Check if we should show the mention menu based on cursor position
@@ -1324,14 +1408,17 @@ const Chat = forwardRef<ChatRef, ChatProps>(function Chat(
       selectedModel !== activeModel &&
       onModelSwitch
     ) {
+      const keepSession = messagesAfterInterrupt.length === 0;
       try {
-        effectiveSessionId = await onModelSwitch(selectedModel);
+        effectiveSessionId = await onModelSwitch(selectedModel, keepSession);
       } catch (err) {
         console.error("Failed to start a session for the new model:", err);
         return;
       }
-      messagesForRequest = [];
-      setMessages([]);
+      if (!keepSession) {
+        messagesForRequest = [];
+        setMessages([]);
+      }
     }
 
     const userMessage: Message = { role: "user", content: messageContent };
@@ -1486,13 +1573,12 @@ const Chat = forwardRef<ChatRef, ChatProps>(function Chat(
 
         // Handle tool_call_end events
         if (parsed.tool_call_end) {
-          const toolEnd = parsed.tool_call_end as {
-            id: string;
-            name: string;
+          const toolEnd = parsed.tool_call_end as ToolCallEnd & {
             result_ref: string | null;
             success: boolean;
             output_preview?: string;
           };
+          onToolCallEnd?.(toolEnd);
 
           const itemIndex = timelineItems.findIndex(
             (item) => item.id === toolEnd.id,
@@ -1684,7 +1770,7 @@ const Chat = forwardRef<ChatRef, ChatProps>(function Chat(
                 onClick={() => {
                   if (editorRef.current) {
                     editorRef.current.textContent =
-                      "Analyze the the crystal structure of Gefitinib-resistant double mutant Epidermal Growth Factor Receptor kinase domain. Based on your analysis of the structure, identify key stabilizing interactions, show me the key residues involved, and explain the basis of your conclusions.";
+                      "Analyze the crystal structure of Gefitinib-resistant double mutant Epidermal Growth Factor Receptor kinase domain. Based on your analysis of the structure, identify key stabilizing interactions, show me the key residues involved, and explain the basis of your conclusions.";
                     setIsEmpty(false);
                   }
                 }}
@@ -1695,12 +1781,12 @@ const Chat = forwardRef<ChatRef, ChatProps>(function Chat(
                 onClick={() => {
                   if (editorRef.current) {
                     editorRef.current.textContent =
-                      "Predict the 3d structure of the PGK1 docked to imatinib. Analyze the protein-ligand interactions. Identify and explain how the ligand is stabilized in the pocket.";
+                      "Predict the 3d structure of the PGK1 docked to CBR-470-1. Analyze the protein-ligand interactions. Identify and explain how the ligand is stabilized in the pocket.";
                     setIsEmpty(false);
                   }
                 }}
               >
-                Analyze the interations between PGK1 and Imatinib.
+                Analyze the interations between PGK1 and CBR-470-1.
               </button>
               <button
                 onClick={() => {
@@ -1735,6 +1821,17 @@ const Chat = forwardRef<ChatRef, ChatProps>(function Chat(
               >
                 Design and dock a new candidate against CDK2.
               </button>
+              <button
+                onClick={() => {
+                  if (editorRef.current) {
+                    editorRef.current.textContent =
+                      "Fetch PDB 181L (T4 lysozyme L99A with benzene bound in the cavity). Set up an explicit-solvent MD equilibration of the protein with its crystal benzene ligand (residue BNZ, SMILES c1ccccc1), using the default protocol. As soon as the equilibration job is submitted, chain a 2 ns production run onto it. While they run, report the speed and which GPU and engine they are running on. When the production run finishes, summarize the ligand RMSD in the pocket and tell me what software computed the trajectory.";
+                    setIsEmpty(false);
+                  }
+                }}
+              >
+                Use MD to compute ligand RMSD
+              </button>
             </div>
           </div>
         ) : (
@@ -1750,6 +1847,18 @@ const Chat = forwardRef<ChatRef, ChatProps>(function Chat(
       </div>
 
       <form className="input-area" onSubmit={sendMessage}>
+        {uploadConfig && (
+          <button
+            type="button"
+            className="upload-btn"
+            onClick={() => setShowUpload(true)}
+            disabled={!sessionId}
+            title="Upload data files"
+            aria-label="Upload data files"
+          >
+            <PlusIcon />
+          </button>
+        )}
         <div className="input-wrapper">
           <div
             ref={editorRef}
@@ -1813,7 +1922,9 @@ const Chat = forwardRef<ChatRef, ChatProps>(function Chat(
                               ? "✦"
                               : artifact.data_type === "msa"
                                 ? "▦"
-                                : "📦"}
+                                : artifact.data_type === "csv"
+                                  ? "📊"
+                                  : "📦"}
                   </span>
                   <span className="mention-item-type">
                     {artifact.data_type.toUpperCase()}
@@ -1891,6 +2002,17 @@ const Chat = forwardRef<ChatRef, ChatProps>(function Chat(
           )}
         </button>
       </form>
+      {/* Outside the form: the input-area button styles and submit handling
+          would otherwise apply to the modal's own buttons. */}
+      {uploadConfig && sessionId && (
+        <DataUploadModal
+          isOpen={showUpload}
+          onClose={() => setShowUpload(false)}
+          sessionId={sessionId}
+          config={uploadConfig}
+          onUploaded={handleUploaded}
+        />
+      )}
     </div>
   );
 });

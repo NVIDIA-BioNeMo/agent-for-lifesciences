@@ -17,3 +17,8 @@
 pandas>=2.0.0
 rdkit>=2023.0.0
 requests>=2.28.0
+
+# Security floors for transitive dependencies
+certifi>=2026.10.18
+idna>=3.15
+pillow>=13.0.0

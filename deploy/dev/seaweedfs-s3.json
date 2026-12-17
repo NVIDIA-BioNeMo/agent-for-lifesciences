@@ -1,0 +1,14 @@
+{
+  "identities": [
+    {
+      "name": "aevom-dev",
+      "credentials": [
+        {
+          "accessKey": "aevom-dev",
+          "secretKey": "aevom-dev-secret-not-for-production"
+        }
+      ],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

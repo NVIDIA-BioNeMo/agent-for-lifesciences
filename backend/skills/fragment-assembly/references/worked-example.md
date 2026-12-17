@@ -1,113 +1,102 @@
-# One case, end to end
+# Worked Examples: 1-Fragment Growth & 2-Fragment Linking
 
-BRAF kinase with sorafenib (PDB 1uwh), decomposed the way SMDD-Bench builds a
-Fragment Assembly task: the ligand is cut at two BRICS bonds, the two end pieces
-are handed over with their crystal poses, and the bridge between them is hidden.
-Every number below is what the tools actually returned; the fixtures are in
-`services/rdkit/tests/data/`.
+Two end-to-end decision loops showing how the 3D vision primitives
+(`pocket_profile`, `inspect_pose`, `corridor_residues`, `pose_drift`) and the
+candidate ledger drive fragment assembly.
 
-**What you are given.** Two fragments, `FC(F)(F)c1ccccc1Cl` and
-`CNC(=O)c1cc(O)ccn1`, each with coordinates, plus the pocket. What is hidden is
-the urea-anilide bridge, 10 heavy atoms of which 7 lie on the path between the
-attachment points.
+---
 
-## Step 1: the geometry
+## Example A — Single-Fragment Two-Stage Growth (8 HA Fragment -> ~420 Da Lead)
 
+**Inputs:** `pocket.pdb` (`pdb_p01`, 28 pocket residues on chain A),
+`fragment_0.sdf` (`sdf_f01`, `Cc1ccccc1F`, 8 HA, 110 Da). Target:
+`affinity_pred_value < -1.34`, `binding_probability > 0.7`, fragment RMSD `< 2.0 A`.
+
+### Phase 0: Map the 3D pocket & budget
+```python
+# python_execute
+prof = aevom.pocket_profile("pdb_p01", "sdf_f01", radius=9.0)
+print("Polar anchors:", prof["polar_anchors"][:8])
+print("Hydrophobic patches:", prof["hydrophobic_patches"][:5])
+print("Open directions:", prof["open_directions"])
 ```
-fragment_exit_vectors(fragment_sdf_refs=[frag0, frag1], pocket_pdb_ref=pocket)
-```
+Run `probe_grid(receptor_pdb_ref="pdb_p01", center=<pocket_center>, size=[22, 22, 22])`
+to find the strongest `N_D`, `O_A`, and `C_H` hotspots across the full pocket
+(say, hinge backbone `MET95(A):O` / `GLU93(A):O` at 6.5 A from the fragment,
+and a distal solvent/hydrophobic pocket at 10.5 A).
 
-The fragments' closest heavy atoms are 9.42 Å apart. They spend 1 rotatable bond
-between them, so joining them leaves **7 of the 10 allowed**.
+Call `fragment_exit_vectors(fragment_sdf_refs=["sdf_f01"], pocket_pdb_ref="pdb_p01", target_points=<top probe minima>)`:
+- `F0:C4` (aromatic CH) points 11.5 A straight toward `GLU93(A):O` [backbone, 5.1 A] and `MET95(A):N/O` [backbone, 6.4 A]; stored as `safe_g01` (`mask 10-28`).
+- `lead_headroom`: fragment is 110 Da (8 HA); aim to add ~17-30 HA to reach 350-550 Da.
 
-Top-ranked pair: atom 8 of fragment 0 to atom 1 of fragment 1, anchors 9.42 Å
-apart, exit vectors 94° apart with the first pointing squarely at its partner
-(alignment 0.89) and the second obliquely (0.39). Tube clearance 3.18 Å — a
-straight bridge is not in the wall. Recommended path length **6-10 atoms**, mask
-window **6-17**.
+### Phase 1-2: Stage-1 Growth + Honest Offline 3D Triage
+1. Generate Stage-1 candidates from `safe_g01` (`genmol_generate_molecules(safe_ref="safe_g01", num_molecules=100)`) **and** craft 5-10 rational hinge-binding candidates (e.g., aminopyrimidine / pyridone / indazole attached via `F0:C4` at the right distance to H-bond `MET95(A):N/O`).
+2. Filter with `molecule_gates` and verify offline via
+   `fragment_link(fragment_sdf_refs=["sdf_f01"], pocket_pdb_ref="pdb_p01", candidate_smiles=[...], rescore_with_vina=True)`.
+3. Remember: 1-fragment `fragment_link` proves clash-freedom only. Inspect top
+   placed SDFs in `python_execute`:
+   ```python
+   diag = aevom.inspect_pose("pdb_p01", ligand_sdf_ref="sdf_stage1_top")
+   print("Flags:", diag["flags"])
+   print("Polar interactions:", diag["polar_interactions"])
+   print("Buried SASA %:", diag["complementarity"]["buried_sasa_pct"])
+   ```
+   Pick the Stage-1 core (`~270 Da`) that forms genuine backbone H-bonds with
+   `MET95(A)` and has zero unsatisfied buried polar atoms.
 
-That is the true attachment pair. It came first of five, and the true bridge's
-7 path atoms sit inside the recommended window.
+### Phase 3: Co-fold + Closed-Loop Diagnosis -> Stage-2 Growth
+1. Co-fold the top Stage-1 candidate with automatic drift check:
+   ```
+   boltz2(structure_ref="pdb_p01", ligands=[{"id": "L1", "smiles": stage1_smi, "predict_affinity": True}],
+          pocket="A:25, A:26, ...", diffusion_samples=5,
+          reference_fragment_refs=["sdf_f01"], pocket_pdb_ref="pdb_p01")
+   ```
+   Suppose `boltz2` reports: `log10(IC50) = -0.45`, `prob = 0.78`, `frag_0 = 1.12 A (PASS)`.
+   (All scores are auto-recorded in the candidate ledger.)
+2. **Diagnose in 3D:** Pose holds (`1.12 A < 2.0 A`), but potency is still 0.9
+   log units shy of `-1.34`. Run `aevom.inspect_pose(mmcif_ref)` and
+   `aevom.pocket_profile(mmcif_ref)` -> reveals an empty hydrophobic subpocket
+   near `LEU147`/`PHE159` and a polar anchor `ASP157` reachable from the Stage-1
+   core's open C-H vector.
+3. **Stage-2 growth:** Pass the Stage-1 placed pose `sdf_stage1_top` into
+   `fragment_exit_vectors` aimed at the empty `LEU147`/`ASP157` minima, build
+   ~380-460 Da Stage-2 analogues filling that second subpocket, filter with
+   `molecule_gates` + `fragment_link(fragment_sdf_refs=["sdf_f01"], ...)`, and
+   co-fold the top 2-3 Stage-2 candidates.
+4. Confirm the winner (`~430 Da`, `log10(IC50) = -1.62 < -1.34`, `prob = 0.89`,
+   `frag_0 = 0.94 A`) at `diffusion_samples=10`, verify via
+   `best_candidate(rank_by="log_ic50_um", passing_only=True)`, and submit inline:
+   ```
+   submit_artifact(content="<exact winner SMILES>", data_type="smiles", label="solution.smi", criteria=[...])
+   ```
 
-The pair below it in the ranking is instructive: atoms 6 and 6, anchors 9.79 Å,
-better mutual alignment (0.81 / 0.76), but **tube clearance 1.24 Å** — a straight
-bridge there is inside the protein.
+---
 
-**The rotatable-bond arithmetic.** A saturated chain long enough to span 9.42 Å
-would cost 7 rotatable bonds, exactly the headroom, leaving nothing. Only rigid
-bridges are affordable, and the library offers two that reach that far:
-`phenyl_bicyclopentane` (9.33 Å, 3 RB) and `phenyl_piperazine` (10.06 Å, 3 RB).
+## Example B — Two-Fragment Rigid Corridor Linking + Elaboration
 
-## Step 2: candidates and verification
+**Inputs:** `pocket.pdb` (`pdb_p02`), `fragment_0.sdf` (`sdf_f0`, pyrimidine,
+6 HA) and `fragment_1.sdf` (`sdf_f1`, benzene, 6 HA) seated 9.5 A apart.
+Target: `affinity_pred_value < -1.44`, `binding_probability > 0.7`, both
+fragment RMSDs `< 2.0 A`.
 
-```
-fragment_link(fragment_sdf_refs=[frag0, frag1], pocket_pdb_ref=pocket)
-```
-
-Ten candidates, two per pair across the top five pairs. Three verify — both
-candidates on the true pair, and (as a control) the true ligand itself:
-
-| molecule | strain | protein contact | verified |
-| --- | --- | --- | --- |
-| true ligand (sorafenib) | 1.3 | 2.64 Å | yes |
-| `phenyl_piperazine` bridge on the true pair | 2.8 | 2.24 Å | yes |
-| `phenyl_bicyclopentane` bridge on the true pair | 4.7 | 2.20 Å | yes |
-| `phenyl_bicyclopentane` on pair 2 | 27.7 | 1.28 Å | no — 2 atoms in the wall |
-| `phenyl_piperazine` on pair 2 | 11.6 | 1.12 Å | no — 4 atoms in the wall |
-| `bis_alkynyl_phenyl` on pair 5 | 36.2 | 1.09 Å | no — 2 atoms in the wall |
-
-Read the pattern rather than the rows. **The exit-vector pair decides the
-outcome, not the linker.** Both library bridges work on the true pair and both
-fail on the runner-up, and they fail for the reason the geometry predicted: the
-tube through that pair is 1.24 Å wide. Strain tracks the same thing — single
-digits on the good pair, tens on the bad one, because holding the fragments in
-place while threading a bridge through the protein is what costs energy.
-
-The seventh row is worth noting too: `bis_alkynyl_phenyl` was the zero-RB entry,
-the cheapest bridge in the library, and it still failed. Cheap in rotatable bonds
-does not mean geometrically right.
-
-## Step 3: the property panel
-
-```
-molecule_gates(smiles=[...])
-```
-
-| molecule | MW | logP | RB | verdict |
-| --- | --- | --- | --- | --- |
-| `phenyl_piperazine` bridge | 490.9 | 4.90 | 5 | passes |
-| `phenyl_bicyclopentane` bridge | 472.9 | 6.03 | 5 | fails logP |
-| true ligand (sorafenib) | 464.8 | 5.55 | 5 | fails logP |
-
-Note where that leaves you. Both surviving candidates hold the poses; one of them
-also clears the panel, and **the crystal ligand does not** — sorafenib is a real
-drug that sits outside the default logP bound. `fragment_link` ranks gate-passers
-first, so the piperazine bridge comes out on top, which is the right answer for a
-task scored on the panel even though it is not the molecule nature chose.
-
-This is also the case for reading the panel failure correctly. The bicyclopentane
-bridge is 6.03 logP against a bound of 5. That is not a geometry problem and
-shortening the linker will not fix it: the remedy is a more polar bridge of the
-same span, which is exactly what the piperazine is.
-
-## Step 4: rescore and confirm
-
-```
-fragment_link(..., candidate_smiles=[the two survivors], rescore_with_vina=true)
-boltz2(... the single best ...)
-```
-
-Local Vina minimisation from each verified pose gives a comparable affinity
-without moving the pose. Then one co-fold, on one molecule. If it comes back with
-a fragment more than 2 Å out, the pair is what to revisit — not the linker.
-
-## What this case teaches
-
-1. The top-ranked pair was right, and the numbers said why before any molecule
-   existed: alignment high, tube clear.
-2. Failures clustered by pair, not by linker. Choosing where to attach is the
-   decision that matters.
-3. The library alone produced a passing molecule. No generative model was
-   involved, and it took milliseconds.
-4. The crystal ligand is not automatically the target. It failed the panel; a
-   library bridge did not.
+1. **Measure geometry & corridor:**
+   `fragment_exit_vectors(fragment_sdf_refs=["sdf_f0", "sdf_f1"], pocket_pdb_ref="pdb_p02", assemble_candidates=True)`
+   reveals `F0:C2|F1:C0` at 9.5 A (path 6-10 atoms, RB headroom 8, corridor polar
+   partners `ASP157(A):OD1` and `GLU61(A):OE2`).
+2. **Verify rigid library bridges first:**
+   `fragment_link(fragment_sdf_refs=["sdf_f0", "sdf_f1"], pocket_pdb_ref="pdb_p02", rescore_with_vina=True)`
+   tests rigid 8-10.5 A bridges (`bis_amide_phenyl`, `indoline_urea`,
+   `aminopyrimidine_phenyl`, `phenyl_amide_phenyl`, etc.) — milliseconds, zero
+   oracle spend. Inspect the surviving pose with `aevom.inspect_pose(pocket_ref, ligand_sdf_ref=pose_ref)`
+   to pick the bridge whose amide/urea NH & CO engage `GLU61`/`ASP157`.
+3. **Co-fold + check whether Stage-2 elaboration is needed:**
+   Call `boltz2(..., reference_fragment_refs=["sdf_f0", "sdf_f1"], pocket_pdb_ref="pdb_p02", diffusion_samples=5)`.
+   - If `frag_0` or `frag_1` drifted (`>= 2.0 A`), switch to the runner-up pair
+     or a slightly longer/shorter rigid bridge matching the span.
+   - If both fragments stay `< 2.0 A` (`~320 Da`) but `log10(IC50)` is only
+     `-0.5` vs `-1.44`, inspect `aevom.inspect_pose(mmcif_ref)` + `pocket_profile`:
+     add a hinge H-bond motif (e.g., acetamide on the pyrimidine) and a
+     back-pocket substituent (e.g., `CF3` / basic solubilizer on the phenyl) to
+     reach ~460-540 Da while keeping both fragments anchored `< 2.0 A`.
+4. Confirm finalist at `diffusion_samples=10`, verify `best_candidate(rank_by="log_ic50_um")`,
+   and submit inline with `content="<exact SMILES>", data_type="smiles"`.

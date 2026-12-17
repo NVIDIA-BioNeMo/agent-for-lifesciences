@@ -160,6 +160,160 @@ class TestCoarsening:
         assert set(FAMILY_LABELS) == set(FAMILIES)
 
 
+class TestInteractionClass:
+    """The coarse vocabulary two structures are compared on.
+
+    PLIP's family is still finer than what reproduces between two samples of one
+    binding mode, so each interaction also carries a class. These tests need no
+    PLIP: the mapping and the keys are arithmetic on a dataclass.
+    """
+
+    def test_every_family_maps_to_a_class(self):
+        from app.interactions import CLASS_LABELS, INTERACTION_CLASSES
+
+        assert set(INTERACTION_CLASSES) == set(FAMILIES)
+        assert set(INTERACTION_CLASSES.values()) == set(CLASS_LABELS)
+
+    def test_a_water_bridge_is_still_a_hydrogen_bond(self):
+        # Same donor-acceptor pair, with or without a bridging water the
+        # predictor may not have placed.
+        bridged = Interaction(
+            family="waterbridge", chain="A", residue_number=121, residue_name="TYR"
+        )
+        direct = Interaction(
+            family="hbond", chain="A", residue_number=121, residue_name="TYR"
+        )
+        assert bridged.class_key == direct.class_key == "A:121:hbond"
+
+    def test_pi_stacking_and_pi_cation_are_one_class(self):
+        # Whether the aromatic partner reads as a cation depends on protonation.
+        stack = Interaction(
+            family="pistacking", chain="A", residue_number=330, residue_name="PHE"
+        )
+        cation = Interaction(
+            family="pication", chain="A", residue_number=330, residue_name="PHE"
+        )
+        assert stack.class_key == cation.class_key == "A:330:aromatic"
+
+    def test_nothing_is_merged_across_physics(self):
+        # An H-bond must never collapse into a hydrophobic contact or an ionic
+        # one: those are different interactions, not different descriptions.
+        from app.interactions import INTERACTION_CLASSES
+
+        assert INTERACTION_CLASSES["hbond"] != INTERACTION_CLASSES["hydrophobic"]
+        assert INTERACTION_CLASSES["saltbridge"] != INTERACTION_CLASSES["hbond"]
+        assert INTERACTION_CLASSES["halogen"] != INTERACTION_CLASSES["hydrophobic"]
+
+    def test_the_class_key_drops_the_residue_name(self):
+        # It is a property of the receptor, not of the interaction, so two
+        # structures of one target agree on it by construction -- and carrying
+        # it only makes the key fail to match when a predictor renames something.
+        interaction = Interaction(
+            family="hydrophobic", chain="A", residue_number=84, residue_name="TRP"
+        )
+        assert interaction.key == "A:84:TRP:hydrophobic"
+        assert interaction.class_key == "A:84:hydrophobic"
+
+    def test_both_vocabularies_reach_the_payload(self):
+        payload = Interaction(
+            family="pistacking", chain="A", residue_number=84, residue_name="TRP"
+        ).to_dict()
+        assert payload["family"] == "pistacking"
+        assert payload["interaction_class"] == "aromatic"
+        assert payload["key"] == "A:84:TRP:pistacking"
+        assert payload["class_key"] == "A:84:aromatic"
+
+    def test_a_site_reports_the_coarse_fingerprint(self):
+        from app.interactions import LigandSite
+
+        site = LigandSite(
+            hetid="LIG",
+            chain="L",
+            position=1,
+            identifier="LIG:L:1",
+            interactions=[
+                Interaction("pistacking", "A", 84, "TRP"),
+                Interaction("pication", "A", 84, "TRP"),
+                Interaction("hbond", "A", 288, "PHE"),
+            ],
+        )
+        # The two aromatic rows on TRP84 are one entry in the coarse
+        # vocabulary and two in the fine one.
+        assert site.class_fingerprint == ["A:288:hbond", "A:84:aromatic"]
+        assert len(site.fingerprint) == 3
+
+
+class TestContactPoints:
+    """Where each contact sits, which a key cannot carry.
+
+    ``A:84:aromatic`` names a contact to make and not a place to put an atom.
+    Everything downstream of the fingerprint -- aligning a candidate on the
+    reference, fitting a pharmacophore, saying how far a miss was from landing
+    -- needs the coordinate, and PLIP already computed it.
+    """
+
+    def test_a_real_profile_carries_both_ends_of_each_contact(self, result):
+        site = result.site()
+        assert site.interactions
+        for interaction in site.interactions:
+            assert interaction.ligand_point is not None, interaction.key
+            assert interaction.protein_point is not None, interaction.key
+            assert len(interaction.ligand_point) == 3
+
+    def test_the_two_ends_are_within_interaction_range(self, result):
+        # A sanity check on the column mapping rather than on PLIP: if ligand
+        # and protein points were read from the wrong columns they would not
+        # sit a few angstroms apart.
+        import math
+
+        for interaction in result.site().interactions:
+            separation = math.dist(interaction.ligand_point, interaction.protein_point)
+            assert 0.0 < separation < 12.0, (interaction.key, separation)
+
+    def test_points_are_keyed_as_the_coarse_fingerprint_is(self, result):
+        # The keys have to match exactly, or a caller comparing two fingerprints
+        # cannot look up the coordinate of a contact either side holds.
+        site = result.site()
+        assert set(site.contact_points()) <= set(site.class_fingerprint)
+        assert site.contact_points()
+
+    def test_contacts_sharing_a_coarse_key_are_averaged(self):
+        from app.interactions import LigandSite
+
+        site = LigandSite(
+            hetid="LIG",
+            chain="L",
+            position=1,
+            identifier="LIG:L:1",
+            interactions=[
+                Interaction("pistacking", "A", 84, "TRP", ligand_point=(0.0, 0.0, 0.0)),
+                Interaction("pication", "A", 84, "TRP", ligand_point=(2.0, 0.0, 0.0)),
+            ],
+        )
+        assert site.contact_points() == {"A:84:aromatic": [1.0, 0.0, 0.0]}
+
+    def test_a_contact_with_no_coordinate_is_omitted_not_zeroed(self):
+        # A missing point reported as the origin would be a confident number
+        # pointing at the middle of the coordinate system.
+        from app.interactions import LigandSite
+
+        site = LigandSite(
+            hetid="LIG",
+            chain="L",
+            position=1,
+            identifier="LIG:L:1",
+            interactions=[Interaction("hbond", "A", 288, "PHE")],
+        )
+        assert site.contact_points() == {}
+
+    def test_the_points_reach_the_payload(self):
+        payload = Interaction(
+            "hbond", "A", 288, "PHE", ligand_point=(1.0, 2.0, 3.0)
+        ).to_dict()
+        assert payload["ligand_point"] == [1.0, 2.0, 3.0]
+        assert payload["protein_point"] is None
+
+
 class TestLigandSelection:
     def test_honours_a_requested_hetid(self, structure):
         result = profile(structure, ligand="NAG")

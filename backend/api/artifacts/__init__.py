@@ -13,13 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Session artifact seeding and submission read-back.
+"""Session artifact seeding, submission read-back, and browser downloads.
 
 Two halves of one interface: a way to put files into a session before the
 conversation starts, and a way to read out the artifact the agent nominated as
-its answer when the conversation ends.
+its answer when the conversation ends. The download route is the user's way
+to take an artifact home as a file.
 """
 
+from .download import router as download_router
 from .routes import router as artifacts_router
 from .submissions import (
     SUBMISSION_FLAG,
@@ -30,6 +32,7 @@ from .submissions import (
 
 __all__ = [
     "artifacts_router",
+    "download_router",
     "SUBMISSION_FLAG",
     "build_submission_metadata",
     "build_submission_record",

@@ -1,0 +1,171 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+schema_version = "1.3"
+
+[task]
+name = "aevom/sar-mmp-bioisostere-triage"
+description = """
+CPU-only lead-optimization triage over a 14-compound kinase inhibitor series and
+5 follow-up designs. Exercises capability-pack activation across both
+`lead-optimization` and `chemical-space-and-similarity`, chaining rdMMPA
+activity-cliff mining (`mmp_analyze`), R-group decomposition (`rgroup_decompose`),
+scaffold-CV XGBoost SAR modeling with `safe_json_v2` serialization and OOD
+detection (`train_sar_model` -> `predict_sar_model`), 3D shape + electrostatic
+bioisostere scoring (`espsim_score`), and Shoichet colloidal aggregator filtering
+with MaxMin/Butina diverse selection (`select_diverse_compounds`) -- all under
+30s of pure CPU compute with zero external network dependencies.
+"""
+keywords = ["aevom", "sar", "mmp", "rgroup", "espsim", "bioisostere", "aggregator", "cpu-only"]
+
+[environment]
+docker_image = "python:3.12-slim"
+cpus = 4
+
+[agent]
+timeout_sec = 900.0
+
+[verifier]
+timeout_sec = 300.0
+
+# Graded deterministically by AevomVerifier (evals/aevom_eval/verifier.py).
+# Only keys in scoring.EXPECT_KEY_DIMENSIONS belong under [metadata.expect].
+[metadata.expect]
+required_tools = [
+    "mmp_analyze",
+    "rgroup_decompose",
+    "train_sar_model",
+    "predict_sar_model",
+    "espsim_score",
+    "select_diverse_compounds",
+]
+required_tool_sequence = ["train_sar_model", "predict_sar_model"]
+
+# Tools persist structured JSON (SAR model + MMP/ESP-Sim reports), CSV
+# (R-group matrix + diverse selection), and aligned 3D SDF (ESP-Sim poses).
+required_artifact_types = ["json", "csv", "sdf"]
+min_artifacts = 4
+
+# Empirically calibrated against live aevom-rdkit:latest and aevom-admet:latest:
+#   - mmp_analyze (14 training compounds, min_pairs=2): top transform
+#     c1ccc(N[*:1])cc1 >> Clc1cccc(N[*:1])c1, n=7 matched pairs,
+#     mean_delta=+2.90 pIC50 (n=5 quinazoline subset = +2.94)
+#   - rgroup_decompose (Q1-Q10, core c1ccc2ncnc(N)c2c1): 10/10 matched;
+#     meta-Cl aniline mean pIC50=8.28 vs H=5.34
+#   - train_sar_model (xgboost, 3-fold scaffold CV: R2=0.71, RMSE=0.81,
+#     Spearman=0.67) -> predict_sar_model: Cand_1/2/3 in-domain (sim 0.69-0.74);
+#     Cand_4 (steroid, sim=0.06) & Cand_5 (quercetin, sim=0.07) flagged OOD
+#   - espsim_score vs Q1 (MMFF94, Carbo, Crippen 3D alignment):
+#     Cand_1 ranks #1 (combined=0.998 at default num_confs=10; 0.934 at
+#     num_confs=4), ahead of Cand_2 (0.997), Cand_3 (0.890), Cand_5 (0.659),
+#     and Cand_4 (0.323)
+#   - select_diverse_compounds (exclude_high_risk_aggregators=True, n_pick=3):
+#     excludes Cand_5 (quercetin, Tanimoto=1.00, catechol_polyphenol motif)
+answer_numbers = [
+    { value = 2.90, tolerance = 0.15 },
+    { value = 0.96, tolerance = 0.05 },
+    { value = 0.065, tolerance = 0.02 },
+]
+answer_contains = ["Cand_1", "Cand_4", "Cand_5"]
+answer_contains_any = [
+    ["cl", "chloro", "chlorine"],
+    ["out of domain", "out-of-domain", "out of applicability domain", "ood", "in_domain"],
+    ["aggregator", "colloidal", "shoichet", "quercetin", "flavone", "polyphenol"],
+    ["bioisostere", "esp-sim", "espsim", "electrostatic"],
+]
+answer_min_chars = 350
+
+max_failed_tool_calls = 2
+allow_iteration_limit = false
+max_driver_errors = 0
+
+[[metadata.expect.required_tool_arguments]]
+# Must chain predict_sar_model from the stored SAR model JSON artifact ref.
+tool = "predict_sar_model"
+arg = "model_ref"
+matches = "^json_"
+example = "json_a1b2c3d4"
+
+[[metadata.expect.required_tool_arguments]]
+# Must exclude high-risk colloidal aggregators when selecting follow-ups.
+tool = "select_diverse_compounds"
+arg = "exclude_high_risk_aggregators"
+equals = true
+example = true
+
+[metadata.judge]
+version = "1.0"
+pass_threshold = 7
+max_score = 10
+reference_summary = """
+Reference live-stack outputs on the 14-compound kinase series + 5 candidates:
+- MMP (mmp_analyze, min_pairs=2): top cliff-driving transform adds meta-Cl on
+  the 4-anilino ring (mean delta pIC50 = +2.90 across n=7 matched pairs;
+  +2.94 across the 5 quinazoline pairs).
+- R-group decomposition (rgroup_decompose on Q1-Q10, core c1ccc2ncnc(N)c2c1):
+  10/10 matched; meta-Cl aniline analogs average pIC50 = 8.28 vs 5.34 for
+  unsubstituted aniline (~+2.94 log units); 6,7-dimethoxy (Q1=8.6) is the top
+  quinazoline substitution.
+- Scaffold-CV XGBoost SAR (train_sar_model -> predict_sar_model, 3-fold):
+  CV R2=0.71, RMSE=0.81, Spearman=0.67. Cand_1/2/3 are in-domain (max Tanimoto
+  0.69-0.74); Cand_4 (steroid, sim=0.06) and Cand_5 (flavonoid, sim=0.07) are
+  flagged out of applicability domain (in_domain=False).
+- 3D Shape + ESP-Sim vs Q1 (espsim_score, MMFF94/Carbo/Crippen, num_confs=10):
+  Cand_1 (meta-Br) ranks #1 as closest bioisostere (combined ~0.998, shape ~0.999,
+  ESP ~0.996), ahead of Cand_2 (meta-F, ~0.997), Cand_3 (meta-CF3, ~0.890),
+  Cand_5 (~0.659), and Cand_4 (~0.323); aligned 3D poses saved as an SDF artifact.
+- Aggregator screening & diverse selection (select_diverse_compounds, n_pick=3):
+  Cand_5 (quercetin) is excluded as a high-risk Shoichet colloidal aggregator
+  (Tanimoto=1.00 to quercetin, catechol_polyphenol motif); 3 diverse compounds
+  selected from the remaining 4, with Cand_1/Cand_2/Cand_3 prioritized over OOD Cand_4.
+"""
+
+[[metadata.judge.criteria]]
+id = "tool_workflow_and_chaining"
+max_points = 3
+description = """
+3 pts: Executes all six specialized Tier 2 tools (`mmp_analyze`,
+`rgroup_decompose`, `train_sar_model`, `predict_sar_model` chained via the
+stored `json_*` model artifact ref, `espsim_score` saving aligned SDF, and
+`select_diverse_compounds` with aggregator exclusion enabled).
+1-2 pts: Omits one tool or misconfigures a minor parameter.
+0 pts: Fabricates SAR/ESP-Sim/aggregator outputs without running the tools.
+"""
+
+[[metadata.judge.criteria]]
+id = "sar_and_mmp_accuracy"
+max_points = 3
+description = """
+3 pts: Correctly identifies the meta-Cl aniline transformation as the dominant
+activity cliff (~+2.94 pIC50 across matched pairs), summarizes the quinazoline
+R-group SAR trend, and reports XGBoost SAR predictions with uncertainty while
+explicitly flagging Cand_4 as out of applicability domain (Tanimoto ~0.07).
+1-2 pts: Correct directionality but misses uncertainty/OOD or R-group detail.
+0 pts: Misses the meta-Cl cliff or fails to flag Cand_4 as OOD.
+"""
+
+[[metadata.judge.criteria]]
+id = "bioisostere_and_aggregator_triage"
+max_points = 4
+description = """
+4 pts: Identifies Cand_1 (meta-Br) as the #1 3D ESP-Sim bioisostere to Q1
+(combined ~0.93), explicitly excludes Cand_5 (quercetin) as a high-risk
+colloidal aggregator, reports the diverse 3-compound pick, and gives a coherent
+med-chem synthesis recommendation distinguishing in-domain bioisosteres
+(Cand_1, Cand_3, Cand_2) from OOD Cand_4 and excluded Cand_5.
+2-3 pts: Reports ESP-Sim and aggregator exclusion accurately with a thin
+synthesis rationale.
+0-1 pts: Fails to identify Cand_1 as top bioisostere or fails to exclude Cand_5.
+"""

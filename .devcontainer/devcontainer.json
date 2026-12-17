@@ -22,7 +22,12 @@
     "source=${localEnv:NEMO_RL_PATH:/tmp/empty-nemo-rl-placeholder},target=/workspaces/nemo-rl,type=bind",
     "source=${localEnv:AEVOM_EVAL_DASHBOARD_PATH:/tmp/empty-eval-dashboard-placeholder},target=/workspaces/aevom-eval-dashboard,type=bind",
     "source=${localEnv:AEVOM_SMDD_BENCH_PATH:/tmp/empty-smdd-bench-placeholder},target=/workspaces/aevom-smdd-bench,type=bind",
-    "source=${localEnv:SCRATCH:/tmp/empty-data-placeholder},target=/data,type=bind,readonly",
+    // Mounted at the same path it has on the host, so a path written down once
+    // -- in .env, in a make target, in a docker -v -- means the same thing
+    // inside this container and outside it. Docker here is the workstation's
+    // daemon, so every bind mount needs a host path; symmetry is what stops
+    // that being a translation step. Was /data until 2026-11.
+    "source=${localEnv:SCRATCH:/tmp/empty-data-placeholder},target=/scratch,type=bind,readonly",
     "source=${localEnv:HOME}/.claude,target=/home/ubuntu/.claude,type=bind,consistency=cached",
     "source=${localEnv:HOME}/.codex,target=/home/ubuntu/.codex,type=bind,consistency=cached",
     // Package caches, on named volumes so a rebuild does not re-download them.
@@ -52,6 +57,7 @@
   },
   "remoteEnv": {
     "HOST_PROJECT_PATH": "${localWorkspaceFolder}",
+    "HOST_HOME": "${localEnv:HOME}",
     "NEMO_GYM_PATH": "${localEnv:NEMO_GYM_PATH}",
     "AEVOM_DATA_GEN_PATH": "${localEnv:AEVOM_DATA_GEN_PATH}",
     "NEMO_RL_PATH": "${localEnv:NEMO_RL_PATH}",
@@ -111,6 +117,14 @@
       "onAutoForward": "notify"
     }
   },
-  "postCreateCommand": "mkdir -p \"$HOME/.claude-tmp\" && { sudo chown ubuntu:ubuntu \"$HOME/.cache/uv\" \"$HOME/.cache/pip\" \"$HOME/.local/share/uv/python\" || true; } && echo '=== Verifying tools ===' && kubectl version --client && rancher --version && npm --version && node --version && python3 --version && echo '=== All tools ready ===' && if [ -d /workspaces/aevom/.git ]; then cd /workspaces/aevom && git submodule update --init --recursive && echo '=== submodules populated ==='; fi && if [ -d /workspaces/nemo-rl/.git ]; then cd /workspaces/nemo-rl && uv sync --group dev && uv run pre-commit install && echo '=== nemo-rl dev environment ready ==='; fi && npm install -g @anthropic-ai/claude-code @openai/codex",
+  // The nemo-rl block is wrapped so its failure cannot take the rest with it.
+  // nemo-rl is an optional sibling checkout, bind-mounted from the host, and
+  // `uv sync` there fails outright if its own submodules were never
+  // initialised -- `nemo-gym` is an editable dependency pointing into an empty
+  // directory. In an && chain that aborted everything after it, so an
+  // incomplete optional repo silently cost the global CLI installs below.
+  // Training work then needs the remediation the message names; everything
+  // else, including pytest and the backend deps, is baked into the image.
+  "postCreateCommand": "mkdir -p \"$HOME/.claude-tmp\" && { sudo chown ubuntu:ubuntu \"$HOME/.cache/uv\" \"$HOME/.cache/pip\" \"$HOME/.local/share/uv/python\" || true; } && echo '=== Verifying tools ===' && kubectl version --client && rancher --version && npm --version && node --version && python3 --version && echo '=== All tools ready ===' && if [ -d /workspaces/aevom/.git ]; then cd /workspaces/aevom && git submodule update --init --recursive && echo '=== submodules populated ==='; fi && { if [ -d /workspaces/nemo-rl/.git ]; then cd /workspaces/nemo-rl && uv sync --group dev && uv run pre-commit install && echo '=== nemo-rl dev environment ready ==='; fi || echo '=== nemo-rl dev environment SKIPPED (not fatal). To fix: cd /workspaces/nemo-rl && git submodule update --init --recursive && uv sync --group dev ==='; } && npm install -g @anthropic-ai/claude-code @openai/codex",
   "remoteUser": "ubuntu"
 }

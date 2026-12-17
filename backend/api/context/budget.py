@@ -56,6 +56,11 @@ logger = logging.getLogger(__name__)
 # re-tune if it drifts below 1.0 on the models we actually run.
 CHARS_PER_TOKEN = 3.5
 
+# SMILES strings, @ref tables, and JSON coordinate arrays tokenize much denser
+# than English prose (~1.8-2.6 chars/token on BPE tokenizers, observed at
+# estimate_ratio=0.54-0.59 in Phoenix on PGK2 docking trajectories).
+DENSE_CHARS_PER_TOKEN = 2.6
+
 # Headroom between the estimated prompt and the hard window. Absorbs chat
 # template scaffolding, the provider's own tool-schema serialization, and
 # estimator error. Cheap insurance: the cost of being wrong in this direction
@@ -114,6 +119,26 @@ def estimate_tokens(text: str) -> int:
     return estimate_tokens_from_chars(len(text) if text else 0)
 
 
+def estimate_chemistry_aware_tokens(text: str) -> int:
+    """Estimate tokens accounting for SMILES/ref/punctuation-dense chemistry strings.
+
+    Prose uses ``CHARS_PER_TOKEN`` (3.5), while strings dominated by SMILES
+    ring/branch punctuation (``()=[]@#+-123456789``) or dense JSON/tables scale
+    with ``DENSE_CHARS_PER_TOKEN`` (2.6) before a provider ``usage_anchor`` is
+    available.
+    """
+    if not text:
+        return 0
+    length = len(text)
+    if length < 128:
+        return estimate_tokens_from_chars(length)
+    sample = text[:4096]
+    non_lower = sum(1 for ch in sample if not ("a" <= ch <= "z" or ch == " "))
+    density = non_lower / len(sample)
+    divisor = DENSE_CHARS_PER_TOKEN if density >= 0.38 else CHARS_PER_TOKEN
+    return math.ceil(length / divisor)
+
+
 def _content_length(content: Any) -> int:
     """Character length of a message's content, whatever shape it takes.
 
@@ -129,6 +154,19 @@ def _content_length(content: Any) -> int:
         return len(json.dumps(content, default=str))
     except (TypeError, ValueError):
         return len(str(content))
+
+
+def _estimate_value_tokens(value: Any) -> int:
+    """Estimate tokens for message content / tool calls with chemistry awareness."""
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return estimate_chemistry_aware_tokens(value)
+    try:
+        serialized = json.dumps(value, default=str)
+    except (TypeError, ValueError):
+        serialized = str(value)
+    return estimate_chemistry_aware_tokens(serialized)
 
 
 def estimate_messages_tokens(
@@ -152,15 +190,13 @@ def estimate_messages_tokens(
     total = 0
     for message in messages:
         total += _TOKENS_PER_MESSAGE
-        total += estimate_tokens_from_chars(_content_length(message.get("content")))
+        total += _estimate_value_tokens(message.get("content"))
         if message.get("reasoning_content"):
             total += estimate_tokens_from_chars(
                 _content_length(message["reasoning_content"])
             )
         if message.get("tool_calls"):
-            total += estimate_tokens_from_chars(
-                _content_length(message["tool_calls"])
-            )
+            total += _estimate_value_tokens(message["tool_calls"])
 
     if tools:
         total += estimate_tokens_from_chars(_content_length(tools))

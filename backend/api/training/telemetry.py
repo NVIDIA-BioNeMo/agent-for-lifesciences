@@ -249,11 +249,29 @@ class EpisodeSpan:
             self.span.set_attribute("chat.system_prompt", system_prompt)
 
         if tool_schemas:
-            self.span.set_attribute(
-                "chat.tool_schemas", json.dumps(tool_schemas, default=str)
-            )
             self.span.set_attribute("chat.tools_available", len(tool_schemas))
-            set_llm_tools(self.span, tool_schemas)
+            tool_names = [
+                (
+                    t.get("name")
+                    or (t.get("function") or {}).get("name")
+                    if isinstance(t, dict)
+                    else getattr(t, "name", "")
+                )
+                for t in tool_schemas
+            ]
+            self.span.set_attribute(
+                "chat.tool_names",
+                ", ".join(n for n in tool_names if n),
+            )
+            if os.environ.get("AEVOM_TRACE_FULL_SCHEMAS", "false").strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            ):
+                self.span.set_attribute(
+                    "chat.tool_schemas", json.dumps(tool_schemas, default=str)
+                )
+                set_llm_tools(self.span, tool_schemas)
 
         if wandb_run_id:
             self.span.set_attribute("training.wandb_run_id", wandb_run_id)
@@ -410,6 +428,8 @@ class EpisodeSpan:
         response: Any,
         tool_calls: List[Dict[str, Any]],
         final_response: str = "",
+        *,
+        hit_iteration_limit: Optional[bool] = None,
     ) -> None:
         """Set root aggregate attributes and ``chat.episode_outcome``.
 
@@ -462,9 +482,24 @@ class EpisodeSpan:
             tc_span_id = tc.get("span_id") or ""
             self._tool_span_ids.append((tc_span_id, tc_name, idx))
 
+        if hit_iteration_limit is None:
+            meta = (
+                response.get("metadata")
+                if isinstance(response, dict)
+                else getattr(response, "metadata", None)
+            )
+            if isinstance(meta, dict) and "hit_iteration_limit" in meta:
+                raw_lim = meta["hit_iteration_limit"]
+                if isinstance(raw_lim, str):
+                    hit_iteration_limit = raw_lim.strip().lower() in ("1", "true", "yes")
+                else:
+                    hit_iteration_limit = bool(raw_lim)
+            else:
+                hit_iteration_limit = False
+
         self.span.set_attribute("chat.total_iterations", iter_count)
         self.span.set_attribute("chat.total_tool_calls", total_tool_calls)
-        self.span.set_attribute("chat.hit_iteration_limit", False)
+        self.span.set_attribute("chat.hit_iteration_limit", bool(hit_iteration_limit))
 
         has_tools = total_tool_calls > 0
         has_response = bool(final_response)

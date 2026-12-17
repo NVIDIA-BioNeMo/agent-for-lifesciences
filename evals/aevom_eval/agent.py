@@ -71,6 +71,8 @@ class AevomAgent(BaseAgent):
         self._temperature = env.get("AEVOM_TEMPERATURE")
         self._health_timeout = float(env.get("AEVOM_HEALTH_TIMEOUT", "300"))
         self._turn_timeout = float(env.get("AEVOM_TURN_TIMEOUT", "1800"))
+        self._max_follow_ups = int(env.get("AEVOM_MAX_FOLLOW_UPS", "4"))
+        self._job_wait_timeout = float(env.get("AEVOM_JOB_WAIT_TIMEOUT", "3600"))
 
     async def setup(self, environment: BaseEnvironment) -> None:
         """Place the driver in the environment and confirm the stack answers.
@@ -120,7 +122,9 @@ class AevomAgent(BaseAgent):
         result = await environment.exec(
             command,
             cwd=HARNESS_DIR,
-            timeout_sec=int(self._turn_timeout) + 120,
+            # Every turn, plus the waits between them. The task's own
+            # [agent] timeout_sec is what actually bounds a trial.
+            timeout_sec=int(self._turn_timeout * (1 + self._max_follow_ups) + self._job_wait_timeout) + 120,
         )
 
         (self.logs_dir / "driver.stdout.txt").write_text(result.stdout or "")
@@ -172,6 +176,10 @@ class AevomAgent(BaseAgent):
             str(self._health_timeout),
             "--turn-timeout",
             str(self._turn_timeout),
+            "--max-follow-ups",
+            str(self._max_follow_ups),
+            "--job-wait-timeout",
+            str(self._job_wait_timeout),
         ]
         # Harbor's --model arrives as self.model_name and becomes
         # ChatRequest.model_id, so the eval selects a model the same way the

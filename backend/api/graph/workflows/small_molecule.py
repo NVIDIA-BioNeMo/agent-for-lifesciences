@@ -24,7 +24,7 @@ Trigger: "Show me aspirin", "Properties of caffeine", "Lipinski rules"
 import logging
 from typing import Annotated, Any, Literal, Optional
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -83,7 +83,7 @@ def build_small_molecule_graph(
     tools: list[Any],
 ) -> Any:
     """Build the small molecule informatics subgraph."""
-    from api.graph.state_modifier import inject_state_into_prompt
+    from api.graph.workflows import build_workflow_assembler
 
     # Filter to just the tools needed for this workflow
     relevant_names = {
@@ -104,37 +104,10 @@ def build_small_molecule_graph(
         workflow_tools = tools
 
     llm_with_tools = llm.bind_tools(workflow_tools)
+    assemble = build_workflow_assembler(llm, llm_with_tools, SMALL_MOLECULE_SYSTEM)
 
     async def agent_node(state: SmallMoleculeState) -> dict:
-        viewer = state.get("viewer_state") or {}
-        storage = state.get("storage_state") or {}
-        selections = state.get("selections") or []
-        findings = state.get("findings") or []
-
-        augmented_prompt = inject_state_into_prompt(
-            SMALL_MOLECULE_SYSTEM,
-            viewer,
-            storage,
-            selections,
-            findings=findings,
-            tool_budgets=state.get("tool_budgets") or [],
-            candidates=state.get("candidates") or [],
-            exclusions=state.get("exclusions") or [],
-        )
-
-        messages = list(state["messages"])
-        result_messages = []
-        system_replaced = False
-        for msg in messages:
-            if isinstance(msg, SystemMessage) and not system_replaced:
-                result_messages.append(SystemMessage(content=augmented_prompt))
-                system_replaced = True
-            else:
-                result_messages.append(msg)
-        if not system_replaced:
-            result_messages.insert(0, SystemMessage(content=augmented_prompt))
-
-        response = await llm_with_tools.ainvoke(result_messages)
+        response = await llm_with_tools.ainvoke(assemble(state))
         return {"messages": [response]}
 
     def should_continue(state: SmallMoleculeState) -> Literal["tools", "__end__"]:

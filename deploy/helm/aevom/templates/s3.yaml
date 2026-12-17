@@ -1,0 +1,166 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+{{- /*
+The object store for large artifacts (trajectories, checkpoints; ADR 0002).
+
+mode: bundled runs SeaweedFS here, the same server and S3 config as the compose
+stack, on a Longhorn volume. mode: external renders no server and points the
+api at another S3 endpoint (config.AEVOM_S3_ENDPOINT) with credentials from
+s3.existingSecret. Either way only the api and the reset job hold credentials.
+
+The generated Secret keeps its credentials across upgrades (looked up, not
+regenerated) and outlives an uninstall, so the store's data stays readable.
+*/ -}}
+{{- if .Values.s3.enabled }}
+{{- if ne (.Values.config.AEVOM_BLOB_BACKEND | default "db") "s3" }}
+{{- fail "s3.enabled is true but config.AEVOM_BLOB_BACKEND is not \"s3\", so the api would keep every artifact in Postgres. Set config.AEVOM_BLOB_BACKEND: s3 and the AEVOM_S3_* keys." }}
+{{- end }}
+{{- if not (and .Values.config.AEVOM_S3_ENDPOINT .Values.config.AEVOM_S3_BUCKET) }}
+{{- fail "s3.enabled needs config.AEVOM_S3_ENDPOINT and config.AEVOM_S3_BUCKET (http://s3:8333 for the bundled store)." }}
+{{- end }}
+{{- if and (eq .Values.s3.mode "external") (not .Values.s3.existingSecret) }}
+{{- fail "s3.mode external needs s3.existingSecret: a Secret with keys accessKey and secretKey for the external store." }}
+{{- end }}
+{{- if not (has .Values.s3.mode (list "bundled" "external")) }}
+{{- fail (printf "s3.mode must be bundled or external, not %q" .Values.s3.mode) }}
+{{- end }}
+{{- if eq .Values.s3.mode "bundled" }}
+{{- if not .Values.s3.existingSecret }}
+{{- $existing := lookup "v1" "Secret" .Release.Namespace "aevom-s3" }}
+{{- $accessKey := "aevom" }}
+{{- $secretKey := randAlphaNum 40 }}
+{{- if $existing }}
+{{- $accessKey = index $existing.data "accessKey" | b64dec }}
+{{- $secretKey = index $existing.data "secretKey" | b64dec }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: aevom-s3
+  labels:
+    {{- include "aevom.labels" (dict "root" $ "name" "s3") | nindent 4 }}
+  annotations:
+    # A hook, so it exists before the pre-upgrade reset job (weight 0) that
+    # reads it -- on the first deploy with s3 too. Recreated from the looked-up
+    # values each time, so the credentials never change; not owned by the
+    # release, so an uninstall leaves it and the data stays readable.
+    helm.sh/hook: pre-install,pre-upgrade
+    helm.sh/hook-weight: "-10"
+    helm.sh/hook-delete-policy: before-hook-creation
+type: Opaque
+stringData:
+  accessKey: {{ $accessKey | quote }}
+  secretKey: {{ $secretKey | quote }}
+  s3.json: |
+    {"identities": [{"name": "aevom", "credentials": [{"accessKey": {{ $accessKey | quote }}, "secretKey": {{ $secretKey | quote }}}], "actions": ["Admin", "Read", "Write", "List", "Tagging"]}]}
+---
+{{- end }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: s3-data
+  labels:
+    {{- include "aevom.labels" (dict "root" $ "name" "s3") | nindent 4 }}
+  annotations:
+    # Session data is cleared on every deploy, but deleting the claim with the
+    # release would also drop objects of sessions still being cleaned up.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    - ReadWriteOnce
+{{- with (.Values.s3.persistence.storageClass | default .Values.persistence.storageClass) }}
+  storageClassName: {{ . }}
+{{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.s3.persistence.size }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: s3
+  labels:
+    {{- include "aevom.labels" (dict "root" $ "name" "s3") | nindent 4 }}
+spec:
+  replicas: 1
+  # One server owns the volume (ReadWriteOnce).
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: s3
+  template:
+    metadata:
+      labels:
+        app: s3
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: s3
+          image: {{ .Values.s3.image }}
+          imagePullPolicy: IfNotPresent
+          args: ["server", "-dir=/data", "-s3", "-s3.port=8333", "-s3.config=/etc/seaweedfs/s3.json"]
+          ports:
+            - containerPort: 8333
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: 8333
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8333
+            initialDelaySeconds: 30
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.s3.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: config
+              mountPath: /etc/seaweedfs
+              readOnly: true
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: s3-data
+        - name: config
+          secret:
+            secretName: {{ include "aevom.s3SecretName" . }}
+            items:
+              - key: s3.json
+                path: s3.json
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: s3
+  labels:
+    {{- include "aevom.labels" (dict "root" $ "name" "s3") | nindent 4 }}
+spec:
+  selector:
+    app: s3
+  ports:
+    - port: 8333
+      targetPort: 8333
+{{- end }}
+{{- end }}

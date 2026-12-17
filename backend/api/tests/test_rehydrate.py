@@ -49,6 +49,14 @@ def _call(call_id, name="vina_dock", args=None):
 
 
 class TestPlainMessages:
+    def test_a_user_message_carries_its_turn_number_for_compaction(self):
+        out = rehydrate_messages([
+            {"role": "user", "content": "dock aspirin", "turn_seq": 7},
+            {"role": "user", "content": "legacy, no number"},
+        ])
+        assert out[0].additional_kwargs == {"turn_seq": 7}
+        assert out[1].additional_kwargs == {}
+
     def test_roles_map_to_their_message_types(self):
         out = rehydrate_messages([
             {"role": "system", "content": "You are Aevom."},

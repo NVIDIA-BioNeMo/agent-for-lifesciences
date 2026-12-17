@@ -247,3 +247,62 @@ async def predict(request: PredictRequest) -> PredictResponse:
         property_info=[describe(name) for name in present],
         unknown_properties=unknown,
     )
+
+
+class SarTrainRequest(BaseModel):
+    dataset: list[dict] = Field(..., description="Labeled compounds as {'smiles', 'y' or 'activity'}.")
+    task: str = Field(default="regression", description="regression | classification")
+    model_type: str = Field(default="xgboost", description="xgboost | chemprop")
+    n_folds: int = Field(default=5, ge=2, le=10)
+    device: str = Field(default="auto", description="auto | cuda | cpu")
+    seed: int = Field(default=42)
+    n_estimators: int = Field(default=120, ge=10, le=1000)
+    max_depth: int = Field(default=4, ge=2, le=12)
+    epochs: int = Field(default=15, ge=3, le=100)
+    target_name: str = Field(default="activity")
+
+
+class SarPredictRequest(BaseModel):
+    model_bundle_base64: str
+    candidates: list[dict] = Field(..., description="Candidates as {'id', 'smiles'}.")
+    ood_threshold: float = Field(default=0.35, ge=0.0, le=1.0)
+
+
+@app.get("/sar/info")
+async def sar_info():
+    """Report SAR compute device capabilities (GPU/CPU) and supported model families."""
+    from .sar import detect_compute_device
+
+    return {
+        "service": "admet",
+        "models": ["xgboost", "chemprop"],
+        **detect_compute_device("auto"),
+    }
+
+
+@app.post("/sar/train")
+def sar_train(request: SarTrainRequest):
+    """Train a Murcko scaffold-CV SAR model (XGBoost or Chemprop v2 MPNN) with epistemic uncertainty."""
+    from .sar import train_sar_model
+
+    try:
+        return train_sar_model(**request.model_dump())
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
+    except Exception as exc:
+        logger.exception("SAR training failed")
+        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+@app.post("/sar/predict")
+def sar_predict(request: SarPredictRequest):
+    """Score candidate molecules with a trained SAR model bundle, returning epistemic std & OOD flags."""
+    from .sar import predict_sar_model
+
+    try:
+        return predict_sar_model(**request.model_dump())
+    except ValueError as exc:
+        return {"success": False, "error": str(exc)}
+    except Exception as exc:
+        logger.exception("SAR prediction failed")
+        return {"success": False, "error": f"{type(exc).__name__}: {exc}"}

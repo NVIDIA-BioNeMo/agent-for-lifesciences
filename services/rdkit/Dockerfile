@@ -118,6 +118,7 @@ RUN wget --quiet https://github.com/rdkit/rdkit/archive/${RDKit_release}.tar.gz 
       -DRDK_INSTALL_INTREE=OFF \
       -DRDK_BUILD_INCHI_SUPPORT=ON \
       -DRDK_BUILD_CAIRO_SUPPORT=ON \
+      -DRDK_BUILD_XYZ2MOL_SUPPORT=ON \
       -DRDK_BUILD_CPP_TESTS=OFF \
       -DPYTHON_EXECUTABLE=$(which python3) \
       -DPython_EXECUTABLE=$(which python3) \
@@ -135,6 +136,28 @@ RUN mkdir -p /opt/runtime-libs \
       fi; \
     done \
  && sort -u /tmp/deps.txt > /opt/deps-manifest.txt
+
+# PyPharao, built to a wheel here so the runtime stage does not need git.
+#
+# It has no PyPI release, so the only way to install it is from the repository,
+# and the runtime image deliberately carries neither git nor a downloader. This
+# stage has both, and PyPharao is pure Python, so a wheel built here installs
+# there from a local file. Pinned to a commit because there is no version to
+# pin to.
+#
+# Last in the build stage on purpose: a new pin must not invalidate the RDKit
+# compile above it.
+ARG PYPHARAO=eb0a2a2417a380d676b9b4d7f0f88fc254c39807
+RUN mkdir -p /opt/wheels \
+ && if [ -n "${PYPHARAO}" ]; then \
+      git clone --quiet https://github.com/silicos-it/PyPharao.git /tmp/pypharao \
+      && git -C /tmp/pypharao checkout --quiet "${PYPHARAO}" \
+      && pip wheel --no-cache-dir --no-deps -w /opt/wheels /tmp/pypharao \
+      && rm -rf /tmp/pypharao \
+      && ls -1 /opt/wheels ; \
+    else \
+      echo "PyPharao pin is empty; no wheel built" ; \
+    fi
 
 # =============================================================================
 # Stage 2: Runtime Stage
@@ -174,7 +197,7 @@ RUN ARCH_PKGS="" \
       libevent-pthreads-2.1-7 \
       libgfortran5 \
  && rm -rf /var/lib/apt/lists/* \
- && pip install --no-cache-dir numpy pillow
+ && pip install --no-cache-dir numpy "pillow>=13.0.0"
 
 # Copy Boost shared libraries
 COPY --from=build /usr/local/boost/lib/ /usr/local/boost/lib/
@@ -241,6 +264,28 @@ RUN pip install --no-cache-dir -r requirements.txt
 # image that only needs safe.encode/safe.decode. The converter path's real
 # dependencies are in requirements.txt above, and vendor/safe_init_lite.py
 # replaces the __init__ with a lazy one. Pinned: the shim tracks this version.
+# PyPharao: the second pharmacophore screening engine, Gaussian volume overlap.
+#
+# Installed from the wheel the build stage made, with --no-deps because its
+# RDKit requirement is satisfied by the source build and pip would otherwise
+# fetch the wheel on top -- which the dist-info stub above exists to prevent.
+#
+# Optional on purpose. `app/pharmacophore_screen.py` reports the engines it can
+# actually import, so an image built with `--build-arg PYPHARAO=` keeps working
+# on the RDKit engine rather than failing.
+#
+# LGPL-3.0-or-later, used as an unmodified library imported at runtime and
+# replaceable by the user, which is what the NOTICE entry records.
+COPY --from=build /opt/wheels/ /tmp/wheels/
+RUN if ls /tmp/wheels/*.whl >/dev/null 2>&1; then \
+      pip install --no-cache-dir --no-deps /tmp/wheels/*.whl \
+      && pip install --no-cache-dir tqdm \
+      && python3 -c "import pypharao; print('PyPharao import: OK')" ; \
+    else \
+      echo "PyPharao not installed; the rdkit screening engine is the only one" ; \
+    fi \
+ && rm -rf /tmp/wheels
+
 COPY vendor/safe_init_lite.py /tmp/safe_init_lite.py
 RUN pip install --no-cache-dir --no-deps safe-mol==0.1.14 \
  && SAFE_DIR="$(python3 -c 'import os, site; print(os.path.join(site.getsitepackages()[0], "safe"))')" \

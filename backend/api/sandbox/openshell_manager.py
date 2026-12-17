@@ -56,7 +56,7 @@ import ssl
 import sys
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Optional
 from urllib.parse import urlparse
@@ -138,8 +138,8 @@ class OpenShellSettings:
     image: str = "aevom-pyexec-sandbox:latest"
     cpu_limit: str = "1"
     memory_limit: str = "2Gi"
-    pyexec_workers: int = 2
-    spare_pool: int = 2
+    pyexec_workers: int = 1
+    spare_pool: int = 4
     max_active: int = 20
     idle_ttl_s: int = 1800
     ready_timeout_s: float = 60.0
@@ -204,20 +204,53 @@ class SandboxEndpoint:
 
 def _get_tracer():
     # api.telemetry.get_tracer() initialises Phoenix on first use; only borrow
-    # a tracer the application has already set up.
+    # a tracer the application has already set up. Route in-turn claims under
+    # the active tool span (chat project) and background pool warmups to the
+    # dedicated ops project.
     telemetry = sys.modules.get("api.telemetry")
-    return getattr(telemetry, "_tracer", None) if telemetry else None
+    if telemetry is None or not getattr(telemetry, "_initialized", False):
+        return None
+    if telemetry.has_active_otel_span():
+        return telemetry.active_tracer()
+    return getattr(telemetry, "_ops_tracer", None)
 
 
+@contextmanager
 def _span(name: str):
     tracer = _get_tracer()
-    return tracer.start_as_current_span(name) if tracer is not None else nullcontext()
+    if tracer is None:
+        yield None
+        return
+    from opentelemetry.trace import Status, StatusCode
+
+    with tracer.start_as_current_span(name) as span:
+        try:
+            yield span
+        except Exception as exc:
+            span.set_status(Status(StatusCode.ERROR, str(exc)[:500]))
+            raise
+        else:
+            current_status = getattr(span, "status", None)
+            if getattr(current_status, "status_code", None) != StatusCode.ERROR:
+                span.set_status(Status(StatusCode.OK))
 
 
 def _set(span, key: str, value: Any) -> None:
     if span is not None:
         try:
             span.set_attribute(key, value)
+        except Exception:
+            pass
+
+
+def _set_error(span, exc: Exception) -> None:
+    if span is not None:
+        try:
+            from opentelemetry.trace import Status, StatusCode
+
+            msg = str(exc)[:200]
+            span.set_attribute("error", msg)
+            span.set_status(Status(StatusCode.ERROR, msg))
         except Exception:
             pass
 
@@ -379,21 +412,33 @@ class OpenShellSandboxManager:
 
     # -- claim and lookup -------------------------------------------------
 
+    async def _existing_live_sandbox(self, session_id: str) -> Optional[str]:
+        """Return the session's sandbox name if its record still exists and hasn't failed."""
+        redis = await self._r()
+        existing = await redis.get(session_key(session_id))
+        if not existing:
+            return None
+        record = await self._get_record(existing)
+        if record is None or record.get("state") == "failed":
+            await redis.delete(session_key(session_id))
+            return None
+        return existing
+
     async def claim(self, session_id: str) -> Optional[str]:
         """Bind a sandbox to the session, starting one if no spare is ready.
 
-        Idempotent and cheap when the session already has a sandbox; safe to
-        fire-and-forget from session creation. Returns the sandbox name, or
-        ``None`` when the pool is at capacity.
+        Idempotent and cheap when the session already has a live sandbox; safe to
+        fire-and-forget from session creation or incoming chat turns. Returns the
+        sandbox name, or ``None`` when the pool is at capacity.
         """
         redis = await self._r()
-        existing = await redis.get(session_key(session_id))
+        existing = await self._existing_live_sandbox(session_id)
         if existing:
             return existing
         if not await redis.set(claim_lock_key(session_id), "1", nx=True, ex=30):
             return None
         try:
-            existing = await redis.get(session_key(session_id))
+            existing = await self._existing_live_sandbox(session_id)
             if existing:
                 return existing
             name = await self._take_spare(session_id)
@@ -415,6 +460,11 @@ class OpenShellSandboxManager:
             record = await self._get_record(name)
             if not record or record.get("state") != "ready" or record.get("session_id"):
                 continue
+            if record.get("image") != self.settings.image:
+                # A spare started before a deploy changed the image: running the old
+                # sandbox code for a new session is the one thing a spare must not do.
+                await self._retire(name, f"its image {record.get('image')!r} is not {self.settings.image!r}")
+                continue
             record["session_id"] = session_id
             record["cold"] = False
             await self._put_record(name, record, ttl)
@@ -425,7 +475,8 @@ class OpenShellSandboxManager:
 
     async def _start_for_session(self, session_id: str) -> Optional[str]:
         name = self._new_name()
-        if not await self._reserve(name, {"state": "starting", "session_id": session_id, "cold": True}):
+        if not await self._reserve(name, {"state": "starting", "session_id": session_id, "cold": True,
+                                          "image": self.settings.image}):
             logger.warning(
                 "openshell: pool at capacity (%d sandboxes); session %s has no sandbox",
                 self.settings.max_active,
@@ -526,11 +577,17 @@ class OpenShellSandboxManager:
         )
         return spec
 
-    def _create_and_wait(self, name: str) -> str:
-        """Create the sandbox, wait for the Ready phase, and return its service URL."""
+    def _create_and_wait_timed(self, name: str) -> tuple[str, float, float]:
+        """Create the sandbox, wait for Ready, and return ``(service_url, create_ms, wait_ready_ms)``."""
+        if type(self)._create_and_wait is not OpenShellSandboxManager._create_and_wait:
+            t0 = time.monotonic()
+            url = self._create_and_wait(name)
+            return url, (time.monotonic() - t0) * 1000.0, 0.0
+
         from openshell import ServiceExposure
 
         client = self._sdk()
+        t0 = time.monotonic()
         created = client.create(
             workspace=self.settings.workspace,
             name=name,
@@ -538,33 +595,50 @@ class OpenShellSandboxManager:
             labels={POOL_LABEL_KEY: POOL_LABEL_VALUE},
             service_exposures=[ServiceExposure(target_port=SANDBOX_PORT)],
         )
+        t1 = time.monotonic()
         # Only the create response carries service URLs; "" is the unnamed service.
         service_url = dict(created.service_urls).get("", "")
         client.wait_ready(name, workspace=self.settings.workspace, timeout_seconds=self.settings.ready_timeout_s)
-        return service_url
+        t2 = time.monotonic()
+        return service_url, (t1 - t0) * 1000.0, (t2 - t1) * 1000.0
+
+    def _create_and_wait(self, name: str) -> str:
+        """Create the sandbox, wait for the Ready phase, and return its service URL."""
+        url, _, _ = self._create_and_wait_timed(name)
+        return url
 
     async def _provision(self, name: str) -> None:
         """Create a sandbox and mark it ready once pyexec answers /health."""
         started = time.monotonic()
+        initial_record = await self._get_record(name) or {"state": "starting", "session_id": None}
+        purpose = "session_cold_start" if initial_record.get("session_id") else "spare_provision"
         with _span("openshell.sandbox.wait_ready") as span:
             _set(span, "sandbox.name", name)
+            _set(span, "sandbox.purpose", purpose)
             try:
-                service_url = await asyncio.to_thread(self._create_and_wait, name)
+                service_url, create_ms, wait_ready_ms = await asyncio.to_thread(
+                    self._create_and_wait_timed, name
+                )
+                _set(span, "sandbox.create_ms", round(create_ms, 1))
+                _set(span, "sandbox.wait_ready_ms", round(wait_ready_ms, 1))
                 if not service_url:
                     raise SandboxUnavailableError("gateway returned no service URL")
                 record = await self._get_record(name) or {"state": "starting", "session_id": None}
                 record["service_url"] = service_url
                 record["host_header"] = urlparse(service_url).netloc
                 endpoint = self._endpoint(name, record, cold=False, wait_ms=0.0)
+                health_started = time.monotonic()
                 while not await self._health_probe(endpoint.base_url, endpoint.headers, endpoint.httpx_kwargs):
                     if time.monotonic() - started > self.settings.ready_timeout_s:
                         raise SandboxUnavailableError("pyexec did not answer /health in time")
                     await asyncio.sleep(0.25)
+                health_ms = (time.monotonic() - health_started) * 1000.0
+                _set(span, "sandbox.health_ms", round(health_ms, 1))
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 logger.error("openshell: sandbox %s failed to start: %s", name, exc)
-                _set(span, "error", str(exc)[:200])
+                _set_error(span, exc)
                 record = await self._get_record(name) or {}
                 record.update(state="failed", error=str(exc)[:200])
                 await self._put_record(name, record, self._starting_ttl())
@@ -585,7 +659,44 @@ class OpenShellSandboxManager:
                 await self._put_record(name, record, None)
                 await self._extend(name, None)
                 await (await self._r()).lpush(SPARES_KEY, name)
-            logger.info("openshell: sandbox %s ready in %.0f ms", name, elapsed_ms)
+            logger.info(
+                "openshell: sandbox %s (%s) ready in %.0f ms (create=%.0f ms, wait_ready=%.0f ms, health=%.0f ms)",
+                name,
+                purpose,
+                elapsed_ms,
+                create_ms,
+                wait_ready_ms,
+                health_ms,
+            )
+
+    async def _retire(self, name: str, why: str) -> None:
+        """Delete an unclaimed sandbox and forget it."""
+        logger.info("openshell: retiring sandbox %s: %s", name, why)
+        redis = await self._r()
+        await redis.lrem(SPARES_KEY, 0, name)
+        await redis.delete(sandbox_key(name))
+        await self._release(name)
+        await self._delete_sandbox(name)
+
+    async def evict_session_sandbox(
+        self,
+        session_id: str,
+        sandbox_name: str,
+        reason: str = "stale_or_failed",
+    ) -> None:
+        """Evict a session's dead/stale sandbox (e.g. HTTP 412) so the next claim gets a fresh one."""
+        redis = await self._r()
+        current = await redis.get(session_key(session_id))
+        if current == sandbox_name:
+            await redis.delete(session_key(session_id))
+        logger.warning(
+            "openshell: evicting session %s sandbox %s (%s)",
+            session_id,
+            sandbox_name,
+            reason,
+        )
+        await self._retire(sandbox_name, reason)
+        self._spawn(self.refill())
 
     async def _delete_sandbox(self, name: str) -> None:
         try:
@@ -614,11 +725,17 @@ class OpenShellSandboxManager:
             return 0
         try:
             records = await self._records()
+            for name, record in records.items():
+                if (record.get("state") == "ready" and not record.get("session_id")
+                        and record.get("image") != self.settings.image):
+                    await self._retire(name, f"its image {record.get('image')!r} is not {self.settings.image!r}")
+            records = await self._records()
             unclaimed = sum(1 for r in records.values() if r.get("state") != "failed" and not r.get("session_id"))
             started = 0
             for _ in range(max(0, self.settings.spare_pool - unclaimed)):
                 name = self._new_name()
-                if not await self._reserve(name, {"state": "starting", "session_id": None}):
+                if not await self._reserve(name, {"state": "starting", "session_id": None,
+                                                  "image": self.settings.image}):
                     break
                 self._spawn(self._provision(name))
                 started += 1

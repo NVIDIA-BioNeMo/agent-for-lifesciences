@@ -743,4 +743,4 @@ class TestPromptBlock:
             }
         )
 
-        assert "[TOOL BUDGET:" in messages[0].content
+        assert "[TOOL BUDGET:" in messages[-1].content

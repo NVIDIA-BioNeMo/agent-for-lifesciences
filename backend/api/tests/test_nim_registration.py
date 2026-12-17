@@ -35,7 +35,8 @@ from api.nim.client import NIMClient, NIMConnectionError, NIMInfo
 from api.nim.overrides import clear_session, get_endpoint_override
 from api.nim.session_store import NIMServerConfig, NIMSessionStore
 
-# Exactly what localhost:8000 returned, trimmed to the fields that are read.
+# Captured from the original local NIM in October 2026, trimmed to fields read.
+# These legacy fixtures do not describe the current public API.
 LIVE_MODELS = {
     "object": "list",
     "data": [
@@ -127,6 +128,18 @@ def fake_http(monkeypatch):
 
 @pytest.mark.asyncio
 class TestDiscoveryProbe:
+    async def test_msa_uses_standard_discovery_and_adapter(self, fake_http):
+        path = "/biology/colabfold/msa-search/predict"
+        fake_http({
+            "/v1/models": {"data": [{"id": "colabfold/msa-search"}]},
+            "/v1/health/ready": {"status": "ready"},
+            "/openapi.json": {"paths": {path: {"post": {}}}},
+        })
+        info = await NIMClient("http://msa-search:8000", strict_health=True).probe()
+        assert info.model_id == "colabfold/msa-search" and info.ready
+        endpoint = NIMEndpoint(server_id="msa", name="MSA", url="http://msa-search:8000", api_key=None, info=info)
+        assert get_adapter(info.model_id).builtin_endpoints(endpoint)["msa_search"].endswith(path)
+
     async def test_reads_the_model_id_the_adapters_key_on(self, fake_http):
         fake_http(LIVE_ROUTES)
         info = await NIMClient("http://localhost:8000").probe()
@@ -138,8 +151,8 @@ class TestDiscoveryProbe:
         assert (await NIMClient("http://x").probe()).ready is True
 
     async def test_tasks_are_read_from_the_nim_not_hardcoded(self, fake_http):
-        # The published docs claim a task named "generation"; the live enum
-        # has no such entry. Reading the endpoint is the only safe source.
+        # The original deployment advertised "unconditional", while current
+        # NIMs advertise "generation". Discovery must preserve the reported tasks.
         fake_http(LIVE_ROUTES)
         info = await NIMClient("http://x").probe()
         assert "unconditional" in info.tasks
@@ -256,6 +269,18 @@ class TestAdapterContributions:
         endpoint.info.tasks = ["unconditional", "motif_scaffolding"]
         tools = get_adapter("BakerLab/rfd4-proteina").build_tools(endpoint)
         assert len(tools) == 2
+
+    @pytest.mark.parametrize("tasks, expected", [
+        ([], "generation"),
+        (["unconditional"], "unconditional"),
+        (["generation"], "generation"),
+        (["unconditional", "generation"], "generation"),
+        (["motif_scaffolding"], "generation"),
+    ])
+    def test_binder_task_follows_the_deployment(self, endpoint, tasks, expected):
+        endpoint.info.tasks = tasks
+        tool = get_adapter("BakerLab/rfd4-proteina").build_tools(endpoint)[0]
+        assert tool._binder_task == expected
 
     def test_the_tool_is_bound_to_the_registered_endpoint(self, endpoint):
         tool = get_adapter("BakerLab/rfd4-proteina").build_tools(endpoint)[0]
@@ -469,3 +494,14 @@ class TestEndpointOverrides:
         self._boltz(store, confirmed=True)
         await store.get_servers("s1")
         assert get_endpoint_override("s2", "boltz2") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("body, expected", [
+    (True, True), (False, False), ({"status": "ready"}, True),
+    ({"status": "starting"}, False), ({"status": "not_ready"}, False),
+    ({"message": "ok"}, False), ("ready", False),
+])
+async def test_strict_local_readiness_requires_an_explicit_ready_body(fake_http, body, expected):
+    fake_http({**LIVE_ROUTES, "/v1/health/ready": body})
+    assert (await NIMClient("http://x", strict_health=True).probe()).ready is expected

@@ -247,6 +247,11 @@ async def register_selection(
     return selection
 
 
+async def restore_selections(redis_client, session_id: str, selections: list[SelectionInfo]) -> None:
+    """Replace a session's registry with ``selections`` (oldest first), as a loaded state file does."""
+    await _save_selections_to_redis(redis_client, session_id, selections[-MAX_SELECTIONS:])
+
+
 async def get_available_selections(redis_client, session_id: str = "default") -> list[SelectionInfo]:
     """Get all available selections (newest first).
     

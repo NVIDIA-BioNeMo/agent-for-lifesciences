@@ -15,18 +15,18 @@ flowchart TB
         Preloader["TrainingDataPreloader\nPreload molecules into storage\nbefore rollout begins"]
 
         subgraph resource_server ["NeMo-Gym Resource Server (training/nemo_gym_wrapper/app.py)"]
-            SeedSession["POST /seed_session\nPreload winner/loser SDFs\ninto InMemoryStorage\nInitialize fakeredis"]
+            SeedSession["POST /seed_session\nPreload winner/loser SDFs\ninto per-episode InMemoryStorage\nInitialize fakeredis"]
             ToolExec["POST /{tool_name}\nDelegates to ToolRegistry.execute()\nSame tools as production"]
             Verify["POST /verify\nExtract trajectory\nCompute tiered rewards\nReturn reward float"]
-            SandboxEndpoints["Sandbox callback endpoints\n/api/sandbox/data, /store,\n/visualize, /health"]
+            SandboxEndpoints["Mounted api.sandbox.routes\n/api/sandbox/data, /store, /selection,\n/probe-grid, /constrained-pose, /crystal-ligand"]
         end
 
-        subgraph rewards ["Reward Computation"]
-            TieredReward["TieredRewardComputer"]
-            Tier1["Tier 1: Tool Usage\ndock_attempt: 0.05\npython_exec_success: 0.05\nrdkit_usage: 0.03\nmetric_computed: 0.05\nmax: 0.50"]
-            Tier2["Tier 2: Differentiation\ncorrect_differentiation: 0.30\ncorrect_sabotage_type: 0.20\npartial_diagnosis: 0.10"]
-            Tier3["Tier 3: Molecule Fix\nmolecule_modified: 0.50\nredock_success: 0.50\naffinity_recovered: 1.00"]
-            Judge["LLMJudge\nLogical consistency (0-3)\nData-driven reasoning (0-3)\nScientific accuracy (0-3)\nWeight: 0.30"]
+        subgraph rewards ["Reward Computation (api.training.rewards)"]
+            EpisodeRewards["compute_episode_rewards()"]
+            Tier1["Tier 1: Per-Tool Schedule\nvina_dock / molecule_info: 0.04/call (cap 0.08)\nstructure_query: 0.08/call (cap 0.32)\npython_execute: 0.12/call (cap 0.48)\nvisualize_pdb: 0.02/call (cap 0.04)"]
+            Tier2["Tier 2: Differentiation\ncorrect_sabotage_id: 0.50\npartial_sabotage_id: 0.30"]
+            Tier3["Tier 3: Molecule Fix\nhypothesis_with_metric: 0.20\nnon_trivial_edit: 0.50\nedit_redock_success: 0.50\naffinity_recovered: 1.00"]
+            Judge["LLMJudge\n6-category Aevom rubric (/16)\nor Prometheus-2 ABS ([RESULT] 1-5)\nWeight: 0.30"]
         end
 
         ConvController["ConversationController\nAdvanced mode: detect hypothesis\nInject 'prove it by editing'\nTrack modification + redocking"]
@@ -69,11 +69,11 @@ flowchart TB
     ToolExec --> SharedRegistry
     SharedRegistry --> Orchestrator
 
-    Verify --> TieredReward
-    TieredReward --> Tier1
-    TieredReward --> Tier2
-    TieredReward --> Tier3
-    TieredReward --> Judge
+    Verify --> EpisodeRewards
+    EpisodeRewards --> Tier1
+    EpisodeRewards --> Tier2
+    EpisodeRewards --> Tier3
+    Verify --> Judge
     Verify --> ToolDetector
     Verify --> ConvController
 
@@ -85,15 +85,15 @@ flowchart TB
 ```mermaid
 sequenceDiagram
     participant GRPO as GRPO Trainer
-    participant Agent as SimpleAgent
+    participant Agent as AevomSimpleAgent
     participant vLLM as vLLM Policy
     participant RS as Resource Server
     participant Tools as ToolRegistry
-    participant Reward as TieredRewardComputer
+    participant Reward as compute_episode_rewards
 
-    GRPO->>Agent: /run (prompt with @ref:winner, @ref:loser)
+    GRPO->>Agent: /run (prompt + refreshed live tool schemas)
     Agent->>RS: POST /seed_session (preload SDFs, PDB)
-    RS->>RS: Store winner/loser in InMemoryStorage
+    RS->>RS: Store winner/loser in per-episode InMemoryStorage
     RS-->>Agent: {session_id, available_tools}
 
     loop Tool-calling turns (max iterations)
@@ -109,12 +109,12 @@ sequenceDiagram
     vLLM-->>Agent: {content: diagnosis text}
 
     Agent->>RS: POST /verify (full trajectory)
-    RS->>Reward: compute_reward(trajectory, ground_truth)
-    Reward->>Reward: Tier1: check docking, python_exec, RDKit
-    Reward->>Reward: Tier2: check differentiation, sabotage type
-    Reward->>Reward: Tier3: check molecule fix (if advanced mode)
-    Reward->>Reward: Judge: evaluate reasoning quality
-    Reward-->>RS: total_reward (0.0 - ~3.0)
+    RS->>Reward: compute_episode_rewards(tool_calls, ground_truth, response)
+    Reward->>Reward: Tier1: per-tool schedule (TOOL_REWARD_SCHEDULE)
+    Reward->>Reward: Tier2: check sabotage differentiation (REWARD_CATALOG)
+    Reward->>Reward: Tier3: check hypothesis + non-trivial edit + redock recovery
+    RS->>RS: LLMJudge.evaluate(trajectory, response, full ground_truth)
+    Reward-->>RS: total_reward (0.0 - ~4.0)
     RS-->>Agent: {reward: float}
     Agent-->>GRPO: {reward, trajectory}
 ```
@@ -135,9 +135,9 @@ sequenceDiagram
 
 ## Source References
 
-- `training/nemo_gym_wrapper/app.py` -- resource server (extends `SimpleResourcesServer`), seed_session, tool execution, verify, sandbox endpoints, fakeredis patching
-- `backend/api/training/rewards.py` -- `TieredRewardComputer`, `REWARD_CATALOG`, `DEFAULT_REWARD_CONFIG`, tier1/2/3 computation
-- `backend/api/training/judge.py` -- `LLMJudge`, scoring rubric (logical consistency, data-driven, scientific accuracy), YAML-configurable prompts
+- `training/nemo_gym_wrapper/app.py` -- resource server (extends `SimpleResourcesServer`), seed_session, tool execution via `ToolRegistry`, verify, mounted `api.sandbox.routes`, fakeredis patching
+- `backend/api/training/rewards.py` -- `compute_episode_rewards`, `extract_final_response_text`, `TOOL_REWARD_SCHEDULE`, `REWARD_CATALOG`, `DEFAULT_REWARD_CONFIG`, tier1/2/3 computation
+- `backend/api/training/judge.py` -- `LLMJudge`, 6-category Aevom rubric + native Prometheus-2 ABS rubric, YAML-configurable prompts, `parse_ok` telemetry
 - `backend/api/training/conversation_controller.py` -- `ConversationController`, hypothesis detection patterns, injection prompt, advanced mode tracking
 - `backend/api/training/tool_detector.py` -- `TrajectoryAnalyzer`, docking score extraction, tool call pattern detection
 - `backend/api/training/dataset_adapter.py` -- `MoleculePair`, CDD-to-JSONL conversion, `generate_reference_id` reuse

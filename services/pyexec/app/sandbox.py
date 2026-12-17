@@ -23,6 +23,10 @@ molecular data (PDB, SDF, selections) via the `aevom` client.
 """
 
 import ast
+import inspect as _inspect
+import operator as _operator
+import pydoc
+import re
 import sys
 import io
 import signal
@@ -39,7 +43,80 @@ from RestrictedPython.Guards import (
     guarded_unpack_sequence,
 )
 from RestrictedPython.Eval import default_guarded_getitem
-from RestrictedPython.transformer import RestrictingNodeTransformer
+from RestrictedPython.transformer import RestrictingNodeTransformer, copy_locations
+
+# Dunder attributes sandbox code may read, so it can learn an unfamiliar API the
+# usual way (f.__doc__, type(x).__name__, fn.__annotations__). RestrictedPython
+# rejects every attribute starting with "_" at compile time; these are read-only
+# documentation, not the escape chain (__class__, __mro__, __subclasses__,
+# __globals__, __dict__, ...), which stays blocked here and in _guarded_getattr.
+READABLE_DUNDERS = frozenset({
+    "__doc__", "__name__", "__qualname__", "__module__", "__annotations__",
+    "__signature__", "__version__", "__all__", "__file__",
+})
+
+# Marks an optional argument that was not passed (getattr's default, help's object).
+_MISSING = object()
+
+# What to use instead of a dunder that stays blocked.
+_DUNDER_ALTERNATIVES = {
+    "__class__": "use type(x)",
+    "__dict__": "use dir(x) to list names and help(x) to read about them",
+    "__mro__": "use help(type(x)) to see the class and its bases",
+    "__bases__": "use help(type(x)) to see the class and its bases",
+    "__subclasses__": "use help(x) to read about a class",
+    "__globals__": "use help(fn) to read about a function",
+    "__code__": "use help(fn) or inspect.signature(fn)",
+    "__init__": "use help(cls) or inspect.signature(cls) for its arguments",
+}
+
+
+# Mapping from AST augmented-assignment operator types to token strings.
+_AST_AUGASSIGN_OPS: dict[type, str] = {
+    ast.Add: "+=",
+    ast.Sub: "-=",
+    ast.Mult: "*=",
+    ast.MatMult: "@=",
+    ast.Div: "/=",
+    ast.FloorDiv: "//=",
+    ast.Mod: "%=",
+    ast.Pow: "**=",
+    ast.LShift: "<<=",
+    ast.RShift: ">>=",
+    ast.BitOr: "|=",
+    ast.BitXor: "^=",
+    ast.BitAnd: "&=",
+}
+
+_RUNTIME_INPLACE_OPS = {
+    "+=": _operator.iadd,
+    "-=": _operator.isub,
+    "*=": _operator.imul,
+    "@=": _operator.imatmul,
+    "/=": _operator.itruediv,
+    "//=": _operator.ifloordiv,
+    "%=": _operator.imod,
+    "**=": _operator.ipow,
+    "<<=": _operator.ilshift,
+    ">>=": _operator.irshift,
+    "|=": _operator.ior,
+    "^=": _operator.ixor,
+    "&=": _operator.iand,
+}
+
+
+def _augassign_sub(container: Any, key: Any, op_str: str, rhs: Any) -> Any:
+    """Guarded runtime helper for ``container[key] <op>= rhs``.
+
+    ``container`` has already passed ``_write_guard`` before reaching here, so
+    only ``list``, ``dict`` (including ``Counter`` and ``defaultdict``),
+    ``set``, ``np.ndarray``, ``pd.DataFrame``, and ``pd.Series`` can be
+    mutated.
+    """
+    current = default_guarded_getitem(container, key)
+    updated = _RUNTIME_INPLACE_OPS[op_str](current, rhs)
+    container[key] = updated
+    return container
 
 
 class ScientificComputingTransformer(RestrictingNodeTransformer):
@@ -49,67 +126,101 @@ class ScientificComputingTransformer(RestrictingNodeTransformer):
     for scientific computing code while maintaining security-critical guards.
     
     Relaxed restrictions:
-    - Augmented assignments (+=, -=, *=, etc.) on simple names
+    - Augmented assignments (+=, -=, *=, etc.) on simple names and guarded subscripts
     - `nonlocal` statements (useful for closures)
     - Function calls with *args/**kwargs (common in scientific APIs)
+    - Reading the documentation dunders in READABLE_DUNDERS (obj.__doc__, ...)
     
     Maintained restrictions:
-    - Attribute access guarding (_getattr_, _write_)
-    - Subscript access guarding (_getitem_)
+    - Attribute access guarding (_getattr_, _write_) and attribute aug-assign ban
+    - Subscript access guarding (_getitem_, _write_)
     - Iteration guarding (_getiter_)
-    - Protected name access (names starting with _)
+    - Protected name access (names starting with _, apart from the readable dunders)
     - exec/eval prohibition
     - Import restrictions (handled separately by _guarded_import)
     """
-    
+
+    def _slice_to_expr(self, slice_node: ast.AST) -> ast.expr:
+        """Convert an ``ast.Subscript.slice`` (including ``ast.Slice`` or tuple of slices) into a value expression."""
+        if isinstance(slice_node, ast.Slice):
+            lower = (
+                self.visit(slice_node.lower)
+                if slice_node.lower is not None
+                else ast.Constant(value=None)
+            )
+            upper = (
+                self.visit(slice_node.upper)
+                if slice_node.upper is not None
+                else ast.Constant(value=None)
+            )
+            step = (
+                self.visit(slice_node.step)
+                if slice_node.step is not None
+                else ast.Constant(value=None)
+            )
+            call = ast.Call(
+                func=ast.Name(id="slice", ctx=ast.Load()),
+                args=[lower, upper, step],
+                keywords=[],
+            )
+            copy_locations(call, slice_node)
+            return call
+        if isinstance(slice_node, ast.Tuple):
+            tup = ast.Tuple(
+                elts=[self._slice_to_expr(elt) for elt in slice_node.elts],
+                ctx=ast.Load(),
+            )
+            copy_locations(tup, slice_node)
+            return tup
+        return self.visit(slice_node)
+
     def visit_AugAssign(self, node):
-        """Allow augmented assignments without transformation.
-        
-        The default RestrictedPython behavior transforms:
-            x += 1  ->  x = _inplacevar_('+=', x, 1)
-        
-        This requires providing an _inplacevar_ guard function.
-        
-        For scientific computing, augmented assignments are extremely common
-        and safe for simple variable names. We allow them to pass through
-        unchanged, which means:
-            x += 1  stays as  x += 1
-        
-        Note: RestrictedPython's original implementation also forbids:
-        - obj.attr += 1 (augmented assignment of attributes)
-        - list[0] += 1 (augmented assignment of subscripts)
-        
-        We inherit this safety by only allowing Name targets through.
-        For Attribute and Subscript targets, we still forbid them.
+        """Allow augmented assignments on simple names and guarded subscripts.
+
+        - ``obj.attr += 1`` remains forbidden (attribute mutation security guard).
+        - ``container[key] += rhs`` is rewritten to
+          ``_augassign_sub_(_write_(container), key_expr, '+=', rhs)``, enforcing
+          both ``_write_guard`` and ``default_guarded_getitem``.
+        - ``x += 1`` passes through unchanged for simple ``ast.Name`` targets.
         """
-        import ast
-        node = self.node_contents_visit(node)
-        
         # Forbid augmented assignment of attributes (security concern)
         if isinstance(node.target, ast.Attribute):
-            self.error(
-                node,
-                "Augmented assignment of attributes is not allowed.")
+            self.error(node, "Augmented assignment of attributes is not allowed.")
             return node
-        
-        # Forbid augmented assignment of subscripts (security concern). The
-        # message teaches the fix because this is the single most common thing
-        # models get wrong in the sandbox -- counting into a dict with
-        # ``counts[k] += 1`` -- and a bare rejection just gets retried the same
-        # way. Plain item assignment (``d[k] = v``) is allowed; only the
-        # augmented form on a subscript is not.
+
+        # Rewrite subscript augmented assignment through _write_ + _augassign_sub_
         if isinstance(node.target, ast.Subscript):
-            self.error(
-                node,
-                "Augmented assignment of object items and slices is not allowed "
-                "(e.g. counts[k] += 1, arr[i] += x). Use counts[k] = "
-                "counts.get(k, 0) + 1, or collections.Counter for counting, or "
-                "build the value with a comprehension -- plain d[k] = v is fine.")
-            return node
-        
+            op_str = _AST_AUGASSIGN_OPS.get(type(node.op))
+            if op_str is None:
+                self.error(node, f"Unsupported augmented operator: {type(node.op).__name__}")
+                return node
+            visited_container = self.visit(node.target.value)
+            visited_slice = self._slice_to_expr(node.target.slice)
+            visited_rhs = self.visit(node.value)
+            write_call = ast.Call(
+                func=ast.Name(id="_write_", ctx=ast.Load()),
+                args=[visited_container],
+                keywords=[],
+            )
+            copy_locations(write_call, node.target)
+            aug_call = ast.Call(
+                func=ast.Name(id="_augassign_sub_", ctx=ast.Load()),
+                args=[
+                    write_call,
+                    visited_slice,
+                    ast.Constant(value=op_str),
+                    visited_rhs,
+                ],
+                keywords=[],
+            )
+            expr_stmt = ast.Expr(value=aug_call)
+            copy_locations(aug_call, node)
+            copy_locations(expr_stmt, node)
+            ast.fix_missing_locations(expr_stmt)
+            return expr_stmt
+
         # Allow augmented assignment of simple names (x += 1)
-        # Just return the node unchanged - no _inplacevar_ transformation
-        return node
+        return self.node_contents_visit(node)
     
     def visit_Nonlocal(self, node):
         """Allow `nonlocal` statements.
@@ -150,6 +261,41 @@ class ScientificComputingTransformer(RestrictingNodeTransformer):
         # Visit child nodes but don't wrap in _apply_
         return self.node_contents_visit(node)
 
+    def visit_Attribute(self, node):
+        """Let documentation dunders be read; reject other "_" attributes with a pointer.
+
+        A read of an allowed dunder becomes ``_getattr_(obj, name)`` exactly as
+        RestrictedPython rewrites any other attribute read, so the runtime guard
+        still sees it. Stores and deletes, and every other "_" name, are
+        rejected as before.
+        """
+        import ast
+
+        if node.attr in READABLE_DUNDERS and isinstance(node.ctx, ast.Load):
+            node = self.node_contents_visit(node)
+            new_node = ast.Call(
+                func=ast.Name("_getattr_", ast.Load()),
+                args=[node.value, ast.Constant(node.attr)],
+                keywords=[],
+            )
+            copy_locations(new_node, node)
+            return new_node
+        if node.attr.startswith("_") and node.attr != "_":
+            if node.attr in READABLE_DUNDERS:
+                self.error(node, f'"{node.attr}" can be read but not assigned or deleted.')
+            else:
+                hint = _DUNDER_ALTERNATIVES.get(
+                    node.attr,
+                    "names starting with \"_\" are private; use dir(x) and help(x)",
+                )
+                self.error(
+                    node,
+                    f'"{node.attr}" is not accessible in the sandbox: {hint}. '
+                    f"Readable: {', '.join(sorted(READABLE_DUNDERS))}.",
+                )
+            return node
+        return super().visit_Attribute(node)
+
 
 def _print_factory():
     """Create a print collector that mimics print() behavior.
@@ -171,6 +317,31 @@ class TimeoutError(Exception):
 class SandboxError(Exception):
     """Raised when sandbox security is violated."""
     pass
+
+
+def _rdkit_exception_hint(exc: BaseException) -> str:
+    """Actionable chemistry hint for common RDKit sanitization / valence crashes."""
+    msg = str(exc)
+    exc_name = type(exc).__name__
+    if "RingInfo not initialized" in msg:
+        return (
+            "\nHint: RDKit's RingInfo is cleared after RWMol atom/bond edits or "
+            "MolFromSmiles(..., sanitize=False). Call Chem.SanitizeMol(mol) "
+            "(or aevom.sanitize_mol(mol), or Chem.FastFindRings(mol)) before "
+            "computing descriptors, fingerprints, SMARTS matches, or 3D conformers."
+        )
+    if (
+        exc_name in ("AtomValenceException", "KekulizeException")
+        or "Explicit valence for atom" in msg
+        or "Can't kekulize mol" in msg
+    ):
+        return (
+            "\nHint: The edited molecule has an invalid valence or broken aromatic "
+            "ring system. After RWMol edits, check formal charges/explicit hydrogens "
+            "on heteroatoms (e.g. pyrrole [nH] vs pyridine n) and run "
+            "aevom.sanitize_mol(mol) to inspect which atom failed."
+        )
+    return ""
 
 
 def _timeout_handler(signum, frame):
@@ -207,6 +378,20 @@ BLOCKED_SUBMODULES = {
             "application",
         }
     ),
+    "mdtraj": frozenset(
+        {
+            # Chemical-shift predictors that shell out to ShiftX2, PPM and
+            # SPARTA+ (subprocess, os.system). None is installed, but spawning
+            # processes is what the sandbox forbids. Re-exported at the top
+            # level, so the function names are blocked as well as the module.
+            # This also takes the pure-Python J3 couplings in mdtraj.nmr.
+            "nmr",
+            "chemical_shifts_ppm",
+            "chemical_shifts_shiftx2",
+            "chemical_shifts_spartaplus",
+            "compute_chemical_shifts",
+        }
+    ),
 }
 
 _BLOCKED_MODULE_NAMES = frozenset(
@@ -238,8 +423,24 @@ def _guarded_import(name, globalz=None, localz=None, fromlist=(), level=0):
         "decimal",
         "fractions",
         "io",  # StringIO for BioPython PDB parsing
+        "warnings",
+        "typing",
+        "dataclasses",
+        # Reading back a results table is the commonest thing sandbox code does
+        # after an oracle call, and both of these were absent while the
+        # reference agent this is measured against has them. A run lost calls
+        # to `ImportError: Import of 'csv' is not allowed in sandbox` while
+        # hand-splitting the very CSV an oracle had just handed it.
+        "csv",
         # Scientific computing
         "numpy",
+        # Ranking a few hundred analogues on a weighted sum of eight columns is
+        # what this sandbox is for, and pandas is already in the image. Note
+        # that, as with numpy's own file readers, an attribute like
+        # pandas.read_csv can still name a path or a URL; what stops that
+        # reaching anything is the container's network policy rather than this
+        # list, which only governs what can be imported.
+        "pandas",
         "scipy",
         "scipy.spatial",
         "scipy.spatial.distance",
@@ -284,15 +485,30 @@ def _guarded_import(name, globalz=None, localz=None, fromlist=(), level=0):
         # Clustering, dimensionality reduction and regression over molecular
         # descriptors. See BLOCKED_MODULES for the parts that stay out.
         "sklearn",
+        # MD trajectory analysis over what aevom.load_trajectory() returns:
+        # RDF, RMSD, RMSF, DSSP, H-bonds, with triclinic periodic boxes. See
+        # BLOCKED_SUBMODULES for the external-program wrappers that stay out.
+        # md.load_pdb() also accepts a URL; as with pandas.read_csv, what stops
+        # that reaching anything is the container's network policy.
+        "mdtraj",
+        # Plots, rendered off-screen (MPLBACKEND=Agg) and shown in the chat
+        # with aevom.show_figure(fig).
+        "matplotlib",
+        "matplotlib.pyplot",
         # SAFE fragment notation (safe.encode / safe.decode). Installed with a
         # lazy __init__ in the RDKit base image, so safe.tokenizer and friends
         # raise ImportError rather than dragging in torch.
         "safe",
-        # PubChem API access (for molecule search)
-        "pubchempy",
         # Sandbox-specific modules (registered in sys.modules at runtime)
         "aevom",
     }
+
+    if name == "pubchempy" or name.startswith("pubchempy."):
+        raise ImportError(
+            "Import of 'pubchempy' is not allowed in the zero-egress sandbox. "
+            "Use aevom.search_pubchem(name), aevom.get_pubchem_properties(cid), "
+            "or aevom.download_pubchem_sdf(cid) instead."
+        )
     
     # Checked before the prefix match below, which would otherwise admit these
     # along with their parent package.
@@ -322,6 +538,26 @@ def _guarded_import(name, globalz=None, localz=None, fromlist=(), level=0):
             "for molecule handling, or the aevom client for file and network access."
         )
 
+    if name == "Bio.PDB.Polypeptide" and "three_to_one" in (fromlist or ()):
+        raise ImportError(
+            "BioPython >=1.80 removed Bio.PDB.Polypeptide.three_to_one. "
+            "Use aevom.three_to_one(resname) or Bio.SeqUtils.seq1(resname) instead."
+        )
+
+    # A subset, not the real module: inspect.currentframe() and friends reach
+    # frame globals, and getmembers() returns attributes the getattr guard
+    # would refuse.
+    if name == "inspect":
+        return _INSPECT_MODULE
+
+    # C extensions such as RDKit's Boost.Python bindings call
+    # PyImport_ImportModule("builtins") (which CPython dispatches with
+    # fromlist=[]) inside instance_setattr to look up `property`. User code
+    # cannot import `builtins` (`validate_code` forbids the token and Python
+    # bytecode passes fromlist=None or a tuple).
+    if name == "builtins" and isinstance(fromlist, list):
+        return _SAFE_BUILTINS_MODULE
+
     # Check if the module or any parent module is allowed
     module_parts = name.split(".")
     for i in range(len(module_parts)):
@@ -329,11 +565,93 @@ def _guarded_import(name, globalz=None, localz=None, fromlist=(), level=0):
         if check_name in ALLOWED_MODULES:
             return __builtins__["__import__"](name, globalz, localz, fromlist, level)
     
+    _FS_MODULES = {"os", "sys", "pathlib", "glob", "shutil", "subprocess"}
+    if module_parts[0] in _FS_MODULES:
+        raise ImportError(
+            f"Import of '{name}' is not allowed in sandbox. Molecular data lives in "
+            "Aevom storage, not on local disk -- use the pre-loaded `aevom` client "
+            "(e.g. aevom.load_rdkit_mol('sdf_...'), aevom.load('pdb_...'), "
+            "aevom.store_sdf(...)) instead."
+        )
+
     raise ImportError(f"Import of '{name}' is not allowed in sandbox")
 
 
-def _guarded_getattr(obj, name):
-    """Restricted getattr that prevents access to dangerous attributes."""
+_MDTRAJ_LOADERS = frozenset({"load", "load_topology", "load_pdb", "load_xtc", "load_dcd", "iterload", "load_frame"})
+_PANDAS_LOADERS = frozenset({"read_csv", "read_table"})
+_STORED_REFERENCE = re.compile(r"[a-z][a-z0-9_]*_[0-9a-f]{8,}")
+_MDTRAJ_LOADER_HINT = (
+    "There are no files in the sandbox, so mdtraj.{name}() cannot read a stored reference or PDB text. "
+    "Use aevom.load_trajectory(trajectory_refs=[...], topology_ref='pdb_...', selection=..., stride=...) "
+    "for a trajectory, or aevom.load_topology('pdb_...') for a topology."
+)
+_PANDAS_LOADER_HINT = (
+    "There are no files in the sandbox, so pandas.{name}() cannot open stored reference '{ref}' as a file path. "
+    "Use aevom.load_df('{ref}') instead."
+)
+
+
+def _mdtraj_loader(name: str, loader):
+    """mdtraj's file loaders, failing with directions when handed a stored reference or PDB text."""
+
+    def guarded(filename, *args, **kwargs):
+        names = filename if isinstance(filename, (list, tuple)) else [filename]
+        if any(isinstance(n, str) and ("\n" in n or _STORED_REFERENCE.fullmatch(n)) for n in names):
+            raise ValueError(_MDTRAJ_LOADER_HINT.format(name=name))
+        return loader(filename, *args, **kwargs)
+
+    guarded.__name__ = name
+    guarded.__doc__ = loader.__doc__
+    return guarded
+
+
+def _pandas_loader(name: str, loader):
+    """Wrap ``pandas.read_csv`` / ``read_table`` for sandboxed CSV text and refs.
+
+    - Multi-line CSV/TSV text (e.g. ``pd.read_csv(aevom.load('csv_...'))``) is
+      wrapped transparently in ``io.StringIO`` instead of failing with
+      ``OSError: File name too long``.
+    - A stored reference string (e.g. ``pd.read_csv('csv_abc12345')``) is
+      resolved transparently through the active ``aevom`` client when present,
+      or fails with an actionable hint pointing to ``aevom.load_df(...)``.
+    """
+
+    def _convert_target(target: Any) -> Any:
+        if not isinstance(target, str):
+            return target
+        if "\n" in target or "\r" in target:
+            return io.StringIO(target)
+        stripped = target.strip()
+        if _STORED_REFERENCE.fullmatch(stripped):
+            aevom_client = sys.modules.get("aevom")
+            if aevom_client is not None and hasattr(aevom_client, "load"):
+                loaded = aevom_client.load(stripped)
+                if isinstance(loaded, bytes):
+                    loaded = loaded.decode("utf-8")
+                if isinstance(loaded, str):
+                    return io.StringIO(loaded)
+            raise ValueError(_PANDAS_LOADER_HINT.format(name=name, ref=stripped))
+        return target
+
+    def guarded(*args, **kwargs):
+        if args:
+            args = (_convert_target(args[0]), *args[1:])
+        elif "filepath_or_buffer" in kwargs:
+            kwargs = dict(kwargs)
+            kwargs["filepath_or_buffer"] = _convert_target(kwargs["filepath_or_buffer"])
+        return loader(*args, **kwargs)
+
+    guarded.__name__ = name
+    guarded.__doc__ = loader.__doc__
+    return guarded
+
+
+def _guarded_getattr(obj, name, default=_MISSING):
+    """Restricted getattr that prevents access to dangerous attributes.
+
+    Takes the builtin's optional default, for ``getattr(obj, name, None)``; a
+    forbidden name still raises rather than quietly returning the default.
+    """
     # The attribute-traversal half of the datamol block above: `safe.converter.dm`
     # reaches the same IO surface without an import statement. Scoped to modules
     # so a user's own object may still have a `dm` attribute.
@@ -375,7 +693,192 @@ def _guarded_getattr(obj, name):
     if name.startswith("_") and name in FORBIDDEN_ATTRS:
         raise SandboxError(f"Access to '{name}' is not allowed")
     
-    return getattr(obj, name)
+    if (
+        name in _MDTRAJ_LOADERS
+        and isinstance(obj, types.ModuleType)
+        and getattr(obj, "__name__", "") == "mdtraj"
+    ):
+        return _mdtraj_loader(name, getattr(obj, name))
+
+    if (
+        name in _PANDAS_LOADERS
+        and isinstance(obj, types.ModuleType)
+        and getattr(obj, "__name__", "") == "pandas"
+    ):
+        return _pandas_loader(name, getattr(obj, name))
+
+    if default is _MISSING:
+        return getattr(obj, name)
+    return getattr(obj, name, default)
+
+
+HELP_MAX_CHARS = 6000
+
+SANDBOX_HELP = """\
+Exploring in the sandbox:
+  dir(x)                  names on an object or module (dir() for your own names)
+  help(x)                 signature and documentation of a module, class or function
+  inspect.signature(fn)   a function's parameters; inspect.getdoc(x) its docstring
+  x.__doc__, x.__name__, x.__module__, fn.__annotations__ can be read
+The aevom client documents its helpers: help(aevom), help(aevom.load).
+"""
+
+def _sandbox_help(obj=_MISSING):
+    """help() for sandbox code: plain-text pydoc of an object, capped in length."""
+    if obj is _MISSING:
+        text = SANDBOX_HELP
+    elif isinstance(obj, str):
+        # pydoc resolves a string by importing it, which would sidestep the import whitelist.
+        text = "help() here takes an object, not a name: e.g. help(aevom.load) or help(np.mean).\n"
+    else:
+        try:
+            text = pydoc.render_doc(obj, title="%s", renderer=pydoc.plaintext)
+        except Exception:
+            name = getattr(obj, "__qualname__", None) or getattr(type(obj), "__name__", "object")
+            try:
+                signature = str(_inspect.signature(obj))
+            except (TypeError, ValueError):
+                signature = ""
+            text = f"{name}{signature}\n\n{_inspect.getdoc(obj) or '(no documentation)'}\n"
+    if len(text) > HELP_MAX_CHARS:
+        text = text[:HELP_MAX_CHARS] + "\n... truncated; try help(x.member) or dir(x).\n"
+    sys.stdout.write(text if text.endswith("\n") else text + "\n")
+
+
+_INSPECT_SUBSET = {
+    name: getattr(_inspect, name)
+    for name in ("signature", "getdoc", "isclass", "isfunction", "ismethod", "ismodule", "isroutine", "isbuiltin")
+}
+
+
+def _make_inspect_module() -> types.ModuleType:
+    """The sandbox's `inspect`: introspection that cannot reach frames or unguarded members."""
+    module = types.ModuleType("inspect", "Sandbox subset of inspect: " + ", ".join(sorted(_INSPECT_SUBSET)) + ".")
+    module.__dict__.update(_INSPECT_SUBSET)
+
+    def __getattr__(name):
+        raise AttributeError(
+            f"inspect.{name} is not available in the sandbox; its inspect has only "
+            f"{', '.join(sorted(_INSPECT_SUBSET))}. Use dir(x) and help(x) for the rest."
+        )
+
+    module.__getattr__ = __getattr__
+    return module
+
+
+_INSPECT_MODULE = _make_inspect_module()
+
+
+def _make_safe_builtins_module() -> types.ModuleType:
+    """Read-only builtins subset for C-extension internal imports (e.g. Boost.Python).
+
+    Boost.Python's ``instance_setattr`` calls ``PyImport_ImportModule("builtins")``
+    via the C API (passing ``fromlist=[]``) to look up ``property`` when setting
+    attributes on RDKit parameter structs such as ``AllChem.ETKDGv3()``. Returning
+    only the sandbox-safe builtins satisfies C-API descriptor checks while never
+    exposing ``open``, ``eval``, ``exec``, ``compile``, ``__import__``, or frame
+    introspection, and module writes/``__dict__`` access remain blocked by
+    ``_write_guard`` and ``_guarded_getattr``.
+    """
+    module = types.ModuleType("builtins", "Sandbox-safe builtins subset.")
+    module.__dict__.update(safe_builtins)
+    module.__dict__.update(
+        {
+            "object": object,
+            "type": type,
+            "property": property,
+            "staticmethod": staticmethod,
+            "classmethod": classmethod,
+            "super": super,
+            "list": list,
+            "dict": dict,
+            "set": set,
+            "frozenset": frozenset,
+        }
+    )
+    return module
+
+
+_SAFE_BUILTINS_MODULE = _make_safe_builtins_module()
+
+
+class _StreamingPrintCollector(PrintCollector):
+    """print() that writes straight through to the captured stdout.
+
+    The stock collector holds print() output apart from stdout, so anything
+    else that writes to stdout (help(), library warnings printed there) came
+    out after every print(). It still records the text, for code that reads
+    ``printed``.
+    """
+
+    def write(self, text):
+        super().write(text)
+        sys.stdout.write(text)
+
+
+_WRITABLE_SCIENTIFIC_ROOTS = frozenset(
+    {
+        "rdkit",
+        "biotite",
+        "Bio",
+        "scipy",
+        "sklearn",
+        "openbabel",
+        "mdtraj",
+        "matplotlib",
+    }
+)
+
+
+def _is_numeric_container(obj) -> bool:
+    """A NumPy array or a pandas frame, series, index, or indexer (pandas only if already imported)."""
+    import numpy as np
+
+    if isinstance(obj, np.ndarray):
+        return True
+    pandas = sys.modules.get("pandas")
+    if pandas is None:
+        return False
+    if isinstance(obj, (pandas.DataFrame, pandas.Series, pandas.Index)):
+        return True
+    # Allow idiomatic DataFrame/Series indexers: df.loc[mask, col] = val, df.iloc[...], df.at[...], df.iat[...]
+    if isinstance(
+        obj,
+        (
+            types.ModuleType,
+            type,
+            types.FunctionType,
+            types.MethodType,
+            types.BuiltinFunctionType,
+            types.BuiltinMethodType,
+        ),
+    ):
+        return False
+    return getattr(type(obj), "__module__", "") == "pandas.core.indexing"
+
+
+def _is_writable_scientific_object(obj) -> bool:
+    """True for mutable data/parameter instances from whitelisted scientific libraries.
+
+    Allows standard idioms like ``params = AllChem.ETKDGv3(); params.randomSeed = 42``
+    or ``atoms.chain_id = ...`` on ``biotite.structure.AtomArray`` while keeping
+    modules, classes, functions, builtins, and the ``aevom`` client read-only.
+    """
+    if isinstance(
+        obj,
+        (
+            types.ModuleType,
+            type,
+            types.FunctionType,
+            types.MethodType,
+            types.BuiltinFunctionType,
+            types.BuiltinMethodType,
+        ),
+    ):
+        return False
+    mod_name = getattr(type(obj), "__module__", "") or ""
+    root = mod_name.split(".", 1)[0]
+    return root in _WRITABLE_SCIENTIFIC_ROOTS
 
 
 def _write_guard(obj):
@@ -383,8 +886,24 @@ def _write_guard(obj):
     # Allow writing to standard containers
     if isinstance(obj, (list, dict, set)):
         return obj
-    # Disallow other write operations
-    raise SandboxError("Write operations are restricted")
+    # Arrays and frames are data: `hist[mask] = 0` and `df["col"] = x` are how
+    # analysis code is written, and refusing them sent the agent round in
+    # circles rebuilding arrays it could not fill in.
+    if _is_numeric_container(obj):
+        return obj
+    if _is_writable_scientific_object(obj):
+        return obj
+    cls = type(obj)
+    type_label = (
+        cls.__qualname__
+        if cls.__module__ == "builtins"
+        else f"{cls.__module__}.{cls.__qualname__}"
+    )
+    raise SandboxError(
+        f"Write operations are restricted on '{type_label}' objects "
+        "(attribute/item assignment is only allowed on dicts, lists, sets, "
+        "NumPy/pandas containers, and scientific library instances)"
+    )
 
 
 def sanitize_code(code: str) -> str:
@@ -508,6 +1027,7 @@ def create_sandbox_globals(
             "hasattr": hasattr,
             "getattr": _guarded_getattr,
             "dir": dir,  # Safe: only returns list of attribute names
+            "help": _sandbox_help,
             "format": format,
             "repr": repr,
             "next": next,
@@ -522,6 +1042,7 @@ def create_sandbox_globals(
             "property": property,
             "bytearray": bytearray,
             "memoryview": memoryview,
+            "slice": slice,
             "__metaclass__": type,
         },
         "_getattr_": _guarded_getattr,
@@ -534,9 +1055,10 @@ def create_sandbox_globals(
         "_iter_unpack_sequence_": guarded_iter_unpack_sequence,
         "_unpack_sequence_": guarded_unpack_sequence,
         "_write_": _write_guard,
-        # Print support - RestrictedPython transforms print() to use _print_()
-        # The PrintCollector class is passed; it's instantiated per-execution as _print in locals
-        "_print_": PrintCollector,
+        "_augassign_sub_": _augassign_sub,
+        # Print support - RestrictedPython transforms print() to use _print_(),
+        # instantiated per scope as _print; ours writes through to stdout.
+        "_print_": _StreamingPrintCollector,
         "__name__": "__sandbox__",
     }
     
@@ -587,6 +1109,10 @@ _FORBIDDEN_BARE_CALLS = frozenset({
     "exec", "eval", "compile", "open", "file", "__import__",
     "globals", "locals", "vars", "setattr", "delattr",
 })
+_INTROSPECTION_HINT = (
+    ". To explore, use dir(obj) to list names and help(obj) to read about them "
+    "(dir() lists your own variables)."
+)
 # Identifiers for dangerous modules. RestrictedPython already blocks importing
 # them; this is a second, precise line that also rejects them as an aliased
 # attribute base. Matched as a whole token and only when not itself an
@@ -641,7 +1167,17 @@ def validate_code(code: str) -> tuple[bool, str | None]:
             if name in _FORBIDDEN_NAMES:
                 return False, f"Potentially dangerous name detected: {name}"
             if name in _FORBIDDEN_BARE_CALLS and nxt == "(":
-                return False, f"Potentially dangerous call detected: {name}()"
+                if name in ("vars", "globals", "locals"):
+                    hint = _INTROSPECTION_HINT
+                elif name == "open":
+                    hint = (
+                        ". Molecular files live in Aevom storage, not on local disk -- "
+                        "use aevom.load_rdkit_mol('sdf_...'), aevom.load('pdb_...'), "
+                        "or aevom.load_df('csv_...') instead"
+                    )
+                else:
+                    hint = ""
+                return False, f"Potentially dangerous call detected: {name}(){hint}"
             if name in _FORBIDDEN_ATTRS and nxt == ".":
                 attr = tokens[i + 2].string if i + 2 < len(tokens) else ""
                 if attr in _FORBIDDEN_ATTRS[name]:
@@ -807,6 +1343,7 @@ def execute_code(
     # then die on "NameError: name 'pat' is not defined", which is baffling to
     # anyone writing ordinary Python. Sharing one mapping restores module
     # semantics.
+    prev_aevom = sys.modules.get("aevom")
     namespace = create_sandbox_globals(context, sandbox_context)
     
     # Capture stdout/stderr
@@ -829,55 +1366,35 @@ def execute_code(
         # produce doesn't crash response serialization -- see _json_safe.
         result = _json_safe(namespace.get("result", namespace.get("_", None)))
 
-        # Capture output from PrintCollector (RestrictedPython's print handling)
-        # The _print variable in locals contains the PrintCollector instance
-        # Calling it returns the accumulated print output
-        print_collector = namespace.get("_print")
-        if print_collector and callable(print_collector):
-            printed_output = print_collector()
-        else:
-            printed_output = ""
-        
-        # Combine PrintCollector output with any direct stdout
-        stdout_output = stdout_capture.getvalue()
-        if printed_output and stdout_output:
-            output = printed_output + stdout_output
-        else:
-            output = printed_output or stdout_output
-        
+        # print() writes through to stdout (_StreamingPrintCollector), so the
+        # captured stdout holds all output, in the order it was produced.
         return {
             "success": True,
-            "output": output,
+            "output": stdout_capture.getvalue(),
             "error": stderr_capture.getvalue() or None,
             "result": result,
         }
         
     except TimeoutError:
-        # Get any printed output before timeout
-        print_collector = namespace.get("_print")
-        printed_output = print_collector() if print_collector and callable(print_collector) else ""
         return {
             "success": False,
-            "output": printed_output or stdout_capture.getvalue(),
+            "output": stdout_capture.getvalue(),
             "error": f"Execution timed out after {timeout_seconds} seconds",
             "result": None,
         }
     except SandboxError as e:
-        print_collector = namespace.get("_print")
-        printed_output = print_collector() if print_collector and callable(print_collector) else ""
         return {
             "success": False,
-            "output": printed_output or stdout_capture.getvalue(),
+            "output": stdout_capture.getvalue(),
             "error": f"Security violation: {e}",
             "result": None,
         }
     except Exception as e:
-        print_collector = namespace.get("_print")
-        printed_output = print_collector() if print_collector and callable(print_collector) else ""
+        hint = _rdkit_exception_hint(e)
         return {
             "success": False,
-            "output": printed_output or stdout_capture.getvalue(),
-            "error": f"Execution error: {type(e).__name__}: {e}",
+            "output": stdout_capture.getvalue(),
+            "error": f"Execution error: {type(e).__name__}: {e}{hint}",
             "result": None,
         }
     finally:
@@ -886,6 +1403,12 @@ def execute_code(
             signal.alarm(0)
             if old_handler:
                 signal.signal(signal.SIGALRM, old_handler)
+        # Keep sandbox_context's aevom client from leaking into subsequent calls.
+        if sandbox_context is not None:
+            if prev_aevom is None:
+                sys.modules.pop("aevom", None)
+            else:
+                sys.modules["aevom"] = prev_aevom
 
 
 

@@ -31,12 +31,18 @@ from typing import Any, Optional
 from api.storage import (
     ArtifactNotFoundError,
     InvalidReferenceError,
+    first_record_note,
     format_storage_message,
 )
 
 from .base import BaseTool, ContainerTool, DataIOCategory, ToolResult, ToolType
 
 logger = logging.getLogger(__name__)
+
+# Reference prefixes that hold mmCIF rather than PDB text.
+# Mol* ignores the extra design-condition columns of an annotated mmCIF
+# and renders it like any other mmCIF.
+MMCIF_TYPES = frozenset({"mmcif", "cif", "pdbx", "annotated_cif"})
 
 
 class Generate3DCoordinatesTool(ContainerTool):
@@ -101,9 +107,8 @@ class Generate3DCoordinatesTool(ContainerTool):
                     "2. Then call this tool with the returned smiles_ref\n"
                     "3. Use the returned sdf_ref with visualize_3d or vina_dock\n\n"
                     "EXAMPLE PYTHON CODE (for python_execute):\n"
-                    "  import pubchempy as pcp\n"
-                    "  compound = pcp.get_compounds('aspirin', 'name')[0]\n"
-                    "  smiles_ref = aevom.store_smiles(compound.canonical_smiles, description='Aspirin')\n"
+                    "  hit = aevom.search_pubchem('aspirin')\n"
+                    "  smiles_ref = aevom.store_smiles(hit['isomeric_smiles'], description='Aspirin')\n"
                     "  print(f'Stored SMILES as: {smiles_ref}')\n\n"
                     "Then call: generate_3d_coordinates(smiles_ref=smiles_ref)"
                 ),
@@ -425,11 +430,15 @@ class Visualize3DTool(ContainerTool):
         logger.info(f"Visualizing molecule: {display_label}")
 
         # Return SDF_3D result - the frontend will receive this via SSE
-        return ToolResult.sdf_3d(
+        result = ToolResult.sdf_3d(
             sdf_data=sdf,
             label=display_label,
             metadata={"smiles": source_smiles} if source_smiles else {},
         )
+        note = await first_record_note(self._storage, sdf_ref) if sdf_ref else None
+        if note:
+            result.response_override = f"{result.to_tool_response()} {note}"
+        return result
 
 
 class VisualizePdbTool(BaseTool):
@@ -445,10 +454,7 @@ class VisualizePdbTool(BaseTool):
         Output: Triggers visualization (no data stored)
     """
 
-    # Reference prefixes that hold mmCIF rather than PDB text.
-    # Mol* ignores the extra design-condition columns of an annotated mmCIF
-    # and renders it like any other mmCIF.
-    _MMCIF_TYPES = frozenset({"mmcif", "cif", "pdbx", "annotated_cif"})
+    _MMCIF_TYPES = MMCIF_TYPES
 
     @property
     def name(self) -> str:
@@ -579,12 +585,31 @@ class VisualizePdbTool(BaseTool):
 
         logger.info(f"Visualizing {structure_format} structure: {label}")
 
+        from ._structure_summary import format_structure_digest, summarize_structure
+
+        summary = summarize_structure(pdb_data, structure_format=structure_format)
+        digest = format_structure_digest(summary)
+        display_metadata["structure_summary"] = summary
+
         # Return PDB_3D result - the frontend will receive this via SSE
-        return ToolResult.pdb_3d(
+        result = ToolResult.pdb_3d(
             pdb_data=pdb_data,
             label=label,
             metadata=display_metadata,
         )
+        msg = (
+            f"3D protein structure of {label} ({pdb_ref}) is now displayed in the viewer "
+            "for the human user (you cannot see the rendered pixels)."
+        )
+        if digest:
+            msg += f"\nStructure summary: {digest}."
+        msg += (
+            f"\nTo inspect geometry, pocket residues, or coordinates yourself, call "
+            f"structure_query(pdb_ref='{pdb_ref}', ...) or python_execute with "
+            f"aevom.load_pdb_structure('{pdb_ref}')."
+        )
+        result.response_override = msg
+        return result
 
 
 def _chain_roles(metadata: dict) -> Optional[dict]:

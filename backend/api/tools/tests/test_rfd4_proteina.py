@@ -400,10 +400,9 @@ class TestConditionSpec:
             metric_tags=["design", "hotspot_conditioning"],
         )
 
-    def test_binder_design_is_the_unconditional_task(self, request_body):
-        # Counter-intuitive but correct: the target is held by conditions,
-        # not by the task.
-        assert request_body["task"] == "unconditional"
+    def test_binder_design_defaults_to_the_published_generation_task(self, request_body):
+        # The target is held by conditions; the published task is generation.
+        assert request_body["task"] == "generation"
 
     def test_target_backbone_is_held_but_side_chains_are_free(self, request_body):
         selector = request_body["input"]["spec"]["conditions"]["C_CRD"]["true"][0]
@@ -489,7 +488,9 @@ class TestExecute:
         )
         assert "20" in error_text(result)
 
-    async def test_sends_the_spec_the_live_nim_accepted(self, tool, monkeypatch):
+    @pytest.mark.parametrize("task", ["unconditional", "generation"])
+    async def test_sends_the_spec_the_live_nim_accepted(self, tool, monkeypatch, task):
+        tool._binder_task = task
         sent = {}
 
         async def fake_call(self, json_data, **kwargs):
@@ -507,7 +508,7 @@ class TestExecute:
             }
         )
 
-        assert sent["task"] == "unconditional"
+        assert sent["task"] == task
         assert sent["input"]["spec"]["contig"] == "50-120, /0, A1-115"
         assert sent["input"]["spec"]["conditions"]["C_HOT"]["true"][0]["select"] == (
             "sel('A/*/40/[CG,OH]')"

@@ -79,12 +79,80 @@ class TestTheListingIsNotGated:
         )
 
 
+class TestTheTaskStripRoutesAreNotGated:
+    """The background-job routes are core UI too, and narrow enough to stay open.
+
+    They live in api/jobs/routes.py: each is scoped to the owned session, and
+    the one that returns bytes serves only a finished job's own two outputs.
+    Cancel changes only the caller's own job.
+    """
+
+    def _routes(self):
+        source = Path(__file__).resolve().parents[1] / "jobs" / "routes.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        return [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.AsyncFunctionDef)
+            and any(ast.unparse(d).startswith(("router.get", "router.post")) for d in node.decorator_list)
+        ]
+
+    def test_none_call_the_guard(self):
+        routes = self._routes()
+        assert {r.name for r in routes} == {
+            "list_background_jobs",
+            "stream_background_jobs",
+            "cancel_job",
+            "get_job_latest_frame",
+            "get_job_file",
+            "get_job_dock_preview",
+            "save_job_dock_pose",
+        }
+        assert not any(calls_the_guard(route) for route in routes)
+
+    def test_each_is_scoped_to_an_owned_session(self):
+        for route in self._routes():
+            text = ast.unparse(route)
+            assert "Depends(require_owned_session)" in text or "Depends(get_scoped_storage)" in text, route.name
+
+
+class TestTheBrowserDownloadIsNarrow:
+    """The download button has to work where the flag is off, so it is not gated.
+
+    What keeps that safe is how little it serves: the caller's own session, and
+    only formats on the allowlist in api/storage/downloads.py.
+    """
+
+    def _route(self):
+        source = Path(__file__).resolve().parents[1] / "artifacts" / "download.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        routes = [
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.AsyncFunctionDef)
+            and any(ast.unparse(d).startswith("router.") for d in node.decorator_list)
+        ]
+        assert [r.name for r in routes] == ["download_artifact_file"]
+        return routes[0]
+
+    def test_it_does_not_call_the_guard(self):
+        assert not calls_the_guard(self._route())
+
+    def test_it_is_scoped_to_an_owned_session(self):
+        assert "Depends(get_scoped_storage)" in ast.unparse(self._route())
+
+    def test_it_goes_through_the_allowlist(self):
+        assert "resolve_download(" in ast.unparse(self._route())
+
+
 class TestContentStaysGated:
     def test_single_artifact_content_is_gated(self, endpoints):
         assert calls_the_guard(endpoints["get_artifact_content"])
 
     def test_export_is_gated(self, endpoints):
         assert calls_the_guard(endpoints["export_artifacts"])
+
+    def test_the_streaming_download_is_gated(self, endpoints):
+        assert calls_the_guard(endpoints["download_artifact"])
+        assert "Depends(get_scoped_storage)" in ast.unparse(endpoints["download_artifact"])
 
     def test_the_guard_still_refuses_when_disabled(self, endpoints):
         guard = ast.unparse(endpoints[GUARD])

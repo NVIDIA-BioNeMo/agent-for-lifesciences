@@ -16,7 +16,7 @@
 fastapi>=0.104.0
 uvicorn[standard]>=0.24.0
 pydantic>=2.5.0
-pillow>=12.3.0
+pillow>=13.0.0
 
 # Runtime dependencies of safe-mol's converter path. safe-mol itself is
 # installed with --no-deps in the Dockerfile (its declared deps include torch,
@@ -25,4 +25,41 @@ pillow>=12.3.0
 datamol>=0.12.0
 networkx>=3.0
 loguru>=0.7.0
+
+# Phase 3: PoseBusters pose validation (with gemmi mmCIF/PDB reader) and DEL
+# informatics (BRICS synthon statistics + PU-bagged ML ensembles). Installed
+# after the /opt/rdkit dist-info stub so PyPI rdkit is never duplicated.
+posebusters>=0.3.0
+gemmi>=0.6.5
+scikit-learn>=1.4.0
+scipy>=1.11.0
+
+# Phase 4: Self-hosted permissive open chemical space index (Apache-2.0, torch-free).
+# NOTE: FPSim2>=0.7.0 is temporarily omitted because its required dependency
+# `tables` (PyTables) is affected by CVE-2026-134019 / GHSA-3r7g-mq96-7hhc
+# (CVSS 9.8: automatic pickle.loads() on HDF5 attributes ending in b'.') and no
+# patched wheel is on PyPI yet (latest is 3.11.1; 3.12 adds opt-out
+# `tables.parameters.ALLOW_PICKLE = False`, 3.13 disables auto-unpickling by
+# default). app/chemspace_local.py automatically falls back to its pure-NumPy
+# packed-uint64 popcount Tanimoto index (`fingerprints_u64.npy`) when FPSim2 is
+# not installed.
+# To re-enable once PyTables >=3.12 (with ALLOW_PICKLE=False) or >=3.13 ships:
+#   1. Re-add `FPSim2>=0.7.0` and `tables>=3.12.0` (or `>=3.13.0`) here.
+#   2. Restore the FPSim2 attribution entry in NOTICE.
+#   3. Update the `assert "tables" not in sys.modules` guard in
+#      services/rdkit/tests/test_espsim_and_chemspace.py.
+#   4. app/chemspace_local.py already sets `tables.parameters.ALLOW_PICKLE = False`
+#      and re-activates FPSim2 automatically when importable.
+usearch>=2.12.0
+
+# Security floors for transitive dependencies
+anyio>=4.14.2
+certifi>=2026.10.18
+idna>=3.15
+nbconvert>=7.17.2
+
+# FastAPI <=0.165.1 crashes on every request under opentelemetry-api >=1.46.0
+# (moved ProxyLoggerProvider + keyword-only get_logger args). Drop once FastAPI
+# supports opentelemetry-api >=1.46.
+opentelemetry-api>=1.45.2,<1.46
 

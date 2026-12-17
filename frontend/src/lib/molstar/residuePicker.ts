@@ -128,6 +128,36 @@ export interface PickerState {
   offered: { label: string; residueCount: number; atomCount: number } | null;
 }
 
+/** A pick set as plain data: each residue, whole (atoms null) or with its chosen atoms. */
+export type PicksSnapshot = Array<{ residue: PickedResidue; atoms: string[] | null }>;
+
+/** Everything the user picked and gave roles, as plain data a state file can carry. */
+export interface PickerSnapshot {
+  pending: PicksSnapshot;
+  /** The reference the pending picks were last stored under, if they were. */
+  pendingRef: string | null;
+  /** True when the pending picks are exactly what was last stored. */
+  pendingStored: boolean;
+  layers: Array<{
+    id: string;
+    role: string;
+    value: string | null;
+    layout: Layout | null;
+    picks: PicksSnapshot;
+    committedRef: string | null;
+  }>;
+  /** The layer lifted into the pending picks for editing, if one was. */
+  editingId: string | null;
+  engine: string;
+  offered: { label: string; residues: LabelResidue[]; atoms: LabelAtom[] } | null;
+}
+
+function picksFrom(snapshot: PicksSnapshot): PickSet {
+  const picks = new PickSet();
+  for (const { residue, atoms } of snapshot) picks.adopt(residue, atoms, []);
+  return picks;
+}
+
 interface RoleLayer {
   id: string;
   role: string;
@@ -279,6 +309,57 @@ export class ResiduePicker {
     this.notice = null;
     this.offered = null;
     this.schedulePaint();
+    this.emit();
+  }
+
+  /** The picks and roles as plain data, for a saved state. */
+  snapshot(): PickerSnapshot {
+    const layer = (l: RoleLayer) => ({
+      id: l.id,
+      role: l.role,
+      value: l.value,
+      layout: l.layout,
+      picks: l.picks.entries(),
+      committedRef: l.committedRef,
+    });
+    return {
+      pending: this.pending.entries(),
+      pendingRef: this.pendingRef,
+      pendingStored: this.pending.size > 0 && this.pending.signature() === this.pendingCommittedSignature,
+      layers: [...this.layers, ...(this.editing ? [this.editing] : [])].map(layer),
+      editingId: this.editing?.id ?? null,
+      engine: this.engine,
+      offered: this.offered,
+    };
+  }
+
+  /**
+   * Put back what {@link snapshot} recorded, on the structure it was taken on.
+   *
+   * The roles are already stored on the backend (a loaded state registers
+   * them), so nothing is posted: the references are kept as they are.
+   */
+  restore(snapshot: PickerSnapshot): void {
+    const layers: RoleLayer[] = snapshot.layers.map((l) => ({
+      id: l.id,
+      role: l.role,
+      value: l.value,
+      layout: l.layout,
+      picks: picksFrom(l.picks),
+      committedRef: l.committedRef,
+      atomCache: null,
+    }));
+    this.editing = layers.find((l) => l.id === snapshot.editingId) ?? null;
+    this.layers = layers.filter((l) => l !== this.editing);
+    this.sortLayers();
+    this.pending = picksFrom(snapshot.pending);
+    this.pendingRef = snapshot.pendingRef;
+    this.pendingCommittedSignature = snapshot.pendingStored ? this.pending.signature() : '';
+    this.pendingAtomCache = null;
+    if (snapshot.engine) this.engine = snapshot.engine;
+    this.offered = snapshot.offered;
+    this.notice = null;
+    if (this.residueCount > 0) this.schedulePaint();
     this.emit();
   }
 

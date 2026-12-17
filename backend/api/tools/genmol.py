@@ -508,12 +508,21 @@ class GenMolTool(NvidiaApiTool):
                         "rank": rank,
                         "score": score,
                         "scoring": scoring,
+                        "smiles": smiles,
                         "molecules_csv_ref": csv_ref,
                     },
-                    description=f"GenMol rank {rank} ({scoring} {score:.4f})",
+                    description=f"GenMol rank {rank} ({scoring} {score:.4f}): {smiles}",
                 )
                 outputs[f"rank_{rank}"] = smiles_ref
                 top_refs.append((smiles, score, smiles_ref))
+
+            from ._structure_summary import format_genmol_pool_stats, genmol_pool_stats
+
+            pool_stats = genmol_pool_stats(
+                ranked, safe_input=safe_input if not de_novo else None
+            )
+            if pool_stats:
+                storage_metadata["pool_stats"] = pool_stats
 
             message = format_storage_message(
                 data_type="csv",
@@ -531,6 +540,9 @@ class GenMolTool(NvidiaApiTool):
                     "structures are filtered after generation — that is normal, "
                     "not an error."
                 )
+            pool_line = format_genmol_pool_stats(pool_stats, scoring)
+            if pool_line:
+                message += f"\n{pool_line}"
             message += (
                 f"\nThe full table is in '{csv_ref}'; read it in python_execute "
                 f"with aevom.load_text('{csv_ref}').\n"
@@ -541,9 +553,10 @@ class GenMolTool(NvidiaApiTool):
                 for rank, (smiles, score, smiles_ref) in enumerate(top_refs, start=1):
                     message += f"- {rank}. {score:.4f} — {smiles} → '{smiles_ref}'\n"
                 message += (
-                    "\nThose references are stored SMILES: pass one to "
-                    "molecule_info for properties, or to generate_3d_coordinates "
-                    "and then vina_dock to score it against a receptor."
+                    "\nThose references are stored SMILES (for molecule_info / "
+                    "generate_3d_coordinates). When calling submit_artifact, pass "
+                    "content='<exact SMILES>', data_type='smiles' directly rather "
+                    "than reusing an older GenMol smiles_* ref."
                 )
             else:
                 message += (

@@ -13,16 +13,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""MSA Search tool using NVIDIA's ColabFold MSA Search API.
+"""MSA Search tool.
 
-Searches protein sequence databases (UniRef30, ColabFold EnvDB, PDB70) and
-returns multiple sequence alignments in a3m format. The resulting MSA can be
-passed to OpenFold3 via msa_ref for higher-quality structure predictions.
+Searches protein sequence databases and stores a multiple sequence alignment in
+a3m format. The search itself is :func:`api.msa.get_msa`, the same one the
+folding tools use when they align a chain automatically, so an alignment from
+this tool and one a fold fetched on its own come from the same backend and
+cache. This tool exists for inspecting an alignment, or for reusing one
+explicitly via ``msa_ref``.
 """
 
 import logging
 from typing import Any
 
+from api.msa import MsaError, get_msa, sequence_from_text
+from api.msa.backends import MSA_SEARCH_API_URL
 from api.storage import (
     ArtifactNotFoundError,
     InvalidReferenceError,
@@ -33,31 +38,17 @@ from .base import DataIOCategory, NvidiaApiError, NvidiaApiTool, ToolResult
 
 logger = logging.getLogger(__name__)
 
-MSA_SEARCH_API_URL = (
-    "https://health.api.nvidia.com/v1/biology/colabfold/msa-search/predict"
-)
-DEFAULT_E_VALUE = 0.0001
-DEFAULT_ITERATIONS = 1
-DEFAULT_DATABASES = ["all"]
-DEFAULT_OUTPUT_FORMAT = "a3m"
-DEFAULT_SEARCH_TYPE = "colabfold"
-
-# A deep search over the full database set can run for minutes. The client
-# timeout is derived from this by the base class, which is the point: this tool
-# previously asked the gateway to poll for 300s behind a 120s client timeout, so
-# any search past two minutes was abandoned while the server was still working.
-POLL_SECONDS = 300
+# Every tool that takes an `msa` reference. test_msa_contract checks this
+# against the registry, so a new folding tool cannot be left off.
+MSA_CONSUMERS = ["boltz2", "openfold3"]
 
 
 class MSASearchTool(NvidiaApiTool):
     """Search sequence databases and produce a multiple sequence alignment.
 
-    Calls the NVIDIA-hosted ColabFold MSA Search API with a protein sequence
-    and returns a merged a3m alignment that can be fed into OpenFold3 for
-    improved structure prediction.
-
     Data Flow:
-        Input: sequence_ref (from fetch_protein_sequence) or raw sequence
+        Input: a raw ``sequence``, or ``sequence_ref`` naming a stored sequence
+            or FASTA
         Output: Stores a3m MSA text, returns reference (e.g., "msa_abc12345")
     """
 
@@ -94,23 +85,25 @@ class MSASearchTool(NvidiaApiTool):
                 "name": "msa_search",
                 "description": (
                     "Search protein sequence databases to generate a Multiple Sequence "
-                    "Alignment (MSA). Searches UniRef30, ColabFold EnvDB, and PDB70 to "
-                    "find homologous sequences and produce a merged a3m alignment.\n\n"
+                    "Alignment (MSA) and store it as an 'msa' reference. The artifact "
+                    "contains plain-text A3M, not JSON; inspect it with "
+                    "python_execute using aevom.load_text(reference).\n\n"
                     "READ THE SKILL: call "
                     'load_skill(skill_id="msa-search-nim") for what an MSA is used '
                     "for, how alignment depth affects prediction quality, and how to "
                     "judge whether an alignment is deep enough to help.\n\n"
-                    "USE CASES:\n"
-                    "- Improve OpenFold3 structure prediction quality by providing "
-                    "evolutionary information\n"
-                    "- Find homologous sequences for a protein of interest\n\n"
-                    "WORKFLOW:\n"
-                    "1. fetch_protein_sequence to get the sequence\n"
-                    "2. msa_search to generate the MSA\n"
-                    "3. openfold3 with both sequence_ref and msa_ref for best results\n\n"
+                    "You do not need this tool to fold a protein: boltz2 and openfold3 "
+                    "fetch an alignment for each protein chain on their own (their "
+                    "msa='auto' mode), from the same search and cache. Use it to "
+                    "inspect an alignment -- its depth, its hits -- or to pass one "
+                    "explicitly as msa_ref to "
+                    f"{' or '.join(MSA_CONSUMERS)}.\n\n"
+                    "INPUT: a raw 'sequence', or 'sequence_ref' naming a stored "
+                    "sequence or FASTA file (the first record is used).\n\n"
                     "SCOPE: one sequence at a time. Paired MSA search for complexes "
                     "and structural template search are not available in Aevom.\n\n"
-                    "Note: MSA search typically takes 30-60 seconds."
+                    "Note: a new sequence typically takes 30-60 seconds; a sequence "
+                    "already searched is answered from cache."
                 ),
                 "parameters": {
                     "type": "object",
@@ -118,9 +111,16 @@ class MSASearchTool(NvidiaApiTool):
                         "sequence_ref": {
                             "type": "string",
                             "description": (
-                                "Reference to stored sequence from fetch_protein_sequence."
+                                "Reference to a stored sequence (from "
+                                "fetch_protein_sequence) or FASTA file."
                             ),
                             "x-aevom-reference": {"data_type": "sequence"},
+                        },
+                        "sequence": {
+                            "type": "string",
+                            "description": (
+                                "Raw amino acid sequence. Alternative to sequence_ref."
+                            ),
                         },
                         "description": {
                             "type": "string",
@@ -130,7 +130,6 @@ class MSASearchTool(NvidiaApiTool):
                             ),
                         },
                     },
-                    "required": ["sequence_ref"],
                 },
             },
         }
@@ -145,106 +144,47 @@ class MSASearchTool(NvidiaApiTool):
             content, metadata = await self._storage.retrieve_with_metadata(
                 sequence_ref
             )
-            sequence = content.decode("utf-8")
-            logger.info(
-                f"Retrieved sequence from {sequence_ref} ({len(sequence)} residues)"
-            )
-            return sequence, metadata
         except InvalidReferenceError:
             raise ValueError(
-                f"Invalid sequence reference: '{sequence_ref}'. "
-                "Use fetch_protein_sequence first."
+                f"Invalid sequence reference: '{sequence_ref}'. Pass a stored "
+                "sequence or FASTA reference, or the raw 'sequence'."
             )
         except ArtifactNotFoundError:
             raise ValueError(
                 f"Sequence not found for reference '{sequence_ref}'. "
                 "The data may have expired or the reference is invalid."
             )
-
-    def _count_sequences(self, a3m_text: str) -> int:
-        """Count the number of sequences in an a3m alignment."""
-        return sum(1 for line in a3m_text.splitlines() if line.startswith(">"))
-
-    def _extract_alignment(self, response_data: dict) -> str:
-        """Extract the best a3m alignment text from the API response.
-
-        Prefers the merged colabfold alignment; falls back to the first
-        available database alignment.
-        """
-        alignments = response_data.get("alignments", {})
-
-        # Prefer the merged colabfold alignment
-        colabfold = alignments.get(DEFAULT_SEARCH_TYPE, {})
-        a3m_entry = colabfold.get(DEFAULT_OUTPUT_FORMAT, {})
-        if a3m_entry.get("alignment"):
-            return a3m_entry["alignment"]
-
-        # Fall back to first available database with an a3m alignment
-        for db_name, db_data in alignments.items():
-            if isinstance(db_data, dict):
-                a3m_entry = db_data.get(DEFAULT_OUTPUT_FORMAT, {})
-                if isinstance(a3m_entry, dict) and a3m_entry.get("alignment"):
-                    logger.info(f"Using alignment from database '{db_name}' (colabfold not available)")
-                    return a3m_entry["alignment"]
-
-        raise ValueError(
-            "MSA Search API returned no alignments. "
-            "The sequence may be too short or have no homologs in the databases."
-        )
+        sequence = sequence_from_text(content.decode("utf-8"))
+        logger.info(f"Retrieved sequence from {sequence_ref} ({len(sequence)} residues)")
+        return sequence, metadata or {}
 
     async def execute(self, arguments: dict[str, Any]) -> ToolResult:
         """Execute MSA search for a protein sequence."""
         sequence_ref = arguments.get("sequence_ref", "")
+        raw_sequence = arguments.get("sequence", "")
         description = arguments.get("description")
 
-        if not sequence_ref:
+        if not sequence_ref and not raw_sequence:
             return ToolResult.error(
-                "sequence_ref is required. Use fetch_protein_sequence first "
-                "to obtain a sequence reference."
+                "Provide 'sequence' (raw amino acids) or 'sequence_ref' (a stored "
+                "sequence or FASTA reference)."
             )
 
         try:
-            sequence, seq_metadata = await self._resolve_sequence(sequence_ref)
+            if sequence_ref:
+                sequence, seq_metadata = await self._resolve_sequence(sequence_ref)
+            else:
+                sequence, seq_metadata = sequence_from_text(raw_sequence), {}
+            if not sequence:
+                return ToolResult.error("The sequence is empty.")
 
-            # Build API request
-            request_data = {
-                "sequence": sequence,
-                "e_value": DEFAULT_E_VALUE,
-                "iterations": DEFAULT_ITERATIONS,
-                "databases": DEFAULT_DATABASES,
-                "output_alignment_formats": [DEFAULT_OUTPUT_FORMAT],
-            }
+            result = await get_msa(sequence)
 
             logger.info(
-                f"Calling MSA Search API for {len(sequence)}-residue sequence"
+                f"MSA search complete: {result.depth} sequences, "
+                f"{len(result.a3m)} characters"
             )
 
-            result = await self._call_nvidia_api(
-                request_data,
-                poll_seconds=POLL_SECONDS,
-                service_name="MSA Search",
-            )
-
-            # Extract the merged a3m alignment
-            a3m_text = self._extract_alignment(result)
-            num_sequences = self._count_sequences(a3m_text)
-
-            logger.info(
-                f"MSA search complete: {num_sequences} sequences, "
-                f"{len(a3m_text)} characters"
-            )
-
-            # Build per-database sequence counts from response
-            db_counts: dict[str, int] = {}
-            for db_name, db_data in result.get("alignments", {}).items():
-                if isinstance(db_data, dict):
-                    a3m_entry = db_data.get(DEFAULT_OUTPUT_FORMAT, {})
-                    if isinstance(a3m_entry, dict) and a3m_entry.get("alignment"):
-                        db_counts[db_name] = self._count_sequences(
-                            a3m_entry["alignment"]
-                        )
-
-            # Store the MSA
             if self._storage is None:
                 return ToolResult.error(
                     "Storage service not available. Cannot store MSA data."
@@ -252,11 +192,12 @@ class MSASearchTool(NvidiaApiTool):
 
             storage_metadata = {
                 "query_sequence_length": len(sequence),
-                "num_sequences": num_sequences,
-                "databases_searched": DEFAULT_DATABASES,
-                "search_type": DEFAULT_SEARCH_TYPE,
-                "e_value": DEFAULT_E_VALUE,
-                "db_sequence_counts": db_counts,
+                "num_sequences": result.depth,
+                "query_only": result.depth <= 1,
+                "backend": result.backend,
+                "search_params": result.params,
+                "cached": result.cached,
+                "db_sequence_counts": result.db_sequence_counts,
             }
             if seq_metadata.get("gene_name"):
                 storage_metadata["gene_name"] = seq_metadata["gene_name"]
@@ -266,7 +207,7 @@ class MSASearchTool(NvidiaApiTool):
 
             reference = await self._storage.store(
                 data_type="msa",
-                content=a3m_text.encode("utf-8"),
+                content=result.a3m.encode("utf-8"),
                 metadata=storage_metadata,
                 description=description,
             )
@@ -278,15 +219,20 @@ class MSASearchTool(NvidiaApiTool):
                 data_type="msa",
                 reference=reference,
                 source_description=source_desc,
-                accepting_tools=["openfold3"],
+                accepting_tools=MSA_CONSUMERS,
             )
             message += (
+                f"\n\nThe MSA is plain-text A3M. To inspect it with "
+                f"python_execute, use aevom.load_text('{reference}')."
                 f"\n\nMSA statistics:\n"
-                f"- Sequences found: {num_sequences}\n"
+                f"- Sequences found: {result.depth}\n"
                 f"- Query length: {len(sequence)} residues\n"
-                f"- Databases searched: {', '.join(DEFAULT_DATABASES)}"
+                f"- Searched with: {result.backend}"
+                f"{' (from cache)' if result.cached else ''}"
             )
 
+            if result.depth <= 1:
+                message += "\nWarning: query-only alignment; no homolog information is available. This is not evidence of evolutionary support."
             return ToolResult.data_reference(
                 reference=reference,
                 data_type="msa",
@@ -297,7 +243,7 @@ class MSASearchTool(NvidiaApiTool):
         except ValueError as e:
             logger.error(f"MSA search validation error: {e}")
             return ToolResult.error(str(e))
-        except NvidiaApiError as e:
+        except (MsaError, NvidiaApiError) as e:
             logger.error(f"MSA Search API error: {e}")
             return ToolResult.error(str(e))
         except Exception as e:

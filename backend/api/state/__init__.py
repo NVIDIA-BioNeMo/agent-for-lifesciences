@@ -16,21 +16,31 @@
 """State formatting utilities shared between production and training."""
 
 from .format import (
+    ENVELOPE_FOOTER,
+    ENVELOPE_PREFIX,
     INJECTION_SENTINEL,
+    build_envelope,
+    build_envelope_message,
     format_active_structure,
     format_selections,
     format_session_log,
     format_storage_state,
     format_viewer_state,
     inject_state_into_prompt,
+    is_envelope_text,
 )
 
 __all__ = [
+    "ENVELOPE_FOOTER",
+    "ENVELOPE_PREFIX",
     "INJECTION_SENTINEL",
+    "build_envelope",
+    "build_envelope_message",
     "format_active_structure",
     "format_selections",
     "format_session_log",
     "format_storage_state",
     "format_viewer_state",
     "inject_state_into_prompt",
+    "is_envelope_text",
 ]

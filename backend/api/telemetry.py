@@ -23,9 +23,9 @@ import json
 import logging
 import os
 import threading
+from contextlib import contextmanager
 from contextvars import ContextVar
-from functools import wraps
-from typing import Any, Callable, Optional, TypeVar
+from typing import Any, Iterator, Optional
 
 from opentelemetry import context as otel_context
 from opentelemetry import trace
@@ -40,6 +40,12 @@ _current_chat_span: ContextVar[Optional[Span]] = ContextVar(
 )
 _current_iteration_span: ContextVar[Optional[Span]] = ContextVar(
     "current_iteration_span", default=None
+)
+# Active tracer override for scoped ops/background work (e.g. post-turn
+# compaction) so shared helpers like LLMClient.complete() emit child spans
+# onto the same Phoenix project as their parent span.
+_active_tracer: ContextVar[Optional[Tracer]] = ContextVar(
+    "active_tracer", default=None
 )
 
 # When True, ToolRegistry.execute() skips span creation.
@@ -59,9 +65,11 @@ _last_tool_span_id: ContextVar[Optional[str]] = ContextVar(
     "last_tool_span_id", default=None
 )
 
-# Tracer instance (initialized lazily)
+# Chat/agent tracer and ops/background tracer (initialized lazily)
 _tracer: Optional[Tracer] = None
 _tracer_provider: Any = None
+_ops_tracer: Optional[Tracer] = None
+_ops_tracer_provider: Any = None
 _initialized: bool = False
 
 # Metrics
@@ -104,15 +112,20 @@ def get_token_accumulator() -> Optional[TokenAccumulator]:
 def init_telemetry() -> Tracer:
     """Initialize OpenTelemetry with Phoenix collector.
 
-    Uses arize-phoenix-otel's register() function which handles:
-    - TracerProvider setup
-    - Span exporter configuration (gRPC to Phoenix)
-    - Environment variable reading (PHOENIX_COLLECTOR_ENDPOINT, PHOENIX_PROJECT_NAME)
+    Configures two dedicated TracerProviders via ``phoenix.otel.register``:
+    - Chat/agent project (``PHOENIX_PROJECT_NAME``, default ``"aevom"``)
+    - Ops/background project (``PHOENIX_OPS_PROJECT_NAME``, default ``"aevom-ops"``)
+
+    Both providers use ``batch=True`` (non-blocking BatchSpanProcessor) and
+    ``set_global_tracer_provider=False`` so third-party libraries with native
+    OTel support (such as FastAPI >= 0.142) never export unsolicited spans
+    into Phoenix.
 
     Returns:
-        The configured Tracer instance.
+        The configured chat/agent Tracer instance.
     """
-    global _tracer, _tracer_provider, _initialized, _meter, _token_counter
+    global _tracer, _tracer_provider, _ops_tracer, _ops_tracer_provider
+    global _initialized, _meter, _token_counter
 
     if _initialized:
         return _tracer
@@ -123,25 +136,44 @@ def init_telemetry() -> Tracer:
         from phoenix.otel import register
 
         project_name = os.environ.get("PHOENIX_PROJECT_NAME", "aevom")
+        ops_project_name = os.environ.get("PHOENIX_OPS_PROJECT_NAME", "aevom-ops")
 
         logger.info(f"Initializing OpenTelemetry with Phoenix endpoint: {endpoint}")
 
-        # Register with Phoenix - this sets up the global TracerProvider
         tracer_provider = register(
             project_name=project_name,
             endpoint=endpoint,
+            batch=True,
+            set_global_tracer_provider=False,
         )
         _tracer_provider = tracer_provider
-
-        # Get our tracer from the provider
         _tracer = trace.get_tracer(
             "aevom",
             tracer_provider=tracer_provider,
         )
+
+        if ops_project_name == project_name:
+            _ops_tracer_provider = tracer_provider
+            _ops_tracer = _tracer
+        else:
+            ops_provider = register(
+                project_name=ops_project_name,
+                endpoint=endpoint,
+                batch=True,
+                set_global_tracer_provider=False,
+            )
+            _ops_tracer_provider = ops_provider
+            _ops_tracer = trace.get_tracer(
+                "aevom.ops",
+                tracer_provider=ops_provider,
+            )
+
         _initialized = True
 
         logger.info(
-            f"OpenTelemetry initialized successfully for project: {project_name}"
+            "OpenTelemetry initialized successfully for projects: chat=%s, ops=%s",
+            project_name,
+            ops_project_name,
         )
 
     except ImportError as e:
@@ -149,25 +181,34 @@ def init_telemetry() -> Tracer:
             f"Failed to import phoenix.otel: {e}. "
             "Telemetry will be disabled. Install arize-phoenix-otel to enable."
         )
-        _tracer = trace.get_tracer("aevom")  # NoOp tracer
+        _tracer = trace.NoOpTracer()
+        _ops_tracer = trace.NoOpTracer()
         _initialized = True
     except Exception as e:
         logger.exception(f"Failed to initialize telemetry: {e}")
-        _tracer = trace.get_tracer("aevom")  # NoOp tracer
+        _tracer = trace.NoOpTracer()
+        _ops_tracer = trace.NoOpTracer()
         _initialized = True
 
-    # Metrics — separate try/except so a metrics failure doesn't kill tracing
+    # Metrics — separate try/except so a metrics failure doesn't kill tracing.
+    # Exported only to a collector that takes them (AEVOM_OTEL_METRICS_ENDPOINT):
+    # Phoenix accepts traces only, and exporting there failed every minute with
+    # UNIMPLEMENTED. Numbers that matter are span attributes instead.
     try:
         from opentelemetry.sdk.metrics import MeterProvider
         from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
-        from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
-            OTLPMetricExporter,
-        )
 
-        metric_reader = PeriodicExportingMetricReader(
-            OTLPMetricExporter(endpoint=endpoint, insecure=True)
-        )
-        meter_provider = MeterProvider(metric_readers=[metric_reader])
+        metrics_endpoint = os.environ.get("AEVOM_OTEL_METRICS_ENDPOINT", "").strip()
+        readers = []
+        if metrics_endpoint:
+            from opentelemetry.exporter.otlp.proto.grpc.metric_exporter import (
+                OTLPMetricExporter,
+            )
+
+            readers.append(PeriodicExportingMetricReader(
+                OTLPMetricExporter(endpoint=metrics_endpoint, insecure=True)
+            ))
+        meter_provider = MeterProvider(metric_readers=readers)
         otel_metrics.set_meter_provider(meter_provider)
         _meter = otel_metrics.get_meter("aevom")
         _token_counter = _meter.create_counter(
@@ -188,15 +229,80 @@ def init_telemetry() -> Tracer:
 
 
 def get_tracer() -> Tracer:
-    """Get the global tracer instance, initializing if needed.
+    """Get the chat/agent tracer instance, initializing if needed.
 
     Returns:
-        The Tracer instance for creating spans.
+        The Tracer instance for interactive chat/agent spans.
     """
     global _tracer
-    if _tracer is None:
+    if not _initialized or _tracer is None:
         init_telemetry()
-    return _tracer
+    return _tracer if _tracer is not None else trace.NoOpTracer()
+
+
+def get_ops_tracer() -> Tracer:
+    """Get the ops/background tracer instance (``PHOENIX_OPS_PROJECT_NAME``).
+
+    Returns:
+        The Tracer instance for out-of-band infra, reconciler, and background spans.
+    """
+    if not _initialized:
+        init_telemetry()
+    return _ops_tracer if _ops_tracer is not None else trace.NoOpTracer()
+
+
+def active_tracer() -> Tracer:
+    """Return the tracer bound to the current execution scope.
+
+    Inside ``ops_trace_scope()``, returns the ops tracer so shared helpers
+    (such as ``LLMClient.complete()`` during post-turn compaction) keep child
+    spans in the same Phoenix project as their parent. Outside an explicit
+    scope, delegates to ``get_tracer()``.
+    """
+    scoped = _active_tracer.get()
+    return scoped if scoped is not None else get_tracer()
+
+
+@contextmanager
+def ops_trace_scope(tracer: Optional[Tracer] = None) -> Iterator[Tracer]:
+    """Bind ``active_tracer()`` to the ops tracer for the duration of a block."""
+    chosen = tracer if tracer is not None else get_ops_tracer()
+    token = _active_tracer.set(chosen)
+    try:
+        yield chosen
+    finally:
+        _active_tracer.reset(token)
+
+
+def has_active_otel_span() -> bool:
+    """Return True when OpenTelemetry's ambient context carries a valid span."""
+    try:
+        current = trace.get_current_span()
+        if current is None:
+            return False
+        sc = current.get_span_context()
+        return bool(sc is not None and sc.is_valid)
+    except Exception:
+        return False
+
+
+def resolve_parent_context(parent_span: Optional[Any] = None) -> Optional[Any]:
+    """Resolve the OTel ``context`` kwarg for starting a child span.
+
+    Priority:
+    1. Explicit ``parent_span`` (for callers crossing threads/tasks manually).
+    2. Ambient OTel active span — returning ``None`` lets OTel parent directly
+       under ``trace.get_current_span()`` (covering ``tool.*``, ``context.compaction``,
+       workflow subgraphs, ``force_respond``, and W3C ``traceparent``).
+    3. Legacy fallback to ``_current_iteration_span`` / ``_current_chat_span``
+       for callers or tests that use mock spans without valid OTel SpanContexts.
+    """
+    if parent_span is not None:
+        return trace.set_span_in_context(parent_span)
+    if has_active_otel_span():
+        return None
+    fallback = get_current_iteration_span() or get_current_chat_span()
+    return trace.set_span_in_context(fallback) if fallback is not None else None
 
 
 def get_token_counter() -> Optional[otel_metrics.Counter]:
@@ -205,22 +311,30 @@ def get_token_counter() -> Optional[otel_metrics.Counter]:
 
 
 def flush_spans(timeout_ms: int = 10000) -> bool:
-    """Force-flush all pending spans to the collector.
+    """Force-flush all pending spans to the collector across chat and ops providers.
 
     Must be called after ending spans and before annotating them via the
     Phoenix REST API, otherwise the spans may not exist in Phoenix yet
     (OTel's BatchSpanProcessor queues exports).
 
     Returns:
-        True if flush succeeded, False if no provider or flush failed.
+        True if every configured provider flushed cleanly, False otherwise.
     """
-    if _tracer_provider is not None and hasattr(_tracer_provider, "force_flush"):
+    providers = []
+    for provider in (_tracer_provider, _ops_tracer_provider):
+        if provider is not None and hasattr(provider, "force_flush") and provider not in providers:
+            providers.append(provider)
+    if not providers:
+        return False
+    ok = True
+    for provider in providers:
         try:
-            return _tracer_provider.force_flush(timeout_ms)
+            if not provider.force_flush(timeout_ms):
+                ok = False
         except Exception:
             logger.exception("force_flush failed")
-            return False
-    return False
+            ok = False
+    return ok
 
 
 def set_current_chat_span(span: Optional[Span]) -> None:
@@ -335,12 +449,92 @@ def set_io(
         _safe_set(span, "output.mime_type", mime)
 
 
+def _normalize_message_content(content: Any) -> Optional[str]:
+    if content is None:
+        return None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            else:
+                parts.append(json.dumps(item, default=str))
+        return "\n".join(parts)
+    try:
+        return json.dumps(content, default=str)
+    except Exception:
+        return str(content)
+
+
+def _normalize_tool_call(tc: Any) -> Optional[tuple[Optional[str], str, str]]:
+    if not isinstance(tc, dict):
+        return None
+    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+    tc_id = tc.get("id")
+    name = tc.get("name") or fn.get("name") or ""
+    raw_args = tc.get("arguments") if "arguments" in tc else fn.get("arguments", "")
+    if raw_args is None:
+        args_str = ""
+    elif isinstance(raw_args, str):
+        args_str = raw_args
+    else:
+        try:
+            args_str = json.dumps(raw_args, default=str)
+        except Exception:
+            args_str = str(raw_args)
+    return tc_id, str(name), args_str
+
+
+def set_session_id(span: Optional[Span], session_id: Optional[str]) -> None:
+    """Set OpenInference ``session.id`` so Phoenix groups multi-turn chats in Sessions."""
+    if session_id:
+        _safe_set(span, "session.id", str(session_id))
+
+
+def set_llm_token_counts(
+    span: Optional[Span],
+    prompt_tokens: Optional[int] = None,
+    completion_tokens: Optional[int] = None,
+    *,
+    total_tokens: Optional[int] = None,
+    cache_read: Optional[int] = None,
+    cache_write: Optional[int] = None,
+    reasoning_tokens: Optional[int] = None,
+) -> None:
+    """Set OpenInference ``llm.token_count.*`` attributes on an LLM span."""
+    if span is None:
+        return
+    if prompt_tokens is not None:
+        _safe_set(span, "llm.token_count.prompt", int(prompt_tokens))
+    if completion_tokens is not None:
+        _safe_set(span, "llm.token_count.completion", int(completion_tokens))
+    if total_tokens is not None:
+        _safe_set(span, "llm.token_count.total", int(total_tokens))
+    elif prompt_tokens is not None or completion_tokens is not None:
+        _safe_set(
+            span,
+            "llm.token_count.total",
+            int(prompt_tokens or 0) + int(completion_tokens or 0),
+        )
+    if cache_read:
+        _safe_set(span, "llm.token_count.prompt_details.cache_read", int(cache_read))
+    if cache_write:
+        _safe_set(span, "llm.token_count.prompt_details.cache_write", int(cache_write))
+    if reasoning_tokens:
+        _safe_set(
+            span,
+            "llm.token_count.completion_details.reasoning",
+            int(reasoning_tokens),
+        )
+
+
 def set_input_messages(span: Optional[Span], messages: Optional[list]) -> None:
     """Flatten a chat-history list onto ``llm.input_messages.{i}.message.*``.
 
-    Each message is a dict with ``role`` (required) and any of ``content``
-    (str), ``name``, ``tool_call_id``, and ``tool_calls`` (list of
-    ``{id, name, arguments}``).
+    Accepts both OpenAI-style tool calls (``{id, function: {name, arguments}}``)
+    and flat training-style tool calls (``{id, name, arguments}``).
     """
     if span is None or not messages:
         return
@@ -349,14 +543,18 @@ def set_input_messages(span: Optional[Span], messages: Optional[list]) -> None:
             continue
         base = f"llm.input_messages.{i}.message"
         _safe_set(span, f"{base}.role", m.get("role") or "user")
-        _safe_set(span, f"{base}.content", m.get("content"))
+        _safe_set(span, f"{base}.content", _normalize_message_content(m.get("content")))
         _safe_set(span, f"{base}.name", m.get("name"))
         _safe_set(span, f"{base}.tool_call_id", m.get("tool_call_id"))
         for k, tc in enumerate(m.get("tool_calls") or []):
+            parsed = _normalize_tool_call(tc)
+            if parsed is None:
+                continue
+            tc_id, name, args_str = parsed
             tb = f"{base}.tool_calls.{k}.tool_call"
-            _safe_set(span, f"{tb}.id", tc.get("id"))
-            _safe_set(span, f"{tb}.function.name", tc.get("name", ""))
-            _safe_set(span, f"{tb}.function.arguments", tc.get("arguments", ""))
+            _safe_set(span, f"{tb}.id", tc_id)
+            _safe_set(span, f"{tb}.function.name", name)
+            _safe_set(span, f"{tb}.function.arguments", args_str)
 
 
 def set_output_message(
@@ -382,10 +580,14 @@ def set_output_message(
     if parts:
         _safe_set(span, f"{base}.content", "\n\n".join(parts))
     for k, tc in enumerate(tool_calls or []):
+        parsed = _normalize_tool_call(tc)
+        if parsed is None:
+            continue
+        tc_id, name, args_str = parsed
         tb = f"{base}.tool_calls.{k}.tool_call"
-        _safe_set(span, f"{tb}.id", tc.get("id"))
-        _safe_set(span, f"{tb}.function.name", tc.get("name", ""))
-        _safe_set(span, f"{tb}.function.arguments", tc.get("arguments", ""))
+        _safe_set(span, f"{tb}.id", tc_id)
+        _safe_set(span, f"{tb}.function.name", name)
+        _safe_set(span, f"{tb}.function.arguments", args_str)
 
 
 def set_llm_tools(span: Optional[Span], tool_schemas: Optional[list]) -> None:
@@ -400,94 +602,89 @@ def set_llm_tools(span: Optional[Span], tool_schemas: Optional[list]) -> None:
         _safe_set(span, f"llm.tools.{k}.tool.json_schema", js)
 
 
-# Type variable for preserving function signatures in decorators
-F = TypeVar("F", bound=Callable[..., Any])
+def record_llm_request_openinference(
+    span: Optional[Span],
+    *,
+    model_name: str,
+    messages: Optional[list] = None,
+    tools: Optional[list] = None,
+) -> None:
+    """Attach standard OpenInference LLM request attributes onto a span."""
+    if span is None:
+        return
+    set_span_kind(span, "LLM")
+    _safe_set(span, "llm.model_name", model_name)
+    set_input_messages(span, messages)
+    set_llm_tools(span, tools)
+    if messages:
+        # Surface the most recent non-system message in the Input column preview.
+        preview = None
+        for m in reversed(messages):
+            if isinstance(m, dict) and m.get("role") != "system":
+                preview = _normalize_message_content(m.get("content"))
+                if preview:
+                    break
+        if preview is not None:
+            set_io(span, input_value=preview)
 
 
-def trace_llm_call(operation: str = "llm.call") -> Callable[[F], F]:
-    """Decorator to trace LLM API calls.
-
-    Args:
-        operation: Name of the operation (e.g., "llm.complete", "llm.stream")
-
-    Returns:
-        Decorated function with tracing.
-    """
-
-    def decorator(func: F) -> F:
-        @wraps(func)
-        def wrapper(*args, **kwargs):
-            tracer = get_tracer()
-
-            # Get parent span context (iteration span if available, else chat span)
-            parent = get_current_iteration_span() or get_current_chat_span()
-            context = trace.set_span_in_context(parent) if parent else None
-
-            with tracer.start_as_current_span(operation, context=context) as span:
-                # Extract relevant attributes from kwargs or args
-                if args and hasattr(args[0], "config"):
-                    # First arg is self (LLMClient instance)
-                    client = args[0]
-                    span.set_attribute("llm.model", client.config.name)
-
-                # Common kwargs
-                if "temperature" in kwargs and kwargs["temperature"] is not None:
-                    span.set_attribute("llm.temperature", kwargs["temperature"])
-                if "max_tokens" in kwargs and kwargs["max_tokens"] is not None:
-                    span.set_attribute("llm.max_tokens", kwargs["max_tokens"])
-                if "tools" in kwargs and kwargs["tools"]:
-                    span.set_attribute("llm.tools_count", len(kwargs["tools"]))
-
-                try:
-                    result = func(*args, **kwargs)
-
-                    # For complete() calls, record tool calls if present
-                    if hasattr(result, "tool_calls") and result.tool_calls:
-                        span.set_attribute(
-                            "llm.tool_calls_count", len(result.tool_calls)
-                        )
-                        tool_names = [
-                            tc["function"]["name"] for tc in result.tool_calls
-                        ]
-                        span.set_attribute("llm.tool_calls", ",".join(tool_names))
-
-                    if hasattr(result, "reasoning") and result.reasoning:
-                        span.set_attribute("llm.has_reasoning", True)
-
-                    span.set_status(Status(StatusCode.OK))
-                    return result
-
-                except Exception as e:
-                    span.set_status(Status(StatusCode.ERROR, str(e)))
-                    span.record_exception(e)
-                    raise
-
-        return wrapper  # type: ignore
-
-    return decorator
+def record_llm_response_openinference(
+    span: Optional[Span],
+    *,
+    content: Optional[str] = None,
+    reasoning: Optional[str] = None,
+    tool_calls: Optional[list] = None,
+    prompt_tokens: Optional[int] = None,
+    completion_tokens: Optional[int] = None,
+    cache_read: Optional[int] = None,
+    cache_write: Optional[int] = None,
+    reasoning_tokens: Optional[int] = None,
+) -> None:
+    """Attach standard OpenInference LLM response + token attributes onto a span."""
+    if span is None:
+        return
+    set_output_message(
+        span,
+        reasoning=reasoning,
+        content=content,
+        tool_calls=tool_calls,
+    )
+    set_llm_token_counts(
+        span,
+        prompt_tokens=prompt_tokens,
+        completion_tokens=completion_tokens,
+        cache_read=cache_read,
+        cache_write=cache_write,
+        reasoning_tokens=reasoning_tokens,
+    )
+    output_preview: Any = None
+    if content:
+        output_preview = content
+    elif tool_calls:
+        names = [
+            parsed[1]
+            for tc in tool_calls
+            if (parsed := _normalize_tool_call(tc)) is not None and parsed[1]
+        ]
+        output_preview = f"tool_calls: {', '.join(names)}" if names else tool_calls
+    elif reasoning:
+        output_preview = reasoning
+    if output_preview is not None:
+        set_io(span, output_value=output_preview)
 
 
 def trace_tool_execution(tool_name: str, arguments: dict[str, Any]) -> Span:
     """Create a span for tool execution.
-
-    This is meant to be used as a context manager:
-
-        with trace_tool_execution("my_tool", args) as span:
-            result = await tool.execute(args)
-            span.set_attribute("tool.result_type", result.content_type.value)
 
     Args:
         tool_name: Name of the tool being executed.
         arguments: Tool arguments (will be serialized as attributes).
 
     Returns:
-        The span context manager.
+        The started span.
     """
-    tracer = get_tracer()
-
-    # Get parent span context (iteration span if available)
-    parent = get_current_iteration_span() or get_current_chat_span()
-    context = trace.set_span_in_context(parent) if parent else None
+    tracer = active_tracer()
+    context = resolve_parent_context()
 
     span = tracer.start_span(f"tool.{tool_name}", context=context)
     span.set_attribute("tool.name", tool_name)
@@ -526,13 +723,10 @@ def trace_tool_execution(tool_name: str, arguments: dict[str, Any]) -> Span:
 class ChatSpanContext:
     """Context manager for chat request spans.
 
-    Creates a root span for the entire chat request and manages
-    the context for child spans.
-
-    Example:
-        async with ChatSpanContext(user_message) as chat_span:
-            # All operations within will be children of chat_span
-            ...
+    Creates a root ``chat_request`` span for the entire chat turn, attaches it
+    to OpenTelemetry's ambient context so standard ``start_as_current_span()``
+    calls nest underneath it automatically, and records both Aevom custom
+    attributes and OpenInference semantic conventions (including ``session.id``).
     """
 
     def __init__(
@@ -541,23 +735,12 @@ class ChatSpanContext:
         model_name: Optional[str] = None,
         session_id: Optional[str] = None,
     ):
-        """Initialize chat span context.
-
-        Args:
-            user_message: The user's chat message (stored in full).
-            model_name: Optional LLM model name.
-            session_id: The session this turn belongs to. Recorded because it
-                is the only stable key that joins a trace back to whatever
-                drove it -- a benchmark task, an eval case, a support report.
-                Without it the only handle is the message text, and matching
-                on a prefix of that is both fragile and ambiguous the moment
-                two runs send the same prompt.
-        """
         self.user_message = user_message or ""  # Full message, no truncation
         self.model_name = model_name
         self.session_id = session_id
         self.span: Optional[Span] = None
         self._token = None
+        self._otel_token = None
 
     def __enter__(self) -> Span:
         tracer = get_tracer()
@@ -571,7 +754,20 @@ class ChatSpanContext:
         if self.model_name:
             self.span.set_attribute("llm.model", self.model_name)
 
-        # Set as current chat span for child spans
+        # OpenInference: render as an AGENT root trace grouped into Sessions.
+        set_span_kind(self.span, "AGENT")
+        set_io(self.span, input_value=self.user_message)
+        set_session_id(self.span, self.session_id)
+        _safe_set(self.span, "llm.model_name", self.model_name)
+
+        # Attach to OTel ambient context AND legacy ContextVar so every
+        # downstream span (standard OTel or legacy) inherits chat_request.
+        try:
+            self._otel_token = otel_context.attach(
+                trace.set_span_in_context(self.span)
+            )
+        except Exception:
+            self._otel_token = None
         self._token = _current_chat_span.set(self.span)
         return self.span
 
@@ -586,14 +782,29 @@ class ChatSpanContext:
                 or (isinstance(exc_val, asyncio.CancelledError) if exc_val else False)
             )
             if is_normal_exit:
-                self.span.set_status(Status(StatusCode.OK))
+                current_status = getattr(self.span, "status", None)
+                if getattr(current_status, "status_code", None) != StatusCode.ERROR:
+                    self.span.set_status(Status(StatusCode.OK))
             else:
                 self.span.set_status(Status(StatusCode.ERROR, str(exc_val)))
                 self.span.record_exception(exc_val)
             self.span.end()
 
-        # Reset context
-        _current_chat_span.set(None)
+        if self._otel_token is not None:
+            try:
+                otel_context.detach(self._otel_token)
+            except Exception:
+                pass
+            self._otel_token = None
+
+        if self._token is not None:
+            try:
+                _current_chat_span.reset(self._token)
+            except ValueError:
+                _current_chat_span.set(None)
+            self._token = None
+        else:
+            _current_chat_span.set(None)
         return False  # Don't suppress exceptions
 
     async def __aenter__(self) -> Span:
@@ -606,38 +817,51 @@ class ChatSpanContext:
 class IterationSpanContext:
     """Context manager for reasoning iteration spans.
 
-    Creates a child span for each iteration of the tool-calling loop.
+    Creates a child ``reasoning_iteration.N`` span (OpenInference kind ``CHAIN``)
+    for each iteration of the tool-calling loop.
 
-    Example:
-        async with IterationSpanContext(iteration=1) as iter_span:
-            response = client.complete(...)
-            ...
+    When ``attach_otel=True`` (the default for synchronous/direct ``with`` usage),
+    attaches the span to OpenTelemetry's ambient context for the block lifetime.
+    ``TurnTraceScope`` passes ``attach_otel=False`` when opening an iteration
+    that spans multiple LangGraph nodes, and activates it per node with
+    ``trace.use_span(span, end_on_exit=False)`` so attach/detach always occur in
+    the same coroutine context.
     """
 
-    def __init__(self, iteration: int):
-        """Initialize iteration span context.
-
-        Args:
-            iteration: The iteration number (1-based).
-        """
+    def __init__(
+        self,
+        iteration: int,
+        *,
+        parent_span: Optional[Span] = None,
+        attach_otel: bool = True,
+    ):
         self.iteration = iteration
+        self._parent_span = parent_span
+        self._attach_otel = attach_otel
         self.span: Optional[Span] = None
         self._token = None
+        self._otel_token = None
 
     def __enter__(self) -> Span:
-        tracer = get_tracer()
+        tracer = active_tracer()
 
-        # Parent is the chat span
-        parent = get_current_chat_span()
-        context = trace.set_span_in_context(parent) if parent else None
+        parent = self._parent_span or get_current_chat_span()
+        context = trace.set_span_in_context(parent) if parent is not None else None
 
         self.span = tracer.start_span(
             f"reasoning_iteration.{self.iteration}", context=context
         )
         self.span.set_attribute("iteration.number", self.iteration)
+        set_span_kind(self.span, "CHAIN")
 
-        # Set as current iteration span for child spans (LLM calls, tools)
-        self._token = _current_iteration_span.set(self.span)
+        if self._attach_otel:
+            try:
+                self._otel_token = otel_context.attach(
+                    trace.set_span_in_context(self.span)
+                )
+            except Exception:
+                self._otel_token = None
+            self._token = _current_iteration_span.set(self.span)
         return self.span
 
     def __exit__(self, exc_type, exc_val, exc_tb):
@@ -651,14 +875,30 @@ class IterationSpanContext:
                 or (isinstance(exc_val, asyncio.CancelledError) if exc_val else False)
             )
             if is_normal_exit:
-                self.span.set_status(Status(StatusCode.OK))
+                current_status = getattr(self.span, "status", None)
+                if getattr(current_status, "status_code", None) != StatusCode.ERROR:
+                    self.span.set_status(Status(StatusCode.OK))
             else:
                 self.span.set_status(Status(StatusCode.ERROR, str(exc_val)))
                 self.span.record_exception(exc_val)
             self.span.end()
 
-        # Reset iteration context (but keep chat span)
-        _current_iteration_span.set(None)
+        if self._otel_token is not None:
+            try:
+                otel_context.detach(self._otel_token)
+            except Exception:
+                pass
+            self._otel_token = None
+
+        if self._attach_otel:
+            if self._token is not None:
+                try:
+                    _current_iteration_span.reset(self._token)
+                except ValueError:
+                    _current_iteration_span.set(None)
+                self._token = None
+            else:
+                _current_iteration_span.set(None)
         return False
 
     async def __aenter__(self) -> Span:
@@ -669,13 +909,17 @@ class IterationSpanContext:
 
 
 def add_span_event(name: str, attributes: Optional[dict[str, Any]] = None) -> None:
-    """Add an event to the current span (iteration or chat).
+    """Add an event to the current active span (OTel ambient, iteration, or chat).
 
     Args:
         name: Event name.
         attributes: Optional event attributes.
     """
-    span = get_current_iteration_span() or get_current_chat_span()
+    span: Optional[Span] = None
+    if has_active_otel_span():
+        span = trace.get_current_span()
+    if span is None:
+        span = get_current_iteration_span() or get_current_chat_span()
     if span:
         span.add_event(name, attributes=attributes or {})
 

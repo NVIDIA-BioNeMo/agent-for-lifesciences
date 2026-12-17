@@ -1,0 +1,134 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+
+{{- /*
+The OpenMM md service. One replica, always: it owns a local job queue and the
+state of the run in progress, so a second replica would split jobs between two
+queues that cannot see each other (the backend asks the instance that accepted
+a job about it). Recreate, not RollingUpdate, for the same reason, and because
+the new pod needs the old one's GPU.
+
+The work dir is an emptyDir on the GPU node. Longhorn has no CSI plugin there,
+so a PVC could not attach. That is enough for resume: the emptyDir survives a
+container restart (the md service resumes from its local checkpoint, losing at
+most a checkpoint interval), and when the pod itself is replaced the backend
+resumes the job from its last stored chunk (losing at most a chunk).
+*/ -}}
+{{- if .Values.md.enabled }}
+{{- if not .Values.config.MD_SERVICE_URL }}
+{{- fail "md.enabled is true but config.MD_SERVICE_URL is not set, so the api would never call it. Set config.MD_SERVICE_URL: http://md:8000." }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: md
+  labels:
+    {{- include "aevom.labels" (dict "root" $ "name" "md") | nindent 4 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: md
+  template:
+    metadata:
+      labels:
+        app: md
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with (include "aevom.gpuScheduling" .Values.md.gpu | trim) }}
+      {{- . | nindent 6 }}
+      {{- end }}
+      # A run reports progress and checkpoints on its own schedule; there is no
+      # drain to wait for beyond letting the process exit.
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: md
+          image: {{ include "aevom.image" (dict "root" $ "component" (ternary "md-gpu" "md" .Values.md.gpu.enabled)) }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - containerPort: 8000
+          env:
+            - name: LOG_LEVEL
+              valueFrom:
+                configMapKeyRef:
+                  name: aevom-config
+                  key: LOG_LEVEL
+            - name: MD_WORK_DIR
+              value: /work
+            {{- if .Values.phoenix.enabled }}
+            # Run and phase spans, over OTLP/HTTP; Phoenix files them under the
+            # ops project alongside reconciler job.* spans (separate from chat).
+            - name: MD_OTLP_TRACES_ENDPOINT
+              value: http://phoenix:6006/v1/traces
+            - name: PHOENIX_OPS_PROJECT_NAME
+              value: {{ .Values.apiEnv.PHOENIX_OPS_PROJECT_NAME | default "aevom-ops" | quote }}
+            {{- end }}
+            {{- range $key, $value := .Values.md.env }}
+            - name: {{ $key }}
+              value: {{ $value | quote }}
+            {{- end }}
+          # Runs last hours. /health is served by uvicorn while the simulation
+          # runs on its worker thread, but a restart throws the run back to its
+          # last checkpoint, so liveness is as slack as vina's.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 10
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 6
+          resources:
+            {{- include "aevom.gpuResources" (dict "resources" .Values.md.resources "gpu" .Values.md.gpu) | nindent 12 }}
+          volumeMounts:
+            - name: work
+              mountPath: /work
+      volumes:
+        - name: work
+          emptyDir:
+            sizeLimit: {{ .Values.md.workDir.sizeLimit }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: md
+  labels:
+    {{- include "aevom.labels" (dict "root" $ "name" "md") | nindent 4 }}
+spec:
+  selector:
+    app: md
+  ports:
+    - port: 8000
+      targetPort: 8000
+{{- end }}

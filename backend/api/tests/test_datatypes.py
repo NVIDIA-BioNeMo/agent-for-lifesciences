@@ -89,9 +89,9 @@ class TestResolve:
 
 
 class TestTextVersusBinary:
-    def test_the_binary_types_are_exactly_array_and_png(self):
+    def test_the_binary_types_are_exactly_array_png_and_the_trajectories(self):
         binary = {dt.value for dt, info in DATA_TYPE_INFO.items() if not info.is_text}
-        assert binary == {"array", "png"}
+        assert binary == {"array", "png", "dcd", "xtc", "mtz", "ccp4"}
 
     @pytest.mark.parametrize(
         "value",

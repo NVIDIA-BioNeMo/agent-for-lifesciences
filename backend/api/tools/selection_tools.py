@@ -25,6 +25,8 @@ stored structure, so they work with the viewer closed, in an eval, and in
 training; the viewer is only told to *show* the result.
 """
 
+import asyncio
+import hashlib
 import json
 import logging
 from typing import Any, Optional
@@ -138,6 +140,46 @@ class _SelectionTool(BaseTool):
         )
 
 
+def _atom_address(residue: dict[str, Any]) -> Optional[tuple[str, str, int, str, str]]:
+    """Return ``(numbering, chain, seq, ins_code, entity_type)`` for viewer addressing.
+
+    Polymers use label ids (matching Mol*'s polymer PickSet). Non-polymers and
+    waters have ``label_seq_id = 0`` in mmCIF and ``None`` in PDB parsing, so
+    they are addressed by author ids (``auth_asym_id`` / ``auth_seq_id``) to
+    avoid collapsing distinct waters onto ``(chain, 0)``.
+    """
+    entity_type = str(residue.get("entityType") or "polymer")
+    label_chain = residue.get("chainId")
+    label_seq = residue.get("seqNumber")
+    if entity_type == "polymer" and label_chain is not None and isinstance(label_seq, int) and label_seq > 0:
+        return ("label", str(label_chain), label_seq, "", entity_type)
+
+    auth_chain = residue.get("authChainId") if residue.get("authChainId") is not None else label_chain
+    auth_seq = residue.get("authSeqNumber") if residue.get("authSeqNumber") is not None else label_seq
+    ins_code = str(residue.get("insCode") or "").strip()
+    if auth_chain is None or auth_seq is None:
+        return None
+    if entity_type == "polymer":
+        return ("label", str(auth_chain), int(auth_seq), "", entity_type)
+    return ("auth", str(auth_chain), int(auth_seq), ins_code, entity_type)
+
+
+def _entry_from_address(
+    addr: tuple[str, str, int, str, str],
+    atom_name: Optional[str] = None,
+) -> dict[str, Any]:
+    numbering, chain, seq, ins_code, entity_type = addr
+    entry: dict[str, Any] = {"chain": chain, "seq": seq}
+    if atom_name is not None:
+        entry["name"] = atom_name
+    if numbering == "auth":
+        entry["numbering"] = "auth"
+        if ins_code:
+            entry["insCode"] = ins_code
+        entry["entityType"] = entity_type
+    return entry
+
+
 def show_event(
     reference: str,
     atoms: list[dict[str, Any]],
@@ -150,37 +192,46 @@ def show_event(
 ) -> dict[str, Any]:
     """The viewer event that displays a selection.
 
-    Residues travel as *label* ids, which is what the viewer's loci are built
-    from; no MolQL is generated or parsed on the way. Residues with only some
-    of their atoms selected travel as ``atoms`` (chain, seq, atom name) instead
-    of in ``residues``.
+    Polymer residues travel as *label* ids; non-polymer and water residues
+    travel with ``numbering="auth"`` (author chain + seq + optional insCode)
+    so mmCIF waters do not collide on ``label_seq_id = 0``. Residues with only
+    some of their atoms selected travel in ``atoms`` instead of ``residues``.
     """
-    seen: set[tuple[str, int]] = set()
+    seen: set[tuple[str, str, int, str]] = set()
     residues: list[dict[str, Any]] = []
+    addr_keys: list[tuple[str, str, int, str]] = []
     for atom in atoms:
-        residue = atom.get("residue") or {}
-        chain, number = residue.get("chainId"), residue.get("seqNumber")
-        if chain is None or number is None or (chain, number) in seen:
+        addr = _atom_address(atom.get("residue") or {})
+        if addr is None:
             continue
-        seen.add((chain, number))
-        residues.append({"chain": chain, "seq": number})
+        key = addr[:4]
+        if key in seen:
+            continue
+        seen.add(key)
+        addr_keys.append(key)
+        residues.append(_entry_from_address(addr))
 
     # A residue with only some of its atoms selected is shown atom by atom, so
     # the viewer does not light up atoms nobody chose. Whole residues stay
     # residues, which is far fewer things to send and to select.
-    partial = {
-        (r.label_chain, r.label_seq)
-        for r in residues_from_atoms(atoms)
-        if r.partial and r.label_seq is not None
-    }
+    partial_keys: set[tuple[str, str, int, str]] = set()
+    for r in residues_from_atoms(atoms):
+        if not r.partial:
+            continue
+        if r.entity_type == "polymer" and r.label_seq is not None and r.label_seq > 0:
+            partial_keys.add(("label", r.label_chain, r.label_seq, ""))
+        else:
+            partial_keys.add(("auth", r.auth_chain, r.auth_seq, r.ins_code))
+
     shown_atoms: list[dict[str, Any]] = []
-    if partial:
+    if partial_keys:
         for atom in atoms:
-            residue = atom.get("residue") or {}
-            key = (residue.get("chainId"), residue.get("seqNumber"))
-            if key in partial and atom.get("name"):
-                shown_atoms.append({"chain": key[0], "seq": key[1], "name": atom["name"]})
-        residues = [r for r in residues if (r["chain"], r["seq"]) not in partial]
+            addr = _atom_address(atom.get("residue") or {})
+            if addr is not None and addr[:4] in partial_keys and atom.get("name"):
+                shown_atoms.append(_entry_from_address(addr, atom_name=atom["name"]))
+        residues = [
+            entry for entry, key in zip(residues, addr_keys) if key not in partial_keys
+        ]
 
     event: dict[str, Any] = {
         "type": "show_selection",
@@ -245,7 +296,7 @@ class SelectResiduesTool(_SelectionTool):
             "function": {
                 "name": "select_residues",
                 "description": (
-                    "Select specific residues of a structure by chain and number, "
+                    "Select specific residues of a structure by chain and number, or use hotspot_proposal to propose a compact interface or surface patch on native mmCIF with exact sequence mapping. "
                     "without running a MolQL query. Creates the same kind of "
                     "selection_* reference as a selection the user picks in the "
                     "viewer, and shows it to them. Prefer this over structure_query "
@@ -269,6 +320,25 @@ class SelectResiduesTool(_SelectionTool):
                         "chain": {
                             "type": "string",
                             "description": "Chain id, in the same numbering system as 'numbering'.",
+                        },
+                        "hotspot_proposal": {
+                            "type": "object", "additionalProperties": False,
+                            "description": "Propose a compact geometric patch on a validated native mmCIF chain. Shows exact representative atoms for user confirmation; does not authorize generation. Omit residues/atoms/numbering at the top level.",
+                            "properties": {
+                                "sequence_ref": {"type": "string", "description": "Expected observed-chain sequence from this session.", "x-aevom-reference": {"data_type": "sequence"}},
+                                "partner_chain": {"type": "string", "description": "Native protein partner author chain, if the requested interface is known."},
+                                "count": {"type": "integer", "minimum": 1, "maximum": 4, "default": 3},
+                                "candidates": {"type": "array", "minItems": 1, "maxItems": 500, "items": {
+                                    "type": "object", "additionalProperties": False, "required": ["number", "amino_acid"],
+                                    "properties": {"number": {"type": "integer"}, "insertion_code": {"type": "string"}, "amino_acid": {"type": "string"}}}},
+                                "numbering": {"type": "string", "enum": ["author", "observed", "canonical"]},
+                                "canonical_sequence_ref": {"type": "string", "x-aevom-reference": {"data_type": "sequence"}},
+                                "evidence": {"type": "array", "maxItems": 12, "items": {
+                                    "type": "object", "additionalProperties": False,
+                                    "required": ["source_url", "accession", "taxon_id", "claim"], "properties": {
+                                        "source_url": {"type": "string"}, "accession": {"type": "string"},
+                                        "taxon_id": {"type": "integer"}, "claim": {"type": "string"}}}},
+                            }, "required": ["sequence_ref"],
                         },
                         "residues": {
                             "type": "array",
@@ -306,13 +376,23 @@ class SelectResiduesTool(_SelectionTool):
                             "type": "boolean",
                             "description": "Show and focus the selection in the viewer. Default true.",
                         },
+                        "include_waters": {
+                            "type": "boolean",
+                            "description": (
+                                "Allow selecting water (HOH) residues on mixed polymer+water chains. "
+                                "Water-only chains (such as chain S) and 'HOH161'-prefixed specs "
+                                "automatically include waters."
+                            ),
+                        },
                     },
-                    "required": ["structure_ref", "chain", "residues"],
+                    "required": ["structure_ref", "chain"],
                 },
             },
         }
 
     async def execute(self, arguments: dict[str, Any]) -> ToolResult:
+        if arguments.get("hotspot_proposal") is not None:
+            return await self._propose_hotspots(arguments)
         structure_ref = (arguments.get("structure_ref") or "").strip()
         chain = str(arguments.get("chain") or "").strip()
         items = arguments.get("residues")
@@ -332,6 +412,7 @@ class SelectResiduesTool(_SelectionTool):
                 spans,
                 numbering=arguments.get("numbering") or "author",
                 atom_names=arguments.get("atoms") or None,
+                include_waters=bool(arguments.get("include_waters", False)),
             )
         except SelectionError as exc:
             return ToolResult.error(str(exc))
@@ -360,6 +441,96 @@ class SelectResiduesTool(_SelectionTool):
                 show_event(stored["reference"], payload, name=name, pdb_ref=structure_ref)
             ]
         return ToolResult.text(text, metadata=metadata)
+
+
+    async def _propose_hotspots(self, arguments: dict[str, Any]) -> ToolResult:
+        from .hotspot_geometry import map_epitope, propose_hotspots, validate_evidence
+        from .structure_mapping import native_identity, observed_chain
+
+        if any(arguments.get(key) is not None for key in ("residues", "atoms", "numbering", "include_waters")):
+            return ToolResult.invalid_arguments("Use hotspot_proposal alone with an author chain; omit ordinary residue-selection options")
+        options = arguments["hotspot_proposal"]
+        allowed = {"sequence_ref", "partner_chain", "count", "candidates", "numbering", "canonical_sequence_ref", "evidence"}
+        if not isinstance(options, dict) or set(options) - allowed:
+            return ToolResult.invalid_arguments("Use only documented hotspot_proposal options")
+        session = self._session_id or getattr(self._storage, "session_id", None)
+        async def read(ref, kinds):
+            if not session or not isinstance(ref, str) or self._storage.get_data_type(ref) not in kinds:
+                raise ValueError("Expected a current-session sequence or native structure reference")
+            content, meta = await self._storage.retrieve_with_metadata(ref)
+            return content, meta or {}
+
+        try:
+            structure_ref = arguments.get("structure_ref")
+            chain = arguments.get("chain")
+            if not isinstance(chain, str) or not chain.strip():
+                raise ValueError("Specify a nonempty author chain")
+            native, _ = await read(structure_ref, {"mmcif", "cif", "annotated_cif", "pdb"})
+            sequence, _ = await read(options.get("sequence_ref"), {"sequence"})
+            canonical, canonical_meta = None, {}
+            if options.get("canonical_sequence_ref"):
+                canonical, canonical_meta = await read(options["canonical_sequence_ref"], {"sequence"})
+
+            def compute():
+                partner = options.get("partner_chain")
+                if partner is not None and (not isinstance(partner, str) or not partner.strip()):
+                    raise ValueError("partner_chain must be a nonempty author chain")
+                info = observed_chain(native, chain, partner or "")
+                if sequence.decode("ascii") != info["sequence"]:
+                    raise ValueError("Expected sequence does not exactly match the observed native chain")
+                identity = native_identity(native, info["target_label_chain"])
+                evidence = validate_evidence(options.get("evidence", []), identity)
+                explicit = options.get("candidates") is not None
+                numbering = options.get("numbering")
+                if (numbering or canonical is not None or evidence) and not explicit:
+                    raise ValueError("Numbering, canonical mapping and evidence require explicit residue candidates")
+                if numbering == "canonical":
+                    if (canonical is None or canonical_meta.get("primary_accession") not in identity["uniprot_accessions"]
+                            or str(canonical_meta.get("organism_id")) not in identity["taxon_ids"]):
+                        raise ValueError("Canonical accession/species must match the native target entity")
+                elif canonical is not None:
+                    raise ValueError("canonical_sequence_ref requires canonical numbering")
+                mapped = map_epitope(options["candidates"], numbering, info["residue_mapping"], info["sequence"],
+                    canonical=canonical.decode("ascii") if canonical else None) if explicit else []
+                epitope = [(r["auth_seq"], r["ins_code"]) for r in mapped] if explicit else None
+                proposal = propose_hotspots(native.decode("utf-8"), chain, partner, epitope, count=options.get("count", 3))
+                mapping = {(r["auth_seq"], r["ins_code"]): r for r in info["residue_mapping"]}
+                atoms = parse_structure_atoms(native)
+                payload = []
+                for row in proposal["selected"]:
+                    original = mapping[(row["author_residue"], row["insertion_code"])]
+                    row["sequence_index"] = original["sequence_index"]
+                    matches = [a for a in atoms if a.residue_key == (chain, row["author_residue"], row["insertion_code"])
+                        and a.label_chain == original["label_chain"] and a.label_seq == original["label_seq"]
+                        and a.comp_id == row["residue"] and a.name == row["representative_atom"]]
+                    if len(matches) != 1:
+                        raise ValueError("Representative atom does not resolve exactly once in the native structure")
+                    payload.append(matches[0].to_payload())
+                report = {"source_ref": structure_ref, "sequence_ref": options["sequence_ref"],
+                    "sha256": hashlib.sha256(native).hexdigest(), "native_identity": identity,
+                    "mapped_epitope": mapped, "canonical_sequence_ref": options.get("canonical_sequence_ref"),
+                    "numbering": numbering, "evidence": evidence, "evidence_claims_independently_verified": False,
+                    "proposal": proposal, "hotspot_indices": [r["sequence_index"] for r in proposal["selected"]],
+                    "limitations": info["warnings"] + ["Protein-only geometry ignores glycans, membranes, missing side chains and alternate conformations. A proposal is not a validated energetic hotspot or evidence of binding."]}
+                return report, payload
+
+            report, payload = await asyncio.to_thread(compute)
+            name = arguments.get("name") or "Proposed geometric hotspot atoms"
+            stored = await self._store(payload, name=name, parent=None, scope="atom",
+                summary="One native representative side-chain atom per proposed residue; requires user confirmation")
+            report["selection_ref"] = stored["reference"]
+            report_ref = await self._storage.store("json", json.dumps(report).encode(),
+                {"source": self.name, "source_ref": structure_ref, "session_id": session}, description="Geometric hotspot proposal and exact numbering provenance")
+            result = ToolResult.json_data({"selection_ref": stored["reference"], "report_ref": report_ref,
+                "hotspot_indices": report["hotspot_indices"], "selected": report["proposal"]["selected"],
+                "mode": report["proposal"]["mode"], "hypothesis": True, "requires_confirmation": True,
+                "warnings": report["limitations"]})
+            result.metadata = _lineage_metadata(stored, None)
+            if arguments.get("show", True):
+                result.metadata["visualization_events"] = [show_event(stored["reference"], payload, name=name, pdb_ref=structure_ref)]
+            return result
+        except Exception as exc:
+            return ToolResult.error(f"Cannot propose hotspot selection: {exc}")
 
 
 class CombineSelectionsTool(_SelectionTool):

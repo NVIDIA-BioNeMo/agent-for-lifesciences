@@ -30,7 +30,8 @@ from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
-from sqlalchemy.dialects import postgresql
+
+from api.alembic.helpers import column_exists, jsonb_type, table_exists
 
 revision: str = "0008"
 down_revision: Union[str, None] = "0007"
@@ -39,22 +40,14 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.add_column(
-        "data_artifacts",
-        sa.Column("provenance_json", postgresql.JSONB(), nullable=True),
-    )
-    op.add_column(
-        "data_artifacts",
-        sa.Column("units", postgresql.JSONB(), nullable=True),
-    )
-    op.add_column(
-        "data_artifacts",
-        sa.Column("uncertainty", postgresql.JSONB(), nullable=True),
-    )
-    op.add_column(
-        "data_artifacts",
-        sa.Column("validation_json", postgresql.JSONB(), nullable=True),
-    )
+    if not table_exists("data_artifacts"):
+        return
+    for col_name in ("provenance_json", "units", "uncertainty", "validation_json"):
+        if not column_exists("data_artifacts", col_name):
+            op.add_column(
+                "data_artifacts",
+                sa.Column(col_name, jsonb_type(), nullable=True),
+            )
 
 
 def downgrade() -> None:

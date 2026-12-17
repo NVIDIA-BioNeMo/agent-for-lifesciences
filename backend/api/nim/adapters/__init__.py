@@ -27,6 +27,8 @@ from typing import Optional
 from .base import NIMAdapter, NIMEndpoint
 from .rfd4_proteina import ADAPTER as RFD4_PROTEINA_ADAPTER
 from .boltz2 import ADAPTER as BOLTZ2_ADAPTER
+from .openfold3 import ADAPTER as OPENFOLD3_ADAPTER
+from .msa_search import ADAPTER as MSA_SEARCH_ADAPTER
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,8 @@ logger = logging.getLogger(__name__)
 _ADAPTERS: tuple[NIMAdapter, ...] = (
     RFD4_PROTEINA_ADAPTER,
     BOLTZ2_ADAPTER,
+    OPENFOLD3_ADAPTER,
+    MSA_SEARCH_ADAPTER,
 )
 
 

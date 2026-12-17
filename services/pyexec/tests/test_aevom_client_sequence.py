@@ -57,3 +57,7 @@ def test_load_sequence_still_parses_a_json_payload(client):
 
 def test_design_spec_prefix_is_recognised(client):
     assert client._get_data_type("design_spec_abcd1234") == "design_spec"
+
+
+def test_openmm_state_prefix_is_recognised(client):
+    assert client._get_data_type("openmm_state_abcd1234") == "openmm_state"

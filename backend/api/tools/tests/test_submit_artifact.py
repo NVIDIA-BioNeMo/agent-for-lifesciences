@@ -28,7 +28,9 @@ import pytest
 from api.artifacts.submissions import is_submission
 from api.storage.memory import InMemoryDataArtifactRepository
 from api.storage.service import DataStorageService
+from api.tools import budget
 from api.tools.base import ContentType, _session_id_ctx, _storage_ctx
+from api.tools.budget import BudgetState
 from api.tools.submit_artifact import MAX_INLINE_CHARS, SubmitArtifactTool
 
 
@@ -45,6 +47,28 @@ def tool(storage):
     yield instance
     _storage_ctx.reset(storage_token)
     _session_id_ctx.reset(session_token)
+
+
+@pytest.fixture
+def budgets(monkeypatch):
+    """Set what the submission gate sees as remaining oracle calls.
+
+    Patched rather than driven through Redis: the gate's job is to decide what
+    to do with a number, and the counter it comes from is tested elsewhere.
+    """
+
+    def configure(**remaining: int):
+        states = [
+            BudgetState(tool_name=tool, limit=15, used=15 - left)
+            for tool, left in remaining.items()
+        ]
+
+        async def fake_states(_session_id):
+            return states
+
+        monkeypatch.setattr(budget, "get_budget_states", fake_states)
+
+    return configure
 
 
 async def submission_records(storage):
@@ -150,6 +174,279 @@ class TestFailureModes:
             _storage_ctx.reset(token)
         assert result.content_type is ContentType.ERROR
         assert "Storage service not available" in result.data
+
+
+@pytest.mark.asyncio
+class TestTheCriteriaGate:
+    """Submitting a molecule you have measured as failing.
+
+    This is the single most common way a lead-optimization task was lost: of
+    twenty-three failures, thirteen printed the failing number before calling
+    submit. Prose in the tool description did not stop it, so the tool refuses.
+    """
+
+    PASSING = [
+        {"name": "molecular_weight", "value": 379.4, "max": 600},
+        {
+            "name": "cyp3a4",
+            "value": 0.3042,
+            "baseline": 0.4153,
+            "threshold": 0.1,
+            "direction": "minimize",
+        },
+        {"name": "pains", "passed": True},
+    ]
+
+    FAILING = [
+        {"name": "molecular_weight", "value": 379.4, "max": 600},
+        {
+            "name": "ames",
+            "value": 0.3489790052175522,
+            "baseline": 0.4488,
+            "threshold": 0.1,
+            "direction": "minimize",
+        },
+    ]
+
+    async def test_a_satisfied_panel_submits(self, tool, storage):
+        result = await tool.execute({"content": "CCO", "criteria": self.PASSING})
+
+        assert result.content_type is ContentType.TEXT
+        assert result.metadata["criteria_checked"] == 3
+        assert result.metadata["criteria_failed"] == []
+        assert len(await submission_records(storage)) == 1
+
+    async def test_a_satisfied_panel_names_the_tightest_margin(self, tool):
+        result = await tool.execute({"content": "CCO", "criteria": self.PASSING})
+        assert "least room to spare is cyp3a4" in result.data
+
+    async def test_a_failing_criterion_is_refused(self, tool, storage, budgets):
+        budgets(boltz2=3, admet_predict=9)
+
+        result = await tool.execute({"content": "CCO", "criteria": self.FAILING})
+
+        assert result.content_type is ContentType.ERROR
+        assert "ames" in result.data
+        # The number it failed on, at a precision that shows the shortfall.
+        assert "0.099821" in result.data
+        assert "12 budgeted oracle call(s) left" in result.data
+        assert await submission_records(storage) == []
+
+    async def test_refusal_shows_the_whole_panel(self, tool, budgets):
+        budgets(boltz2=3)
+        result = await tool.execute({"content": "CCO", "criteria": self.FAILING})
+        assert "[FAIL] ames" in result.data
+        assert "[ok  ] molecular_weight" in result.data
+
+    async def test_an_unbudgeted_session_is_still_refused(self, tool, budgets):
+        budgets()  # no budgets configured at all
+        result = await tool.execute({"content": "CCO", "criteria": self.FAILING})
+        assert result.content_type is ContentType.ERROR
+        assert "no oracle call budget" in result.data
+
+    async def test_an_exhausted_budget_submits_with_the_failure_recorded(
+        self, tool, storage, budgets
+    ):
+        # Nothing is gained by refusing an agent that cannot measure again --
+        # that ends the task with no answer at all, which scores worse than a
+        # documented near miss.
+        budgets(boltz2=0, admet_predict=0)
+
+        result = await tool.execute({"content": "CCO", "criteria": self.FAILING})
+
+        assert result.content_type is ContentType.TEXT
+        assert result.metadata["criteria_failed"] == ["ames"]
+        assert "because the search is over" in result.data
+        assert len(await submission_records(storage)) == 1
+
+    async def test_an_override_submits_and_says_so(self, tool, storage, budgets):
+        budgets(boltz2=5)
+
+        result = await tool.execute(
+            {
+                "content": "CCO",
+                "criteria": self.FAILING,
+                "submit_despite_failures": True,
+                "notes": "closest of 240 screened",
+            }
+        )
+
+        assert result.content_type is ContentType.TEXT
+        assert result.metadata["criteria_failed"] == ["ames"]
+        assert len(await submission_records(storage)) == 1
+
+    async def test_an_override_names_the_budget_it_left_unspent(
+        self, tool, budgets
+    ):
+        budgets(boltz2=5, admet_predict=11)
+
+        result = await tool.execute(
+            {
+                "content": "CCO",
+                "criteria": self.FAILING,
+                "submit_despite_failures": True,
+            }
+        )
+
+        assert "16 oracle call(s) were still available" in result.data
+
+    async def test_an_exhausted_override_is_not_lectured(self, tool, budgets):
+        budgets(boltz2=0, admet_predict=0)
+
+        result = await tool.execute({"content": "CCO", "criteria": self.FAILING})
+
+        assert "still available" not in result.data
+
+    async def test_the_record_keeps_the_verdicts(self, tool, storage, budgets):
+        budgets(boltz2=5)
+        result = await tool.execute(
+            {
+                "content": "CCO",
+                "criteria": self.FAILING,
+                "submit_despite_failures": True,
+            }
+        )
+
+        body = json.loads(
+            await storage.retrieve(result.metadata["submission_record_ref"])
+        )
+        recorded = {entry["name"]: entry["passed"] for entry in body["criteria"]}
+        assert recorded == {"molecular_weight": True, "ames": False}
+
+    async def test_a_one_sided_tolerance_is_not_a_window(self, tool):
+        # The molecule smdd_004_CA2_4 discarded: solubility improved well past
+        # the tolerance, which a "decrease tolerance" does not penalise.
+        result = await tool.execute(
+            {
+                "content": "CCO",
+                "criteria": [
+                    {
+                        "name": "solubility",
+                        "value": -3.2212,
+                        "baseline": -4.0676,
+                        "tolerance": 0.5,
+                        "direction": "decrease",
+                    }
+                ],
+            }
+        )
+        assert result.content_type is ContentType.TEXT
+
+    async def test_malformed_criteria_are_refused_rather_than_ignored(
+        self, tool, storage
+    ):
+        result = await tool.execute(
+            {"content": "CCO", "criteria": [{"name": "herg", "value": 0.45}]}
+        )
+        assert result.content_type is ContentType.ERROR
+        assert "no requirement" in result.data
+        assert await submission_records(storage) == []
+
+    async def test_a_similarity_claim_must_name_what_it_compares_to(
+        self, tool, storage
+    ):
+        # One run retyped its reference with a substituent two ring positions
+        # out, measured 0.7609 against a floor of 0.7, and was scored at 0.5957.
+        result = await tool.execute(
+            {
+                "content": "CCO",
+                "criteria": [{"name": "tanimoto_similarity", "value": 0.76, "min": 0.7}],
+            }
+        )
+
+        assert result.content_type is ContentType.ERROR
+        assert "reference_ref" in result.data
+        assert await submission_records(storage) == []
+
+    async def test_a_named_reference_satisfies_the_anchor(self, tool, storage):
+        ref = await storage.store("sdf", b"molblock", metadata={})
+
+        result = await tool.execute(
+            {
+                "content": "CCO",
+                "criteria": [{"name": "tanimoto", "value": 0.76, "min": 0.7}],
+                "reference_ref": ref,
+            }
+        )
+
+        assert result.content_type is ContentType.TEXT
+
+    async def test_a_reference_that_does_not_exist_is_refused(self, tool):
+        result = await tool.execute(
+            {
+                "content": "CCO",
+                "criteria": [{"name": "tanimoto", "value": 0.76, "min": 0.7}],
+                "reference_ref": "sdf_deadbeef",
+            }
+        )
+
+        assert result.content_type is ContentType.ERROR
+        assert "not an artifact in this session" in result.data
+
+    async def test_criteria_without_similarity_need_no_reference(self, tool):
+        result = await tool.execute({"content": "CCO", "criteria": self.PASSING})
+        assert result.content_type is ContentType.TEXT
+
+    async def test_a_failing_interaction_similarity_is_refused(self, tool, storage):
+        # smdd_003_3KWZ_1 measured 0.70 against a 0.75 bar, reported it as
+        # success, and was scored exactly 0.70.
+        ref = await storage.store("pdb", b"ATOM", metadata={})
+
+        result = await tool.execute(
+            {
+                "content": "CC(C)(C)c1nc2ccccc2n1CC(=O)NCC(=O)N",
+                "criteria": [
+                    {"name": "interaction_similarity", "value": 0.70, "min": 0.75}
+                ],
+                "reference_ref": ref,
+            }
+        )
+
+        assert result.content_type is ContentType.ERROR
+        assert "interaction_similarity" in result.data
+        assert await submission_records(storage) == []
+
+    async def test_an_interaction_similarity_is_anchored_to_the_complex(self, tool):
+        # The number compares two binding modes, so the refusal has to talk
+        # about poses and the consensus rather than about a retyped SMILES.
+        result = await tool.execute(
+            {
+                "content": "CCO",
+                "criteria": [
+                    {"name": "interaction_similarity", "value": 0.90, "min": 0.75}
+                ],
+            }
+        )
+
+        assert result.content_type is ContentType.ERROR
+        assert "binding mode" in result.data
+        assert "consensus" in result.data
+        assert "retyped" not in result.data
+
+    async def test_a_passing_interaction_similarity_submits(self, tool, storage):
+        ref = await storage.store("pdb", b"ATOM", metadata={})
+
+        result = await tool.execute(
+            {
+                "content": "CCO",
+                "criteria": [
+                    {"name": "interaction_similarity", "value": 0.889, "min": 0.75}
+                ],
+                "reference_ref": ref,
+            }
+        )
+
+        assert result.content_type is ContentType.TEXT
+
+    async def test_omitting_criteria_says_nothing_was_checked(self, tool):
+        result = await tool.execute({"content": "CCO", "data_type": "smiles"})
+        assert result.content_type is ContentType.TEXT
+        assert "no requirement was checked" in result.data
+
+    async def test_a_structure_submission_is_not_nagged(self, tool, storage):
+        ref = await storage.store("sdf", b"molblock", metadata={})
+        result = await tool.execute({"artifact_ref": ref})
+        assert "no requirement was checked" not in result.data
 
 
 class TestSchema:

@@ -86,7 +86,7 @@ from rdkit import Chem
 from rdkit.Chem import AllChem
 from rdkit.Geometry import Point3D
 
-from .fragment_link import load_fragment, parse_pocket_coords
+from .fragment_link import load_fragment, parse_pocket_atoms, parse_pocket_coords
 
 logger = logging.getLogger(__name__)
 
@@ -185,6 +185,7 @@ class FragmentMatch:
     query_mode: str
     rmsd: Optional[float] = None
     max_deviation: Optional[float] = None
+    chiral_matched: bool = True
 
     def as_dict(self) -> dict:
         return {
@@ -195,6 +196,7 @@ class FragmentMatch:
             "max_deviation": (
                 None if self.max_deviation is None else round(self.max_deviation, 3)
             ),
+            "chiral_matched": self.chiral_matched,
         }
 
 
@@ -214,6 +216,8 @@ class PoseResult:
     force_field: Optional[str] = None
     min_protein_distance: Optional[float] = None
     num_clashes: int = 0
+    closest_protein_contact: Optional[dict] = None
+    clash_details: list[dict] = field(default_factory=list)
     max_fragment_rmsd: Optional[float] = None
     embed_attempts: int = 0
     # "restrained" when the distance-geometry bounds accepted the poses, "free" when
@@ -222,6 +226,9 @@ class PoseResult:
     pose_sdf: Optional[str] = None
     num_heavy_atoms: Optional[int] = None
     num_linker_atoms: Optional[int] = None
+    chirality_warning: Optional[str] = None
+    pocket_polar_contacts: list[dict] = field(default_factory=list)
+    buried_heavy_fraction: Optional[float] = None
 
     def as_dict(self, include_pose: bool = True) -> dict:
         payload = {
@@ -240,6 +247,8 @@ class PoseResult:
                 None if self.min_protein_distance is None else round(self.min_protein_distance, 2)
             ),
             "num_clashes": self.num_clashes,
+            "closest_protein_contact": self.closest_protein_contact,
+            "clash_details": self.clash_details,
             "max_fragment_rmsd": (
                 None if self.max_fragment_rmsd is None else round(self.max_fragment_rmsd, 3)
             ),
@@ -247,6 +256,11 @@ class PoseResult:
             "embed_mode": self.embed_mode,
             "num_heavy_atoms": self.num_heavy_atoms,
             "num_linker_atoms": self.num_linker_atoms,
+            "chirality_warning": self.chirality_warning,
+            "pocket_polar_contacts": self.pocket_polar_contacts,
+            "buried_heavy_fraction": (
+                None if self.buried_heavy_fraction is None else round(self.buried_heavy_fraction, 3)
+            ),
         }
         if include_pose:
             payload["pose_sdf"] = self.pose_sdf
@@ -338,12 +352,23 @@ def assign_fragments(
     """
     per_fragment: list[list[FragmentMatch]] = []
     for index, fragment in enumerate(fragments):
+        has_chiral = bool(Chem.FindMolChiralCenters(fragment, includeUnassigned=False))
         found: list[FragmentMatch] = []
         for query, mode in _queries(fragment):
+            if has_chiral and mode == "exact":
+                chiral_hits = candidate.GetSubstructMatches(
+                    query, uniquify=True, useChirality=True, maxMatches=MAX_MATCHES_PER_FRAGMENT
+                )
+                if chiral_hits:
+                    for match in chiral_hits:
+                        found.append(FragmentMatch(index, tuple(match), mode, chiral_matched=True))
+                    break
             for match in candidate.GetSubstructMatches(
                 query, uniquify=True, maxMatches=MAX_MATCHES_PER_FRAGMENT
             ):
-                found.append(FragmentMatch(index, tuple(match), mode))
+                found.append(
+                    FragmentMatch(index, tuple(match), mode, chiral_matched=(not has_chiral))
+                )
             if found:
                 break
         if not found:
@@ -539,6 +564,8 @@ class _Attempt:
     force_field: Optional[str] = None
     min_protein_distance: Optional[float] = None
     num_clashes: int = 0
+    closest_protein_contact: Optional[dict] = None
+    clash_details: list[dict] = field(default_factory=list)
 
     @property
     def cost(self) -> tuple[int, float, float]:
@@ -561,6 +588,7 @@ def _attempt(
     protein: np.ndarray,
     seed: int,
     clash_distance: float,
+    protein_atoms: Optional[list[dict]] = None,
 ) -> Optional[_Attempt]:
     """Embed, pull into the poses, minimise with the fragments fixed, and measure.
 
@@ -598,14 +626,36 @@ def _attempt(
     )
 
     if len(protein):
-        heavy = positions[
-            [atom.GetIdx() for atom in probe.GetAtoms() if atom.GetAtomicNum() > 1]
-        ]
-        per_atom = np.linalg.norm(
-            protein[None, :, :] - heavy[:, None, :], axis=2
-        ).min(axis=1)
+        heavy_idx = [atom.GetIdx() for atom in probe.GetAtoms() if atom.GetAtomicNum() > 1]
+        heavy = positions[heavy_idx]
+        dist_mat = np.linalg.norm(protein[None, :, :] - heavy[:, None, :], axis=2)
+        per_atom_min_p = np.argmin(dist_mat, axis=1)
+        per_atom = dist_mat[np.arange(len(heavy_idx)), per_atom_min_p]
         attempt.min_protein_distance = float(per_atom.min())
         attempt.num_clashes = int(np.sum(per_atom < clash_distance))
+        if protein_atoms:
+            matched_set = {a for m in attempt.matches for a in m.atom_indices}
+
+            def _contact_record(h_pos: int) -> dict:
+                c_idx = int(heavy_idx[h_pos])
+                p_idx = int(per_atom_min_p[h_pos])
+                pa = protein_atoms[p_idx]
+                return {
+                    "candidate_atom_idx": c_idx,
+                    "candidate_element": probe.GetAtomWithIdx(c_idx).GetSymbol(),
+                    "is_linker_atom": c_idx not in matched_set,
+                    "residue": f"{pa['resname']}{pa['resseq']}",
+                    "chain": pa["chain"],
+                    "protein_atom": pa["atom_name"],
+                    "distance": round(float(per_atom[h_pos]), 2),
+                }
+
+            closest_h = int(np.argmin(per_atom))
+            attempt.closest_protein_contact = _contact_record(closest_h)
+            clashing_h = np.nonzero(per_atom < clash_distance)[0]
+            if len(clashing_h):
+                ordered = clashing_h[np.argsort(per_atom[clashing_h])]
+                attempt.clash_details = [_contact_record(int(h)) for h in ordered[:3]]
     return attempt
 
 
@@ -628,9 +678,17 @@ def _failures(
             f"over the {strain_max:.0f} allowed"
         )
     if attempt.num_clashes:
+        detail = ""
+        if attempt.closest_protein_contact:
+            c = attempt.closest_protein_contact
+            role = "linker" if c["is_linker_atom"] else "fragment"
+            detail = (
+                f" ({role} {c['candidate_element']}{c['candidate_atom_idx']} <-> "
+                f"{c['residue']}({c['chain']}):{c['protein_atom']})"
+            )
         reasons.append(
             f"{attempt.num_clashes} atom(s) sit within {clash_distance:.1f} A of the "
-            f"protein, closest {attempt.min_protein_distance:.2f} A"
+            f"protein, closest {attempt.min_protein_distance:.2f} A{detail}"
         )
     return reasons
 
@@ -643,6 +701,7 @@ def verify_one(
     strain_max: Optional[float] = DEFAULT_STRAIN_MAX,
     rmsd_max: float = DEFAULT_RMSD_MAX,
     clash_distance: float = POSE_CLASH_DISTANCE,
+    protein_atoms: Optional[list[dict]] = None,
 ) -> PoseResult:
     """Verify one candidate against posed fragments.
 
@@ -698,6 +757,7 @@ def verify_one(
             protein,
             seed=BASE_SEED + index,
             clash_distance=clash_distance,
+            protein_atoms=protein_atoms,
         )
         if attempt is not None and (best is None or attempt.cost < best.cost):
             best = attempt
@@ -719,10 +779,68 @@ def verify_one(
     result.force_field = best.force_field
     result.min_protein_distance = best.min_protein_distance
     result.num_clashes = best.num_clashes
+    result.closest_protein_contact = best.closest_protein_contact
+    result.clash_details = best.clash_details
 
     posed = Chem.RemoveHs(Chem.Mol(best.mol))
     posed.SetProp("_Name", "constrained_pose")
     result.pose_sdf = Chem.MolToMolBlock(posed, confId=best.conformer_id)
+
+    # Chirality warning if any chiral input fragment only matched non-chirally
+    chiral_misses = [m.fragment for m in result.matches if not m.chiral_matched]
+    if chiral_misses:
+        result.chirality_warning = (
+            f"fragment(s) {chiral_misses} stereochemistry did not match with "
+            "useChirality=True (verify [C@H]/[C@@H] configuration and substitution site)"
+        )
+
+    # Lightweight 3D pocket complementarity metrics on the placed heavy atoms
+    if len(protein) and protein_atoms:
+        pconf = posed.GetConformer(best.conformer_id)
+        lig_xyz = np.array(
+            [list(pconf.GetAtomPosition(i)) for i in range(posed.GetNumAtoms())],
+            dtype=float,
+        )
+        if len(lig_xyz):
+            dmat = np.linalg.norm(lig_xyz[:, None, :] - protein[None, :, :], axis=2)
+            # Buried fraction: heavy atoms with >=3 protein heavy atoms within 4.5 A
+            buried_count = int(np.sum(np.sum(dmat <= 4.5, axis=1) >= 3))
+            result.buried_heavy_fraction = buried_count / float(len(lig_xyz))
+
+            polar_contacts: list[dict] = []
+            seen_res: set[tuple[str, str, str]] = set()
+            for li in range(posed.GetNumAtoms()):
+                lelem = posed.GetAtomWithIdx(li).GetSymbol().upper()
+                if lelem not in ("N", "O"):
+                    continue
+                close_p = np.where(dmat[li] <= 3.5)[0]
+                for pi in close_p:
+                    patom = protein_atoms[int(pi)]
+                    pelem = (patom.get("element") or "").upper()
+                    if pelem not in ("N", "O"):
+                        continue
+                    res_label = f"{patom.get('resname', '')}{patom.get('resseq', '')}"
+                    aname = patom.get("atom_name", "")
+                    chain_id = patom.get("chain", "A")
+                    key = (res_label, chain_id, aname)
+                    if key in seen_res:
+                        continue
+                    seen_res.add(key)
+                    polar_contacts.append(
+                        {
+                            "ligand_atom_idx": li,
+                            "ligand_element": lelem,
+                            "residue": res_label,
+                            "chain": chain_id,
+                            "protein_atom": aname,
+                            "backbone_or_sidechain": (
+                                "backbone" if aname in ("N", "O", "OXT") else "sidechain"
+                            ),
+                            "distance_A": round(float(dmat[li, int(pi)]), 2),
+                        }
+                    )
+            polar_contacts.sort(key=lambda c: c["distance_A"])
+            result.pocket_polar_contacts = polar_contacts[:8]
 
     failures = _failures(best, strain_max, rmsd_max, clash_distance)
     if failures:
@@ -773,7 +891,9 @@ def verify(
         # parsed from SMILES.
         fragments.append(Chem.RemoveHs(mol))
 
-    protein = parse_pocket_coords(pocket_pdb) if pocket_pdb else np.zeros((0, 3))
+    protein, protein_atoms = (
+        parse_pocket_atoms(pocket_pdb) if pocket_pdb else (np.zeros((0, 3)), [])
+    )
 
     return [
         verify_one(
@@ -784,6 +904,331 @@ def verify(
             strain_max=strain_max,
             rmsd_max=rmsd_max,
             clash_distance=clash_distance,
+            protein_atoms=protein_atoms,
         )
         for candidate in smiles
     ], None
+
+
+# =============================================================================
+# Post-cofold fragment pose drift (pocket-CA aligned RMSD vs input fragment SDFs)
+# =============================================================================
+
+_WATER_RESNAMES = frozenset({"HOH", "WAT", "DOD", "H2O", "TIP", "TIP3", "SOL"})
+
+
+def _parse_pdb_ca_and_lig(text: str) -> tuple[dict[tuple[str, int], np.ndarray], list[dict]]:
+    """Extract protein CA coordinates and non-water HETATM heavy atoms from PDB text."""
+    cas: dict[tuple[str, int], np.ndarray] = {}
+    hets: list[dict] = []
+    for line in text.splitlines():
+        rec = line[:6].strip()
+        if rec not in ("ATOM", "HETATM") or len(line) < 54:
+            continue
+        aname = line[12:16].strip()
+        rname = line[17:20].strip()
+        chain = line[21:22].strip() or "A"
+        rseq_raw = line[22:26].strip()
+        elem = (line[76:78].strip() if len(line) >= 78 else "").upper()
+        if not elem:
+            elem = "".join(ch for ch in aname if ch.isalpha())[:1].upper()
+        if elem in ("H", "D"):
+            continue
+        try:
+            xyz = np.array(
+                [float(line[30:38]), float(line[38:46]), float(line[46:54])],
+                dtype=float,
+            )
+            rseq = int(rseq_raw)
+        except ValueError:
+            continue
+        if rec == "ATOM" and aname == "CA":
+            cas[(chain, rseq)] = xyz
+        elif rec == "HETATM" and rname.upper() not in _WATER_RESNAMES:
+            hets.append(
+                {
+                    "chain": chain,
+                    "resname": rname,
+                    "resseq": rseq,
+                    "atom_name": aname,
+                    "element": elem,
+                    "xyz": xyz,
+                }
+            )
+    return cas, hets
+
+
+def _parse_mmcif_ca_and_lig(text: str) -> tuple[dict[tuple[str, int], np.ndarray], list[dict]]:
+    """Extract protein CA coordinates and non-water HETATM heavy atoms from mmCIF text."""
+    import shlex
+
+    cas: dict[tuple[str, int], np.ndarray] = {}
+    hets: list[dict] = []
+    lines = text.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        if lines[i].strip() != "loop_":
+            i += 1
+            continue
+        i += 1
+        cols: list[str] = []
+        while i < n and lines[i].strip().startswith("_"):
+            cols.append(lines[i].strip())
+            i += 1
+        if not cols or not cols[0].startswith("_atom_site."):
+            continue
+        col_idx = {c: idx for idx, c in enumerate(cols)}
+        g_i = col_idx.get("_atom_site.group_PDB")
+        x_i = col_idx.get("_atom_site.Cartn_x")
+        y_i = col_idx.get("_atom_site.Cartn_y")
+        z_i = col_idx.get("_atom_site.Cartn_z")
+        el_i = col_idx.get("_atom_site.type_symbol")
+        an_i = col_idx.get("_atom_site.auth_atom_id", col_idx.get("_atom_site.label_atom_id"))
+        rn_i = col_idx.get("_atom_site.auth_comp_id", col_idx.get("_atom_site.label_comp_id"))
+        ch_i = col_idx.get("_atom_site.auth_asym_id", col_idx.get("_atom_site.label_asym_id"))
+        rs_i = col_idx.get("_atom_site.auth_seq_id", col_idx.get("_atom_site.label_seq_id"))
+        if x_i is None or y_i is None or z_i is None:
+            continue
+        while i < n:
+            row = lines[i].strip()
+            if not row or row.startswith("#") or row.startswith("_") or row == "loop_" or row.startswith("data_"):
+                break
+            i += 1
+            parts = row.split() if ("'" not in row and '"' not in row) else shlex.split(row)
+            if len(parts) < len(cols):
+                continue
+            rec = parts[g_i] if g_i is not None else "ATOM"
+            if rec not in ("ATOM", "HETATM"):
+                continue
+            elem = (parts[el_i] if el_i is not None else "").upper()
+            if elem in ("H", "D"):
+                continue
+            aname = parts[an_i] if an_i is not None else ""
+            rname = parts[rn_i] if rn_i is not None else ""
+            chain = parts[ch_i] if ch_i is not None else "A"
+            rs_str = parts[rs_i] if rs_i is not None else "1"
+            try:
+                xyz = np.array([float(parts[x_i]), float(parts[y_i]), float(parts[z_i])], dtype=float)
+            except ValueError:
+                continue
+            try:
+                rseq = int(rs_str)
+            except ValueError:
+                rseq = 1
+            if rec == "ATOM" and aname == "CA":
+                cas[(chain, rseq)] = xyz
+            elif rec == "HETATM" and rname.upper() not in _WATER_RESNAMES:
+                hets.append(
+                    {
+                        "chain": chain,
+                        "resname": rname,
+                        "resseq": rseq,
+                        "atom_name": aname,
+                        "element": elem,
+                        "xyz": xyz,
+                    }
+                )
+        break
+    return cas, hets
+
+
+def _kabsch_align(mobile: np.ndarray, target: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return (R, mobile_centroid, target_centroid) minimizing ||(mobile - mc) @ R + tc - target||."""
+    mc = mobile.mean(axis=0)
+    tc = target.mean(axis=0)
+    H = (mobile - mc).T @ (target - tc)
+    U, _s, Vt = np.linalg.svd(H)
+    d = np.linalg.det(U @ Vt)
+    R = U @ np.diag([1.0, 1.0, 1.0 if d >= 0 else -1.0]) @ Vt
+    return R, mc, tc
+
+
+def _het_atoms_to_pdb(atoms: list[dict]) -> str:
+    lines = []
+    for idx, atom in enumerate(atoms, start=1):
+        el = (atom["element"] or "C")[:2].rjust(2)
+        an = (atom["atom_name"] or f"{el.strip()}{idx}")[:4].ljust(4)
+        x, y, z = atom["xyz"]
+        lines.append(
+            f"HETATM{idx:5d} {an} LIG L   1    {x:8.3f}{y:8.3f}{z:8.3f}  1.00  0.00          {el}"
+        )
+    lines.append("END")
+    return "\n".join(lines) + "\n"
+
+
+def compute_fragment_pose_drift(
+    complex_structure: str,
+    fragment_sdfs: list[str],
+    pocket_pdb: str,
+    template_smiles: Optional[str] = None,
+    pocket_contacts: Optional[list[tuple[str, int]]] = None,
+    ligand_chain: Optional[str] = None,
+) -> tuple[Optional[dict], Optional[str]]:
+    """Measure pocket-CA aligned per-fragment heavy-atom RMSD for a predicted complex.
+
+    Aligns the predicted complex's protein CAs onto ``pocket_pdb`` using Kabsch
+    superposition (restricted to ``pocket_contacts`` when >=3 match, mirroring
+    SMDD-Bench's Type 5 evaluator), reconstructs the bound ligand with bond
+    orders from ``template_smiles``, and computes symmetry-aware minimum heavy-atom
+    RMSD for each input fragment SDF.
+    """
+    if not complex_structure or not fragment_sdfs or not pocket_pdb:
+        return None, "complex_structure, fragment_sdfs, and pocket_pdb are all required"
+
+    is_mmcif = "_atom_site." in complex_structure or complex_structure.lstrip().startswith("data_")
+    pred_cas, pred_hets = (
+        _parse_mmcif_ca_and_lig(complex_structure)
+        if is_mmcif
+        else _parse_pdb_ca_and_lig(complex_structure)
+    )
+    pocket_cas, _ = _parse_pdb_ca_and_lig(pocket_pdb)
+    if not pred_cas or not pocket_cas:
+        return None, "could not extract protein CA atoms for pocket alignment"
+    if not pred_hets:
+        return None, "no non-water ligand HETATM records found in complex structure"
+
+    # Group ligand HETATMs by (chain, resname, resseq) and pick requested or largest
+    groups: dict[tuple[str, str, int], list[dict]] = {}
+    for h in pred_hets:
+        groups.setdefault((h["chain"], h["resname"], h["resseq"]), []).append(h)
+    chosen_atoms: list[dict] = []
+    if ligand_chain:
+        matching = [atoms for (ch, _rn, _rs), atoms in groups.items() if ch == ligand_chain]
+        if matching:
+            chosen_atoms = max(matching, key=len)
+    if not chosen_atoms:
+        chosen_atoms = max(groups.values(), key=len)
+
+    # Kabsch CA alignment onto pocket_pdb
+    common_all = sorted(set(pred_cas.keys()) & set(pocket_cas.keys()))
+    aligned_keys = common_all
+    used_pocket_subset = False
+    if pocket_contacts:
+        contact_set = {(str(ch), int(rs)) for ch, rs in pocket_contacts}
+        common_pocket = sorted(contact_set & set(pred_cas.keys()) & set(pocket_cas.keys()))
+        if len(common_pocket) >= 3:
+            aligned_keys = common_pocket
+            used_pocket_subset = True
+    if len(aligned_keys) < 3:
+        return None, f"fewer than 3 matching CA atoms between complex and pocket ({len(aligned_keys)})"
+
+    mobile = np.array([pred_cas[k] for k in aligned_keys], dtype=float)
+    target = np.array([pocket_cas[k] for k in aligned_keys], dtype=float)
+    R, mc, tc = _kabsch_align(mobile, target)
+    aligned_ca = (mobile - mc) @ R + tc
+    pocket_ca_rmsd = float(np.sqrt(np.mean(np.sum((aligned_ca - target) ** 2, axis=1))))
+
+    # Transform ligand heavy atoms into the pocket frame and build RDKit Mol
+    transformed_atoms = []
+    for atom in chosen_atoms:
+        aligned_xyz = (atom["xyz"] - mc) @ R + tc
+        transformed_atoms.append({**atom, "xyz": aligned_xyz})
+
+    raw_mol = Chem.MolFromPDBBlock(_het_atoms_to_pdb(transformed_atoms), sanitize=False, removeHs=True)
+    if raw_mol is None:
+        return None, "could not build RDKit molecule from complex ligand atoms"
+    lig_mol = raw_mol
+    if template_smiles:
+        tmpl = Chem.MolFromSmiles(template_smiles)
+        if tmpl is not None:
+            try:
+                assigned = AllChem.AssignBondOrdersFromTemplate(Chem.RemoveHs(tmpl), raw_mol)
+                if assigned is not None:
+                    lig_mol = assigned
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(f"AssignBondOrdersFromTemplate failed in pose drift: {exc}")
+    try:
+        Chem.SanitizeMol(lig_mol)
+    except Exception:  # noqa: BLE001
+        pass
+
+    lig_conf = lig_mol.GetConformer()
+    per_fragment: list[dict] = []
+    rmsds: list[float] = []
+
+    for idx, sdf_text in enumerate(fragment_sdfs):
+        frag_raw, err = load_fragment(sdf_text)
+        if err or frag_raw is None:
+            per_fragment.append(
+                {
+                    "fragment_index": idx,
+                    "matched": False,
+                    "chiral_matched": False,
+                    "rmsd_angstrom": None,
+                    "within_2A": False,
+                    "error": err or "unreadable fragment SDF",
+                }
+            )
+            continue
+        frag_noh = Chem.RemoveHs(frag_raw)
+        frag_smi = Chem.MolToSmiles(frag_noh)
+        fconf = frag_noh.GetConformer()
+        fcoords = np.array(
+            [list(fconf.GetAtomPosition(a)) for a in range(frag_noh.GetNumAtoms())],
+            dtype=float,
+        )
+
+        # Try strict chiral match first, then non-chiral, then generic-bond fallback
+        chiral_matches = lig_mol.GetSubstructMatches(frag_noh, uniquify=False, useChirality=True)
+        matches = chiral_matches
+        chiral_matched = bool(chiral_matches)
+        if not matches:
+            matches = lig_mol.GetSubstructMatches(frag_noh, uniquify=False, useChirality=False)
+        if not matches:
+            params = Chem.AdjustQueryParameters.NoAdjustments()
+            params.makeBondsGeneric = True
+            params.aromatizeIfPossible = False
+            try:
+                loose = Chem.AdjustQueryProperties(frag_noh, params)
+                matches = lig_mol.GetSubstructMatches(loose, uniquify=False, useChirality=False)
+            except Exception:  # noqa: BLE001
+                matches = ()
+
+        if not matches:
+            per_fragment.append(
+                {
+                    "fragment_index": idx,
+                    "smiles": frag_smi,
+                    "matched": False,
+                    "chiral_matched": False,
+                    "rmsd_angstrom": None,
+                    "within_2A": False,
+                }
+            )
+            continue
+
+        best_rmsd = float("inf")
+        for match in matches:
+            if len(match) != len(fcoords):
+                continue
+            dcoords = np.array([list(lig_conf.GetAtomPosition(m)) for m in match], dtype=float)
+            rmsd = float(np.sqrt(np.mean(np.sum((dcoords - fcoords) ** 2, axis=1))))
+            if rmsd < best_rmsd:
+                best_rmsd = rmsd
+
+        rmsd_val = round(best_rmsd, 3) if best_rmsd < float("inf") else None
+        if rmsd_val is not None:
+            rmsds.append(rmsd_val)
+        per_fragment.append(
+            {
+                "fragment_index": idx,
+                "smiles": frag_smi,
+                "matched": rmsd_val is not None,
+                "chiral_matched": chiral_matched,
+                "rmsd_angstrom": rmsd_val,
+                "within_2A": bool(rmsd_val is not None and rmsd_val < 2.0),
+            }
+        )
+
+    all_matched = all(item["matched"] for item in per_fragment)
+    max_rmsd = round(max(rmsds), 3) if (rmsds and all_matched) else None
+    all_within_2A = bool(per_fragment and all(item["within_2A"] for item in per_fragment))
+    return {
+        "pocket_ca_rmsd": round(pocket_ca_rmsd, 3),
+        "num_aligned_ca": len(aligned_keys),
+        "used_pocket_contacts": used_pocket_subset,
+        "per_fragment": per_fragment,
+        "max_fragment_rmsd": max_rmsd,
+        "all_within_2A": all_within_2A,
+    }, None

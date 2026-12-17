@@ -379,3 +379,43 @@ class TestTraceparentRoundtrip:
         assert turn_trace_id == root.context.trace_id
         assert turn_parent_id == root.context.span_id
         assert agent_turn.context.trace_id == root.context.trace_id
+
+
+class TestTelemetryHygieneV1206:
+    def test_hit_iteration_limit_propagated_from_response_metadata(self, telemetry):
+        exporter, tt = telemetry
+        span = tt.EpisodeSpan(task_prompt="t", episode_id="ep-lim")
+        span.finalize_trace(
+            response={"output": [], "metadata": {"hit_iteration_limit": "true"}},
+            tool_calls=[{"tool_name": "vina_dock", "success": True}],
+            final_response="",
+        )
+        span.end()
+        span2 = tt.EpisodeSpan(task_prompt="t", episode_id="ep-nolim")
+        span2.finalize_trace(
+            response={"output": [], "metadata": {"hit_iteration_limit": "false"}},
+            tool_calls=[{"tool_name": "vina_dock", "success": True}],
+            final_response="Done.",
+        )
+        span2.end()
+        exporter.force_flush()
+        roots = [s for s in exporter.get_finished_spans() if s.name == "chat_request"]
+        by_ep = {s.attributes["training.episode_id"]: s for s in roots}
+        assert by_ep["ep-lim"].attributes["chat.hit_iteration_limit"] is True
+        assert by_ep["ep-lim"].attributes["chat.episode_outcome"] == "no_response"
+        assert by_ep["ep-nolim"].attributes["chat.hit_iteration_limit"] is False
+        assert by_ep["ep-nolim"].attributes["chat.episode_outcome"] == "complete"
+
+    def test_tool_schemas_omitted_by_default_to_avoid_sqlite_bloat(self, telemetry):
+        exporter, tt = telemetry
+        span = tt.EpisodeSpan(
+            task_prompt="t",
+            episode_id="ep-schema",
+            tool_schemas=[{"name": "vina_dock"}, {"name": "python_execute"}],
+        )
+        span.end()
+        exporter.force_flush()
+        root = next(s for s in exporter.get_finished_spans() if s.name == "chat_request")
+        assert root.attributes["chat.tools_available"] == 2
+        assert root.attributes["chat.tool_names"] == "vina_dock, python_execute"
+        assert "chat.tool_schemas" not in root.attributes

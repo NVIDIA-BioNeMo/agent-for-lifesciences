@@ -185,6 +185,82 @@ def test_the_gate_is_not_exec_d(suite_script):
     assert "exec evals/scripts/gate.py" not in suite_script
 
 
+def test_the_stack_images_are_held_before_harbor_runs(suite_script):
+    """Between trials no container uses the stack's images, so a prune takes them.
+
+    Observed: a concurrent build job's .docker-prune ran as the first trial
+    ended, and the remaining six trials failed on "No such image".
+    """
+    assert "config --images" in suite_script, (
+        "run_suite.sh must hold every image docker-compose.eval.yml names"
+    )
+    assert suite_script.index("docker create") < suite_script.index(
+        "harbor \"${harbor_args[@]}\""
+    )
+
+
+def test_every_exit_trap_releases_the_image_holds(suite_script):
+    """A trap replaces the one before it, so each must keep the release.
+
+    A hold left behind pins its images for good, filling the disk the prune
+    exists to protect.
+    """
+    traps = re.findall(r"^trap (.+) EXIT\b", suite_script, re.MULTILINE)
+    assert traps, "run_suite.sh sets no EXIT trap"
+    assert all("release_image_holds" in trap for trap in traps), traps
+
+
+def test_the_build_prune_leaves_containers_alone(ci):
+    """Removing stopped containers would remove the eval jobs' image holds."""
+    for line in ci[".docker-prune"]["script"]:
+        assert not re.search(r"docker (system|container) prune", line), line
+
+
+def host_project_binds() -> list[tuple[str, dict]]:
+    """Long-form bind mounts whose source sits under HOST_PROJECT_PATH."""
+    prefix = "${HOST_PROJECT_PATH:-.}/"
+    binds = []
+    services = yaml.safe_load(EVAL_COMPOSE.read_text())["services"]
+    for name, service in services.items():
+        for volume in service.get("volumes", []):
+            if isinstance(volume, dict) and str(volume.get("source", "")).startswith(prefix):
+                binds.append((name, volume))
+    return binds
+
+
+def staged_files(suite_script: str) -> set[str]:
+    match = re.search(r"^\s*tar -c (?!-C)([^|]+)\|", suite_script, re.MULTILINE)
+    assert match, "run_suite.sh no longer stages the stack's mounts with tar"
+    return {token for token in match.group(1).split() if token != "\\"}
+
+
+def test_every_host_project_bind_is_staged(suite_script):
+    """CI's daemon cannot see the checkout, so the stack mounts a staged copy.
+
+    A file missing from that copy is not an error at mount time unless the bind
+    says so: the daemon creates a directory in its place. Observed: the s3
+    service's seaweedfs-s3.json was not staged, SeaweedFS read a directory as its
+    config and exited 255, and every eval-live trial failed at stack startup.
+    """
+    prefix = "${HOST_PROJECT_PATH:-.}/"
+    staged = staged_files(suite_script)
+    missing = sorted(
+        f"{name}: {volume['source'][len(prefix):]}"
+        for name, volume in host_project_binds()
+        if volume["source"][len(prefix):] not in staged
+    )
+    assert not missing, f"run_suite.sh does not stage {missing}"
+
+
+def test_every_host_project_bind_refuses_to_create_its_source():
+    lenient = sorted(
+        f"{name}: {volume['source']}"
+        for name, volume in host_project_binds()
+        if (volume.get("bind") or {}).get("create_host_path") is not False
+    )
+    assert not lenient, f"set bind.create_host_path: false on {lenient}"
+
+
 @pytest.mark.parametrize("job", ["eval-smoke", "eval-live"])
 def test_min_trials_matches_the_task_count(ci, job):
     """Otherwise adding a task silently loosens the gate.
@@ -233,14 +309,17 @@ def resolved_rules(ci: dict, name: str) -> list[dict]:
 def test_the_nightly_schedule_runs_nothing_but_the_evals(ci):
     """A scheduled pipeline on main also matches CI_COMMIT_BRANCH == "main".
 
-    Which is the whole rule for the build jobs and for deploy-production, so
-    without an explicit guard the nightly would rebuild and push every image and
-    then roll production -- grading images other than the deployed ones, while
-    replacing them mid-run.
+    Which is the whole rule for the build jobs, verify-containers, and
+    deploy-production, so without an explicit guard the nightly would rebuild,
+    verify, and push every image and then roll production -- grading images
+    other than the deployed ones, while replacing them mid-run.
     """
     unguarded = []
     for name, job in ci.items():
-        if not isinstance(job, dict) or job.get("stage") not in {"build", "deploy"}:
+        if not isinstance(job, dict):
+            continue
+        stage = job.get("stage")
+        if stage not in {"build", "deploy"} and name != "verify-containers":
             continue
         guard = next(
             (
@@ -329,6 +408,9 @@ def test_the_eval_jobs_install_the_docker_cli(ci):
     # harbor and run_suite.sh both invoke `docker compose`, which is a plugin
     # rather than part of the CLI package.
     assert "docker-compose-plugin" in before_script
+    # Without buildx, compose builds with the legacy builder, and eval-smoke died
+    # on "the --mount option requires BuildKit" before reaching an eval.
+    assert "docker-buildx-plugin" in before_script
 
 
 def test_harbor_version_is_pinned(ci):
@@ -423,3 +505,142 @@ def test_make_tiers_match_their_ci_counterparts(ci, makefile, target, job):
         assert f"{key}={expected}" in body, (
             f"{target} does not set {key}={expected}, which is what {job} uses"
         )
+
+
+def test_unit_tests_cover_all_pytest_ini_testpaths(ci):
+    """Running `cd backend && pytest api/tests/` silently skipped 1,392 fast tests
+    across api/tools/tests, evals/tests, benchmarks/paralog/tests, and scripts/.
+    """
+    import configparser
+
+    parser = configparser.ConfigParser()
+    parser.read(REPO_ROOT / "pytest.ini")
+    testpaths = [
+        line.strip()
+        for line in parser.get("pytest", "testpaths").splitlines()
+        if line.strip()
+    ]
+    assert len(testpaths) >= 7
+    for rel in testpaths:
+        assert (REPO_ROOT / rel).is_dir(), f"pytest.ini testpath {rel!r} does not exist"
+
+    job = ci["unit-tests"]
+    before = "\n".join(job["before_script"])
+    script = "\n".join(job["script"])
+    sources = [r.get("if", "") for r in resolved_rules(ci, "unit-tests")]
+
+    assert any("merge_request_event" in r for r in sources)
+    assert re.search(r"\bgit\b", before), (
+        "python:3.11-slim has no git binary; scripts/release/tests requires it"
+    )
+    assert "backend/requirements.txt" in before
+    assert "requirements-dev.txt" in before
+    assert "cd backend" not in script, (
+        "unit-tests must run from repo root so pytest.ini testpaths are honoured"
+    )
+    pytest_lines = [line.strip() for line in job["script"] if "pytest" in line]
+    assert pytest_lines, "unit-tests does not invoke pytest"
+    for line in pytest_lines:
+        # Tokens that are not flags must not narrow to a subdirectory unless
+        # every testpath in pytest.ini is explicitly named.
+        tokens = [
+            tok
+            for tok in line.split()
+            if tok not in {"python", "python3", "-m", "pytest"} and not tok.startswith("-")
+        ]
+        if tokens:
+            assert set(tokens) >= set(testpaths), (
+                f"unit-tests narrows pytest to {tokens}, omitting "
+                f"{sorted(set(testpaths) - set(tokens))}"
+            )
+
+
+def test_frontend_and_molstar_headless_tests_gate_merge_requests(ci):
+    """Frontend TypeScript build + 187 TAP tests and molstar-headless tests must
+    run on merge requests rather than failing post-merge during build-api.
+    """
+    assert "frontend-tests" in ci
+    job = ci["frontend-tests"]
+    sources = [r.get("if", "") for r in resolved_rules(ci, "frontend-tests")]
+    assert any("merge_request_event" in r for r in sources)
+
+    script = "\n".join(job["script"])
+    assert "frontend" in script
+    assert "npm run build" in script
+    assert "npm test" in script
+    assert "services/molstar-headless" in script
+
+
+def test_container_suites_are_wired_on_mrs_and_gate_deploy_on_main(ci):
+    """Every non-GPU microservice/storage container suite in scripts/run-tests.sh
+    must run path-filtered on MRs and run against built SHA images before deploy.
+    """
+    runner_text = (REPO_ROOT / "scripts" / "run-tests.sh").read_text()
+    default_match = re.search(r"SUITES=\(([^)]+)\)", runner_text)
+    assert default_match, "scripts/run-tests.sh no longer declares default SUITES=(...)"
+    all_default_suites = set(default_match.group(1).split())
+    # `backend` is covered natively by unit-tests; `training` requires the SLURM
+    # aevom-training image built outside GitLab CI.
+    expected_container_suites = all_default_suites - {"backend", "training"}
+    assert expected_container_suites == {
+        "rdkit",
+        "vina",
+        "pyexec",
+        "admet",
+        "plip",
+        "md",
+        "gnina",
+        "storage",
+    }
+
+    for suite in sorted(expected_container_suites):
+        mr_job_name = f"test-{suite}-mr"
+        assert mr_job_name in ci, f"missing MR container test job {mr_job_name}"
+        mr_rules = resolved_rules(ci, mr_job_name)
+        assert any(
+            "merge_request_event" in r.get("if", "") and r.get("changes")
+            for r in mr_rules
+        ), f"{mr_job_name} must run on merge_request_event with path changes"
+        mr_script = "\n".join(ci[mr_job_name]["script"])
+        assert f"run-tests.sh {suite}" in mr_script
+
+    assert "verify-containers" in ci
+    verify = ci["verify-containers"]
+    verify_script = "\n".join(verify["script"])
+    assert "--no-build" in verify_script
+    for suite in sorted(expected_container_suites):
+        assert re.search(rf"\b{re.escape(suite)}\b", verify_script), (
+            f"verify-containers omits container suite {suite!r}"
+        )
+
+    for var in (
+        "AEVOM_API_IMAGE",
+        "AEVOM_RDKIT_IMAGE",
+        "AEVOM_PYEXEC_IMAGE",
+        "AEVOM_VINA_IMAGE",
+        "AEVOM_ADMET_IMAGE",
+        "AEVOM_PLIP_IMAGE",
+        "AEVOM_MD_IMAGE",
+        "AEVOM_GNINA_IMAGE",
+    ):
+        val = str(verify["variables"].get(var, ""))
+        assert "$IMAGE_TAG" in val, (
+            f"verify-containers must pin {var} to $IMAGE_TAG, got {val!r}"
+        )
+
+    deploy_needs = ci["deploy-production"].get("needs") or []
+    assert "verify-containers" in deploy_needs, (
+        "deploy-production must depend on verify-containers so broken images cannot deploy"
+    )
+
+    test_compose = yaml.safe_load((REPO_ROOT / "docker-compose.test.yml").read_text())
+    pyexec_svc = test_compose["services"]["pyexec-tests"]
+    pyexec_cmd = " ".join(pyexec_svc.get("command") or [])
+    pyexec_vols = " ".join(str(v) for v in (pyexec_svc.get("volumes") or []))
+    assert "/backend" in pyexec_cmd and "/backend/api" in pyexec_vols, (
+        "pyexec-tests needs backend/api mounted on PYTHONPATH for cross-layer table checks, "
+        "appended in command rather than environment so /opt/rdkit stays on PYTHONPATH"
+    )
+    assert "PYTHONPATH" not in str(pyexec_svc.get("environment") or ""), (
+        "setting PYTHONPATH in pyexec-tests.environment overwrites /opt/rdkit in the image"
+    )

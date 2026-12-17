@@ -63,6 +63,11 @@ EXTENSION_TYPES: dict[str, DataType] = {
     "csv": DataType.CSV,
     "npz": DataType.ARRAY,
     "png": DataType.PNG,
+    "mtz": DataType.MTZ,
+    "ccp4": DataType.CCP4,
+    "mrc": DataType.CCP4,
+    "map": DataType.CCP4,
+    "dx": DataType.DX,
     "txt": DataType.TEXT,
     "text": DataType.TEXT,
     "md": DataType.TEXT,
@@ -103,6 +108,12 @@ def type_from_content(content: bytes) -> Optional[DataType]:
     # .npz is a zip archive; so is nothing else Aevom stores.
     if content.startswith(b"PK\x03\x04"):
         return DataType.ARRAY
+    # Crystallographic MTZ reflection files begin with ASCII "MTZ ".
+    if content.startswith(b"MTZ "):
+        return DataType.MTZ
+    # CCP4 / MRC volumetric maps carry the 4-byte magic tag "MAP " at byte 208.
+    if len(content) >= 212 and content[208:212] == b"MAP ":
+        return DataType.CCP4
 
     try:
         head = content[:_SNIFF_BYTES].decode("utf-8")
@@ -127,6 +138,13 @@ def type_from_content(content: bytes) -> Optional[DataType]:
         )
     if stripped.startswith(">"):
         return DataType.FASTA
+    # OpenDX maps frequently begin with '#' header comments (e.g. GIST, APBS, cpptraj).
+    first_non_comment = next(
+        (ln.strip() for ln in head.splitlines() if ln.strip() and not ln.lstrip().startswith("#")),
+        "",
+    )
+    if first_non_comment.startswith("object 1 class gridpositions"):
+        return DataType.DX
 
     lines = head.splitlines()
     if any(line.startswith(_PDB_RECORDS) for line in lines):

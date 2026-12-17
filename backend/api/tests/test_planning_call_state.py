@@ -156,6 +156,35 @@ def recorder():
     return FakeRecorder(findings=FINDINGS, candidates=CANDIDATES)
 
 
+# Every workflow subgraph, so a new one cannot be added without the seeding
+# invariant below being asserted of it too.
+WORKFLOW_BUILDERS = (
+    ("small_molecule", "build_small_molecule_graph"),
+    ("structure_prediction", "build_structure_prediction_graph"),
+    ("docking", "build_docking_graph"),
+    ("protein_ligand", "build_protein_ligand_graph"),
+    ("selectivity", "build_selectivity_graph"),
+)
+
+# The four prose workflows carry their whole instruction in ``query``.
+# run_selectivity_analysis takes typed inputs instead, because its first node
+# measures rather than reasons and cannot read a receptor choice out of a
+# sentence.
+WORKFLOW_CALL_ARGS: dict[str, dict] = {
+    "run_selectivity_analysis": {
+        "ligands": ["CCO"],
+        "target_label": "PGK2",
+        "counter_label": "PGK1",
+        "target_pdb_id": "2PAA",
+        "counter_pdb_id": "2X15",
+    },
+}
+
+
+def workflow_call_args(name: str) -> dict:
+    return WORKFLOW_CALL_ARGS.get(name, {"query": "go"})
+
+
 class CapturingGraph:
     """Records the state it was invoked with and yields no events."""
 
@@ -276,7 +305,7 @@ class TestThePlanningPromptCarriesTheBlocks:
         from api.context.assembler import ContextAssembler
 
         state = await seeded_state(storage, recorder)
-        return ContextAssembler("BASE")._build_system_message(state).content
+        return ContextAssembler("BASE").assemble(state)[-1].content
 
     async def test_candidates_and_exclusions_reach_the_prompt(
         self, backends, storage, recorder
@@ -313,12 +342,7 @@ class TestWorkflowSubgraphsSeeTheParentsSession:
         """Workflow tools whose subgraphs record the state they are handed."""
         graph = CapturingGraph()
 
-        for module, name in (
-            ("small_molecule", "build_small_molecule_graph"),
-            ("structure_prediction", "build_structure_prediction_graph"),
-            ("docking", "build_docking_graph"),
-            ("protein_ligand", "build_protein_ligand_graph"),
-        ):
+        for module, name in WORKFLOW_BUILDERS:
             imported = __import__(f"api.graph.workflows.{module}", fromlist=[name])
             monkeypatch.setattr(imported, name, lambda *a, **k: graph)
 
@@ -367,7 +391,7 @@ class TestWorkflowSubgraphsSeeTheParentsSession:
 
         for name, tool in tools.items():
             graph.initial_state = None
-            await tool.coroutine(query="go")
+            await tool.coroutine(**workflow_call_args(name))
             assert graph.initial_state["storage_state"]["is_empty"] is False, name
 
     async def test_the_child_sees_the_candidate_ledger(
@@ -426,12 +450,7 @@ class TestAnUnreachableBackendDoesNotEndTheTurn:
 
     async def test_the_workflow_still_runs(self, broken_redis, monkeypatch):
         graph = CapturingGraph()
-        for module, name in (
-            ("small_molecule", "build_small_molecule_graph"),
-            ("structure_prediction", "build_structure_prediction_graph"),
-            ("docking", "build_docking_graph"),
-            ("protein_ligand", "build_protein_ligand_graph"),
-        ):
+        for module, name in WORKFLOW_BUILDERS:
             imported = __import__(f"api.graph.workflows.{module}", fromlist=[name])
             monkeypatch.setattr(imported, name, lambda *a, **k: graph)
 

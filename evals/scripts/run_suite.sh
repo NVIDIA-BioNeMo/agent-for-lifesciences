@@ -142,6 +142,39 @@ else
     echo "Tool cache: off -- every tool call is live"
 fi
 
+# --- Hold the stack's images for the length of the run ----------------------
+#
+# Harbor tears the stack down after every trial, so between one trial's `down`
+# and the next one's `up` no container uses any of its images. On a CI runner
+# the daemon is shared, and every build job begins with .docker-prune from
+# .gitlab-ci.yml: `docker image prune -af --filter until=72h`. "until" is the
+# image's creation time, which for postgres, redis, phoenix or a cache-hit
+# aevom-* build is long past. Observed: a main pipeline's build jobs pruned as
+# the first trial ended, and the other six failed on "No such image".
+#
+# prune keeps any image a container refers to, including one that was created
+# and never started, so each image gets such a container. Nothing runs. The
+# entrypoint is there because `docker create` rejects an image with no CMD.
+HOLD_LABEL="aevom.eval-hold=${CI_JOB_ID:-$$}"
+release_image_holds() {
+    docker ps -aq --filter "label=$HOLD_LABEL" | xargs -r docker rm >/dev/null 2>&1 || true
+}
+trap release_image_holds EXIT INT TERM
+
+# Holds a killed job never released would pin their images, and so fill the disk
+# the prune protects. Older than the eval jobs' 2h timeout, so never a live run's.
+docker container prune -f --filter "label=aevom.eval-hold" --filter "until=3h" >/dev/null || true
+
+stack_images=$(docker compose -f docker-compose.eval.yml config --images)
+for image in $stack_images; do
+    if ! docker create --label "$HOLD_LABEL" --entrypoint true "$image" >/dev/null; then
+        echo "ERROR: $image is not on the Docker daemon and could not be pulled," >&2
+        echo "       so no trial would be able to start the stack." >&2
+        exit 1
+    fi
+done
+echo "Holding $(wc -w <<<"$stack_images") stack images until the run ends."
+
 # --- Make the daemon able to see what the stack mounts ----------------------
 #
 # The stack bind-mounts both key files, prompts.md and the tool cache. Those
@@ -169,7 +202,7 @@ cleanup_staging() {
     docker run --rm -v "$(dirname "$STAGING"):/parent" --entrypoint /bin/sh alpine:3 \
         -c "rm -rf '/parent/$(basename "$STAGING")'" >/dev/null 2>&1 || true
 }
-trap cleanup_staging EXIT INT TERM
+trap 'cleanup_staging; release_image_holds' EXIT INT TERM
 
 if ! daemon_can_see "$HOST_PROJECT_PATH"; then
     # Rather than telling the operator to reconfigure their runner, copy the few
@@ -181,6 +214,7 @@ if ! daemon_can_see "$HOST_PROJECT_PATH"; then
     echo "Staging the stack's mounts to $STAGING on the Docker host instead."
     cleanup_staging
     tar -c prompts.md API_KEY_NV API_KEY_NVINF API_KEY_ANTHROPIC API_KEY_OPENAI \
+        deploy/dev/seaweedfs-s3.json \
         | docker run -i --rm -v "$STAGING:/dst" alpine:3 tar -x -C /dst
     if [ -n "$CACHE_SOURCE" ]; then
         tar -c -C "$(dirname "$CACHE_SOURCE")" "$(basename "$CACHE_SOURCE")" \

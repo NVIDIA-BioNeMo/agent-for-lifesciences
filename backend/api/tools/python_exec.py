@@ -27,11 +27,13 @@ import json
 import logging
 import os
 import re
+from pathlib import Path
 from typing import Any
 
 import httpx
 from opentelemetry import trace
 
+from api.references import REFERENCE_PATTERN
 from api.sandbox import get_session_manager
 from api.sandbox.openshell_manager import (
     SandboxUnavailableError,
@@ -54,9 +56,10 @@ _NETWORK_DENIAL = re.compile(
 _FILESYSTEM_DENIAL = re.compile(r"\[Errno 13\] Permission denied: '")
 
 SANDBOX_NETWORK_NOTE = (
-    "\n\n[The sandbox policy blocked a network request. python_execute can "
-    "reach the Aevom backend (through the aevom client), PubChem and RCSB "
-    "search, and nothing else. Use the dedicated tools for other services.]"
+    "\n\n[The sandbox policy blocked a network request. python_execute has zero "
+    "external internet egress and can reach only the Aevom backend through the "
+    "aevom client (including aevom.search_pubchem / download_pubchem_sdf / "
+    "lookup_ccd_code). Use the dedicated tools for other services.]"
 )
 SANDBOX_FILESYSTEM_NOTE = (
     "\n\n[The sandbox policy blocked a filesystem write. Only /tmp and the "
@@ -73,10 +76,9 @@ def sandbox_denial_note(text: str) -> str:
         notes += SANDBOX_FILESYSTEM_NOTE
     return notes
 
-# Pattern to detect data references in code (e.g., pdb_abc12345, annotated_cif_919e0b2e)
-# Reference format: {type}_{hex_id} where hex_id is 8 characters and the type
-# may itself contain underscores
-DATA_REF_PATTERN = re.compile(r"\b([a-z]+(?:_[a-z]+)*_[a-f0-9]{8})\b")
+# Data references in code: pdb_abc12345, annotated_cif_919e0b2e, or
+# sdf_abc12345:3 for one record of an SDF.
+DATA_REF_PATTERN = REFERENCE_PATTERN
 
 # Execution budgets, in seconds. The default covers descriptor panels and
 # similarity matrices over a few hundred molecules; the ceiling leaves room for
@@ -197,6 +199,203 @@ def _handwritten_structures(code: str) -> int:
     return found
 
 
+# The always-sent half of the description: what the sandbox allows, the
+# mistakes it punishes, and the helpers by name. The worked examples live in
+# the python-sandbox skill, so the ~3k tokens they cost are paid only by a
+# turn that reads them rather than by every call of every session.
+_DESCRIPTION = """Execute Python code in a secure sandbox for computation and analysis.
+
+**Do NOT use python_execute for these — use the dedicated tools instead:**
+- Searching PubChem → search_pubchem
+- Getting molecular properties → get_pubchem_properties
+- Downloading SDF structures → download_pubchem_sdf
+- Looking up CCD codes → lookup_ccd_code
+- Visualizing SDF molecules → visualize_sdf
+
+**Use this tool when you need to:**
+- Compute distances between atoms
+- Calculate angles or dihedral angles
+- Analyze geometric relationships in a selection
+- Perform statistical analysis on atom properties
+- Run custom calculations on coordinates
+- Load and analyze stored molecular data (PDB, SDF, sequences)
+- RDKit fragment analysis or custom cheminformatics
+
+**Available in the execution environment:**
+- `numpy` (also as `np`) - array operations, linear algebra
+- `pandas` (via import) - DataFrame analysis (`aevom.load_df(ref)` / `aevom.store_csv(df)`)
+- `math` - mathematical functions
+- `scipy` (via import) - scientific computing
+- `rdkit` (via import) - molecular analysis
+- `Bio` (BioPython, via import) - PDB parsing, sequences, neighbour search
+- `biotite` (via import) - fast structure parsing, superimposition, SASA
+- `openbabel` (via import) - format conversion, protonation, partial charges
+- `sklearn` (via import) - clustering, PCA, regression over descriptors
+- `safe` (via import) - SAFE fragment notation (`safe.encode` / `safe.decode`)
+- `mdtraj` (via import) - MD trajectory analysis: RDF, RMSD, RMSF, DSSP, H-bonds
+- `matplotlib.pyplot` (via import) - plots, shown with `aevom.show_figure`
+- `aevom` - client for loading/storing data, PubChem search, and visualization
+
+Each of these has a skill with worked examples; call `load_skill` when you need
+more than a one-liner.
+
+**MD trajectories and plots** (call `load_skill("molecular-dynamics")` first for
+worked examples): `job_status` lists an MD job's chunk and topology references.
+`aevom.load_trajectory(trajectory_refs=[...], topology_ref="pdb_...",
+selection="water and name O", stride=10)` returns an MDTraj `Trajectory` (nm,
+ps, periodic box included) holding only the selected atoms, renumbered from 0;
+`aevom.iter_trajectory(...)` takes the same arguments and yields one chunk at a
+time. Never pass a reference string to `md.load`, and build atom pairs with
+`t.topology.select_pairs(a, b)`, not Python loops (a million pairs is already
+slow). Draw with matplotlib, then `aevom.show_figure(fig, caption=...)` returns a
+markdown image line: put it in your reply, as is, and the plot shows in the chat.
+
+**Exploring an unfamiliar object:** `dir(obj)`, `help(obj)` and
+`inspect.signature(fn)` work, as do `obj.__doc__`, `obj.__name__` and
+`type(x).__name__`. Start with `help(aevom)` for the client's helpers.
+
+**NOT AVAILABLE (no network access):**
+- requests, urllib.request, http.client, socket, os, subprocess, sys
+- sklearn.datasets (downloads and reads files; everything else in sklearn works)
+- biotite.database (fetches from RCSB/UniProt) and biotite.application (runs
+  external programs); the rest of biotite works
+- PLIP is not installed here — use the `plip_interactions` tool
+
+**There are no files in the sandbox.** `open()` is rejected, so every library
+must be driven from strings: load with `aevom.load_pdb(ref)`, then hand the text
+to `openbabel`'s `ReadString`, or wrap it in `io.StringIO` for BioPython and
+biotite. Path-based readers have nothing to point at.
+
+**Parsing structures with biotite — pass `model=1`.**
+`PDBFile.get_structure()` (and the pdbx/mmCIF equivalent) returns an
+`AtomArrayStack` — one entry per model — *even for a single-model file*, so an
+atom-length boolean mask indexes the wrong axis and raises
+`IndexError: boolean index did not match indexed array along axis 0; size of
+axis is 1`. Ask for a flat `AtomArray` with `model=1`, and request the B-factor
+column (this is where `openfold3`/`boltz2` put per-residue pLDDT) explicitly —
+it is dropped otherwise:
+```python
+arr = pdb.PDBFile.read(io.StringIO(aevom.load_pdb(ref))).get_structure(
+    model=1, extra_fields=["b_factor"])   # AtomArray, with arr.b_factor
+```
+
+**In-place item and slice assignment works on `list`, `dict`, `set`, NumPy
+arrays, pandas DataFrames/Series, and scientific parameter objects.** Idioms
+like `df["score"] = ...`, `arr[mask] = 0`, `counts[k] += 1`, and
+`params = AllChem.ETKDGv3(); params.randomSeed = 42` are all allowed. Only
+mutating modules, builtins, `aevom`, or augmented attribute assignment
+(`obj.attr += 1`) remains blocked.
+
+**`aevom` helpers** -- `help(aevom)` shows their signatures; worked examples for
+every one are in the `python-sandbox` skill.
+- Read: `aevom.load(ref)`, `load_json(ref)`, `load_df(ref)` (CSV/TSV/JSON
+  DataFrame), `load_table(ref)`, `load_pdb`, `load_pdb_structure(ref)` (PDB or
+  mmCIF), `load_coords` (PDB/mmCIF/SDF numpy), `load_rdkit_mol`,
+  `load_sdf_records(ref)` (yields `(ref:N, mol)` per record; never split an SDF
+  on `$$$$` by hand), `load_array`, `load_safe`, `load_selection`,
+  `three_to_one(resname)`. `aevom.allowed_refs` lists every stored reference.
+- Write: `store_json(obj)`, `store_csv(df_or_rows)`, `store_sdf`,
+  `store_smiles`, `store_pdb`, `store_safe`, `store_array`,
+  `store_selection(pdb_ref, [56, "100-120"], chain="A", name=...)`, and
+  `store(data_type, content)` return refs; `mol_to_sdf`, `canonical_smiles`.
+- Programmatic 3D vision (how you "see" structures; returns compact ~3-4 KB
+  dicts — print them or check `.keys()`, never guess key names):
+  - `inspect_pose(complex_ref, ligand_chain=..., ligand_sdf_ref=...)`: keys
+    `flags`, `smiles`, `complementarity`, `polar_summary`,
+    `unsatisfied_buried_polar` (`ligand`, `newly_buried_protein`),
+    `polar_interactions`, `mismatches_and_repulsions`, `protein_clashes`,
+    `internal_geometry`, `cofactors_and_solvent`.
+  - `pocket_profile(pdb_or_mmcif_ref, center_or_ligand_ref=..., radius=6.0)`:
+    keys `lining_residues`, `polar_anchors`, `hydrophobic_patches`,
+    `metals_and_cofactors`, `pocket_waters`, `open_directions`.
+  - `corridor_residues(pdb_ref, point_a, point_b)`: keys
+    `min_clearance_angstrom`, `steric_walls`, `polar_opportunities`,
+    `hydrophobic_lining`.
+  - `pose_drift(complex_ref, reference_refs=..., pocket_ref=...)`: keys
+    `poses`, `consensus` (CA-aligned fragment/MCS RMSD & multi-pose spread;
+    pass a list of >=2 poses or `reference_refs=[...]`).
+- Chemistry: `mol_from_smiles`, then `embed_mol_3d(mol)` for 3D coordinates --
+  use it rather than `AllChem.EmbedMolecule`: it retries with ETKDGv3, and if it
+  fails the geometry is impossible, so say so rather than passing 2D
+  coordinates off as 3D. `describe_molecule(smiles)` (formula, groups, rings,
+  instability: read the graph, not the string), `aevom.sa_score(smiles)`
+  (synthetic accessibility, 1 easy to 10 hard; the scorer is unreachable
+  without this helper), `safe_from_smiles` (falls back to other slicers, and to
+  the canonical SMILES only if nothing fragments), `smiles_from_safe`,
+  `scaffold_to_safe(smiles, min, max)` (raises when there is no attachment
+  point rather than letting GenMol echo the input), `probe_grid(pdb_ref,
+  center=...)` (the arrays behind the `probe_grid` tool), and
+  `constrained_pose(fragment_refs, candidates, pocket_ref=...)`.
+- Ligands in structures: `aevom.ligand_from_pdb(pdb_ref, "LIG", chain=..., resnum=...)`
+  returns an MD-ready `sdf_ref` and a report (formula, charge, stereocentres,
+  altlocs, and an `atoms` table keyed by PDB atom name). Never read a ligand with
+  `Chem.MolFromPDBBlock(..., sanitize=True)`: a PDB has no bond orders, so it
+  saturates every ring and invents hydrogens -- a molecule that sanitizes and is
+  the wrong one. A refusal raises `aevom.LigandNotPreparedError` with `.status`
+  saying what to ask the user for.
+- Analogues: `aevom.enumerate_analogs(lead, similarity_min=0.7, r_groups=[...])`
+  returns every single-edit analogue with the similarity bound enforced per
+  product. Enumerate, filter with RDKit here, then score **a couple of hundred
+  survivors** in ONE batched `admet_predict` call; hand-writing a few analogues
+  is how property-optimisation tasks are lost. For a full descriptor-and-alerts
+  panel over a list of molecules prefer the `molecule_gates` tool.
+- Lookups and display: `search_pubchem(name)`, `get_pubchem_properties(cid)`,
+  `download_pubchem_sdf(cid)` (returns a reference), `lookup_ccd_code(name)`
+  (for openfold3 ligands), `visualize(mol_or_sdf, label=...)`.
+
+**The `selection` variable** (set when `selection_ref` is passed) is a dict with
+`atoms` -- each with `name`, `element`, `coords` (a list, so unhashable: key on
+residue fields instead) and `residue` (label `seqNumber`/`chainId`, author
+`authSeqNumber`/`authChainId`, `name`, `entityType`) -- plus `atom_count`,
+`residue_count`, `provenance` ("user" for the person's own picks) and helpers
+`selection.residues()` and `selection.residue_numbers(chain)`.
+
+**To return a result**, assign it to a variable named `result`:
+```python
+import numpy as np
+coords = np.array([a['coords'] for a in selection['atoms']])
+result = {"center_of_mass": coords.mean(axis=0).tolist()}
+```
+
+**Output is captured via print statements.** The final output includes both
+printed text and the `result` variable if set.
+"""
+
+_SANDBOX_SKILL = "python-sandbox"
+
+
+def _sandbox_reference() -> str:
+    """The python-sandbox skill's body, for profiles that cannot load it."""
+    from api.skills.registry import _DEFAULT_SKILLS_DIR
+
+    path = Path(os.environ.get("AEVOM_SKILLS_DIR", str(_DEFAULT_SKILLS_DIR)))
+    try:
+        text = (path / _SANDBOX_SKILL / "SKILL.md").read_text()
+    except OSError:
+        return ""
+    if text.startswith("---"):
+        text = text.split("---", 2)[-1]
+    return text.strip()
+
+
+def python_execute_description() -> str:
+    """The tool description, with the worked examples only where they are needed.
+
+    A profile that withholds ``load_skill`` -- a benchmark harness with a fixed
+    tool set -- cannot reach the skill, so it gets the examples inline, as
+    every profile did before they moved.
+    """
+    from api.tools.registry import ToolFilter
+
+    if ToolFilter().permits("load_skill"):
+        return (
+            f"{_DESCRIPTION}\nWorked examples for all of the above: "
+            f'load_skill(skill_id="{_SANDBOX_SKILL}").'
+        )
+    reference = _sandbox_reference()
+    return f"{_DESCRIPTION}\n{reference}" if reference else _DESCRIPTION
+
+
 class PythonExecuteTool(ContainerTool):
     """Execute Python code to analyze molecular selection data.
 
@@ -258,355 +457,7 @@ class PythonExecuteTool(ContainerTool):
             "type": "function",
             "function": {
                 "name": "python_execute",
-                "description": """Execute Python code in a secure sandbox for computation and analysis.
-
-**Do NOT use python_execute for these — use the dedicated tools instead:**
-- Searching PubChem → search_pubchem
-- Getting molecular properties → get_pubchem_properties
-- Downloading SDF structures → download_pubchem_sdf
-- Looking up CCD codes → lookup_ccd_code
-- Visualizing SDF molecules → visualize_sdf
-
-**Use this tool when you need to:**
-- Compute distances between atoms
-- Calculate angles or dihedral angles
-- Analyze geometric relationships in a selection
-- Perform statistical analysis on atom properties
-- Run custom calculations on coordinates
-- Load and analyze stored molecular data (PDB, SDF, sequences)
-- RDKit fragment analysis or custom cheminformatics
-
-**Available in the execution environment:**
-- `numpy` (also as `np`) - array operations, linear algebra
-- `math` - mathematical functions
-- `scipy` (via import) - scientific computing
-- `rdkit` (via import) - molecular analysis
-- `Bio` (BioPython, via import) - PDB parsing, sequences, neighbour search
-- `biotite` (via import) - fast structure parsing, superimposition, SASA
-- `openbabel` (via import) - format conversion, protonation, partial charges
-- `sklearn` (via import) - clustering, PCA, regression over descriptors
-- `safe` (via import) - SAFE fragment notation (`safe.encode` / `safe.decode`)
-- `aevom` - client for loading/storing data, PubChem search, and visualization
-
-Each of these has a skill with worked examples; call `load_skill` when you need
-more than a one-liner.
-
-**NOT AVAILABLE (no network access):**
-- requests, urllib.request, http.client, socket, os, subprocess, sys
-- sklearn.datasets (downloads and reads files; everything else in sklearn works)
-- biotite.database (fetches from RCSB/UniProt) and biotite.application (runs
-  external programs); the rest of biotite works
-- PLIP is not installed here — use the `plip_interactions` tool
-
-**There are no files in the sandbox.** `open()` is rejected, so every library
-must be driven from strings: load with `aevom.load_pdb(ref)`, then hand the text
-to `openbabel`'s `ReadString`, or wrap it in `io.StringIO` for BioPython and
-biotite. Path-based readers have nothing to point at.
-
-**Parsing structures with biotite — pass `model=1`.**
-`PDBFile.get_structure()` (and the pdbx/mmCIF equivalent) returns an
-`AtomArrayStack` — one entry per model — *even for a single-model file*, so an
-atom-length boolean mask indexes the wrong axis and raises
-`IndexError: boolean index did not match indexed array along axis 0; size of
-axis is 1`. Ask for a flat `AtomArray` with `model=1`, and request the B-factor
-column (this is where `openfold3`/`boltz2` put per-residue pLDDT) explicitly —
-it is dropped otherwise:
-```python
-arr = pdb.PDBFile.read(io.StringIO(aevom.load_pdb(ref))).get_structure(
-    model=1, extra_fields=["b_factor"])   # AtomArray, with arr.b_factor
-```
-
-**In-place assignment works only on `list`, `dict` and `set`.** `arr[0] = x`,
-`arr[:] = x` and `obj.attr = x` all raise `Write operations are restricted`,
-including on numpy arrays. Build new values instead — `arr + shift`,
-`np.where(...)`, `np.concatenate(...)` — or accumulate into a list and call
-`np.array()` at the end. Augmented assignment to a name you own (`a += 1`) is
-fine, as is any method call that mutates internally (`mol.SetProp(...)`).
-
-**Augmented assignment on an *item or slice* is rejected for every container**
-— `counts[k] += 1`, `arr[i] += x`, `lst[i] += 1` all fail (a compile-time
-restriction), even though plain `d[k] = v` is allowed. To tally into a dict use
-`collections.Counter`, or `counts[k] = counts.get(k, 0) + 1`; to collect unique
-things use a `set` comprehension; otherwise rebuild the value rather than
-mutating it in place.
-
-**Cheminformatics beyond the basics** — all of RDKit is importable, including
-the parts that are awkward to find:
-```python
-from rdkit.Chem.Scaffolds import MurckoScaffold   # scaffold extraction
-from rdkit.Chem import rdFMCS                     # maximum common substructure
-from rdkit.Chem import FilterCatalog              # PAINS / Brenk / NIH alerts
-from rdkit.Chem import ChemicalFeatures, RDConfig # pharmacophore features
-from rdkit.Chem import BRICS                      # retrosynthetic fragments
-
-# Synthetic accessibility needs a helper: its scorer lives outside the RDKit
-# package and reaching it requires sys, which the sandbox does not allow.
-sa = aevom.sa_score("CC(=O)Oc1ccccc1C(=O)O")  # 1 (easy) to 10 (hard)
-```
-
-**Analogues of a lead, with `aevom.enumerate_analogs`:**
-```python
-# Every single-edit analogue: swap one substituent, or decorate an aromatic CH.
-# `similarity_min` is enforced per product, so the bound is a guarantee rather
-# than a hope -- which is what makes this the right tool when a task says the
-# answer must stay within some Tanimoto of the molecule you started from.
-analogs = aevom.enumerate_analogs(lead_smiles, similarity_min=0.7)
-print(len(analogs))            # a few hundred from one lead, typically
-
-# Chemistry of your own in mind? Pass the substituents. Do not write out the
-# molecules: splicing a group into a ring by hand is where SMILES breaks, and
-# broken ones vanish into `if mol is None: continue` without a count. RDKit
-# does the attaching here, so an unparseable product is not reachable.
-analogs = aevom.enumerate_analogs(
-    lead_smiles, r_groups=["C#C", "SC(F)(F)F", "CN(C)S(=O)(=O)", "N1CCOCC1"],
-    similarity_min=0.7,
-)
-
-# Filter locally before spending an oracle call on anything. Every
-# drug-likeness bound is RDKit, so hundreds of molecules cost a second here and
-# nothing at all in tool calls.
-from rdkit import Chem
-from rdkit.Chem import Descriptors, Crippen, Lipinski
-keep = [s for s in analogs
-        if Descriptors.MolWt(Chem.MolFromSmiles(s)) < 600
-        and -1 <= Crippen.MolLogP(Chem.MolFromSmiles(s)) <= 5]
-```
-Enumerate and filter here, then score the survivors in ONE batched
-`admet_predict` call, which takes up to 256 molecules for the price of one.
-**Aim for a couple of hundred survivors, not tens.** Hand-writing a handful of
-analogues one at a time is the common way a property-optimisation task is lost:
-the molecule that clears the threshold is usually in the enumeration, and
-usually was not one of the six somebody thought of. Hit rates in analogue
-screening run at a few percent, so twenty candidates is a coin flip on whether
-a satisfying molecule is even present. `r_groups` defaults to forty common substituents and can
-be replaced; `decorate=False` keeps the heavy-atom count fixed. It does not
-edit scaffolds -- no ring-heteroatom walks, no positional isomers -- so those
-still have to be written by hand.
-For a full descriptor-and-alerts panel over a list of molecules, prefer the
-`molecule_gates` tool — it applies drug-likeness thresholds and reports which
-ones each molecule fails. Use Python here when you need the intermediate
-values, a custom threshold, or a calculation that tool does not do.
-
-**Loading and storing data with `aevom`:**
-```python
-# Every artifact in the current session is already loadable -- you do NOT need
-# to declare refs anywhere first. To act on all of them, enumerate the storage:
-for ref in sorted(aevom.allowed_refs):      # every stored reference, e.g. 'sdf_..'
-    if ref.startswith("sdf_"):
-        mol = aevom.load_rdkit_mol(ref)     # loads lazily, only when accessed
-        print(ref, aevom.canonical_smiles(mol))
-
-# Load a PDB structure
-pdb_data = aevom.load("pdb_abc12345")
-coords = aevom.load_coords("pdb_abc12345")
-
-# Load SDF as RDKit molecule
-mol = aevom.load_rdkit_mol("sdf_xyz789ab")
-from rdkit.Chem import Descriptors
-mw = Descriptors.MolWt(mol)
-
-# Store modified molecule
-sdf = aevom.mol_to_sdf(mol)
-new_ref = aevom.store_sdf(sdf, {"name": "modified"})
-
-# Get canonical SMILES from molecule
-smiles = aevom.canonical_smiles(mol)
-
-# Store a smiles string
-new_ref = aevom.store_smiles(smiles, {"name": "modified"})
-
-# SAFE fragment notation, for generative models like GenMol and SAFE-GPT.
-# (For a plain conversion prefer the smiles_to_safe / safe_to_smiles tools;
-# reach for Python when you need to inspect or edit the fragments.)
-safe_str = aevom.safe_from_smiles("CC(Cc1ccc(cc1)C(C(=O)O)C)C")
-fragments = safe_str.split(".")
-masked = aevom.scaffold_to_safe("C1CC(=O)NC1", 10, 15)  # scaffold + [*{10-15}]
-safe_ref = aevom.store_safe(masked, description="Lactam scaffold, masked")
-smiles = aevom.smiles_from_safe(aevom.load_safe("safe_abc12345"))
-
-# Load a numeric array (e.g. a PAE / pLDDT matrix returned by a skill tool
-# as an 'array_*' reference) and analyze it here rather than reading it as text
-# A SMILES is not legible: OC(F)(F)c1ccccc1 and C(F)(F)Oc1ccccc1 differ only in
-# which atom carries the ring, and one of them is a gem-fluorohydrin. Read the
-# graph rather than the string when a structure matters.
-d = aevom.describe_molecule(smiles)
-print(d["formula"], d["groups"], d["rings"], d["unstable"])
-
-rows = aevom.load_table("csv_abc12345")   # a stored results table, numbers parsed
-keep = [r for r in rows if r["CYP3A4_Veith"] < 0.5]   # keys are the file's headers
-# There is no `csv` or `pandas` here; load_table is how a stored table is read.
-
-pae = aevom.load_array("array_abc12345")
-print(pae.shape, pae.mean(), pae.max())
-sub_ref = aevom.store_array(pae[:120, 120:], description="interface PAE")
-```
-
-**Pocket interaction-energy maps with `aevom.probe_grid`:**
-```python
-# Where would a hydrophobe, a donor and an acceptor most want to sit?
-# Same computation as the `probe_grid` tool, but you get the array instead of
-# a summary -- use this when you want to cluster the wells, intersect the
-# families, or score positions of your own.
-grid = aevom.probe_grid("pdb_abc12345", center=[12.4, -3.1, 25.6])
-phobe, donor, acceptor = grid          # default probes C_H, N_D, O_A
-
-out = aevom.probe_grid("pdb_abc12345", center=[12.4, -3.1, 25.6],
-                       size=[24, 24, 24], return_details=True)
-origin, spacing = out["origin"], out["spacing"]
-# grid point (i, j, k) sits at origin + spacing * (i, j, k)
-```
-Use the `probe_grid` tool instead when a ranked list of sites is all you need.
-
-**Filtering linked fragments with `aevom.constrained_pose`:**
-```python
-# Can each candidate hold the fragments where they were posed? Same check the
-# `fragment_link` tool runs, over as many candidates as you like -- the rejects
-# never reach the transcript.
-rows = aevom.constrained_pose(["sdf_frag0001", "sdf_frag0002"], candidates,
-                              pocket_ref="pdb_abc12345")
-kept = sorted((r for r in rows if r["verified"]), key=lambda r: r["strain"])
-print(len(kept), "of", len(rows), "hold both poses")
-for r in kept[:5]:
-    print(r["smiles"], round(r["strain"], 1), r["min_protein_distance"])
-```
-Read strain and protein contact, not RMSD: the fragment atoms were pinned, so
-the fit to the given poses is near zero by construction.
-
-**Visualizing molecules in MolStar:**
-```python
-# Visualize RDKit molecule
-mol = aevom.load_rdkit_mol("sdf_abc12345")
-aevom.visualize(mol, label="My Molecule")
-
-# Visualize SDF content directly
-aevom.visualize(sdf_content, label="Aspirin")
-
-# Create and visualize from SMILES
-mol = aevom.mol_from_smiles("CCO")
-mol = aevom.embed_mol_3d(mol)  # Generate 3D coords
-aevom.visualize(mol, label="Ethanol")
-```
-
-**Searching PubChem:**
-```python
-# Search for a molecule by name
-result = aevom.search_pubchem("Ibuprofen")
-if result:
-    print(f"CID: {result['cid']}")
-    print(f"SMILES: {result['isomeric_smiles']}")
-    
-    # Get molecular properties
-    props = aevom.get_pubchem_properties(result['cid'])
-    print(f"MW: {props['molecular_weight']}")
-    print(f"H-bond donors: {props['h_bond_donor_count']}")
-    
-    # Download 3D structure - returns a reference directly!
-    sdf_ref = aevom.download_pubchem_sdf(result['cid'])
-    print(f"Stored as: {sdf_ref}")  # e.g., "sdf_abc12345"
-    
-    # The reference can be used directly with tools like vina_dock
-    # Or load for visualization/analysis:
-    mol = aevom.load_rdkit_mol(sdf_ref)
-    aevom.visualize(mol, label="Ibuprofen")
-```
-
-**Looking up CCD codes for OpenFold3:**
-```python
-# Look up PDB Chemical Component Dictionary code for a drug
-ccd_code = aevom.lookup_ccd_code("imatinib")
-print(f"CCD code: {ccd_code}")  # Output: STI
-
-# This is essential for openfold3 protein-ligand predictions
-# Use the returned code in: {"type": "ligand", "ccd_codes": ccd_code}
-```
-
-**When selection_ref is provided**, the `selection` variable contains:
-```python
-selection = {
-    "query_id": "...",
-    "molql": "...",  # The MolQL query that created this selection
-    "atoms": [
-        {
-            "name": "CA",       # Atom name (str)
-            "element": "C",     # Element symbol (str)
-            "id": 123,          # Atom ID (int)
-            "coords": [x, y, z], # 3D coordinates — LIST, not tuple!
-            "residue": {
-                "name": "ALA",      # Residue name (str)
-                "seqNumber": 45,    # Sequence number (int), LABEL numbering (label_seq_id)
-                "chainId": "A",     # Chain ID (str), LABEL numbering (label_asym_id)
-                "authSeqNumber": 61,  # Author numbering: what the viewer shows and MolQL atom.resno matches
-                "authChainId": "A",   # Author chain ID. Absent on selections stored by older versions
-                "entityType": "polymer"  # or "non-polymer"
-            }
-        },
-        ...
-    ],
-    "atom_count": 54,
-    "residue_count": 12,
-    "summary": "Selected 54 atoms in 12 residues",
-    "provenance": "user",  # "user" = residues the person picked by hand; "agent" = made by a tool
-    "name": "epitope"       # Present only when the selection was named
-}
-```
-
-`selection` (and `aevom.load_selection(ref)`) is a dict with residue helpers, so you do not have to group atoms yourself:
-```python
-for r in selection.residues():   # each residue once, in order
-    # r["chain"], r["number"]            author numbering (what the viewer shows)
-    # r["label_chain"], r["label_seq"]   label numbering (what design tools call res_id)
-    # r["name"], r["ins_code"], r["entity_type"], r["author_known"]
-    # r["atoms"]    names of the atoms this selection holds in the residue
-    # r["partial"]  True when that is only some of a standard residue's atoms
-    ...
-numbers = selection.residue_numbers("A")   # author residue numbers in chain A
-```
-To turn residues you computed into a selection other tools can use (shown to the user, used as a design hotspot), store them:
-```python
-ref = aevom.store_selection("pdb_abc12345", [56, "100-120"], chain="A", name="epitope")
-```
-Numbers are author numbering unless you pass `numbering="label"`.
-
-A selection can hold chosen atoms rather than whole residues (the user right-clicks atoms in the viewer; select_residues takes `atoms`). Check `r["partial"]` before assuming a residue is complete. To store atoms, name them per residue or for all of them, e.g. `aevom.store_selection(ref, ["56:OH", "115:CB,CG"], chain="A")` or `aevom.store_selection(ref, [56, 115], chain="A", atoms="sidechain")` (also `backbone`, or a list of names).
-
-**WARNING**: `coords` is a list `[x, y, z]` and CANNOT be used as a dict key or in sets (unhashable). Use string keys for grouping, e.g. `f"{atom['residue']['name']}{atom['residue']['seqNumber']}"`. Residue fields (`name`, `seqNumber`, `chainId`) are scalars and safe to use as keys.
-
-**To return a result**, assign it to a variable named `result`:
-```python
-import numpy as np
-coords = np.array([a['coords'] for a in selection['atoms']])
-result = {"center_of_mass": coords.mean(axis=0).tolist()}
-```
-
-**Output is captured via print statements.** The final output includes both
-printed text and the `result` variable if set.
-
-**Examples:**
-
-1. Distance between first two atoms:
-```python
-import numpy as np
-a1, a2 = selection['atoms'][:2]
-dist = np.linalg.norm(np.array(a1['coords']) - np.array(a2['coords']))
-print(f"Distance: {dist:.2f} Angstroms")
-```
-
-2. Center of mass:
-```python
-import numpy as np
-coords = np.array([a['coords'] for a in selection['atoms']])
-com = coords.mean(axis=0)
-print(f"Center of mass: ({com[0]:.2f}, {com[1]:.2f}, {com[2]:.2f})")
-```
-
-3. Load and analyze a predicted structure:
-```python
-# Load PDB from structure prediction
-coords = aevom.load_coords("pdb_abc12345")
-center = coords.mean(axis=0)
-print(f"Center of mass: {center}")
-print(f"Structure has {len(coords)} atoms")
-```""",
+                "description": python_execute_description(),
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -717,6 +568,8 @@ print(f"Structure has {len(coords)} atoms")
         """
         code = arguments.get("code", "")
         selection_ref = arguments.get("selection_ref")
+        if isinstance(selection_ref, str) and selection_ref.strip().lower() in ("", "none", "null"):
+            selection_ref = None
         data_refs = arguments.get("data_refs", [])
         timeout_seconds = arguments.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)
 
@@ -735,9 +588,9 @@ print(f"Structure has {len(coords)} atoms")
         # selections that would cause errors like "IndexError: invalid index to scalar"
         # Determine session_id for selection lookup
         _sel_session_id = getattr(self._storage, "session_id", None) or "default"
-        from api.redis import get_redis as _get_redis
-        _redis = await _get_redis()
         if not selection_ref and "selection" in code:
+            from api.redis import get_redis as _get_redis
+            _redis = await _get_redis()
             latest = await get_latest_nonempty_selection(_redis, _sel_session_id)
             if latest:
                 selection_ref = latest.reference
@@ -856,9 +709,10 @@ print(f"Structure has {len(coords)} atoms")
         # fallback to the shared pyexec service: if the sandbox is unavailable
         # the call fails rather than running ungoverned.
         governed = openshell_enabled()
+        chat_session_id = getattr(self._storage, "session_id", None) or "default"
+        endpoint = None
         route: dict[str, Any] = {}
         if governed:
-            chat_session_id = getattr(self._storage, "session_id", None) or "default"
             try:
                 endpoint = await get_openshell_manager().get_endpoint(chat_session_id)
             except SandboxUnavailableError as e:
@@ -888,14 +742,65 @@ print(f"Structure has {len(coords)} atoms")
             if sandbox_context:
                 request_data["sandbox_context"] = sandbox_context
 
-            response = await self._call_service(
-                endpoint="/execute",
-                method="POST",
-                json_data=request_data,
-                timeout=float(timeout_seconds + 10),
-                retries=2 if is_training else 0,
-                **route,
-            )
+            _stale_status_codes = frozenset({404, 412, 502, 503})
+            try:
+                response = await self._call_service(
+                    endpoint="/execute",
+                    method="POST",
+                    json_data=request_data,
+                    timeout=float(timeout_seconds + 10),
+                    retries=2 if is_training else 0,
+                    **route,
+                )
+            except (httpx.HTTPStatusError, httpx.ConnectError) as exc:
+                is_stale_http = (
+                    isinstance(exc, httpx.HTTPStatusError)
+                    and exc.response is not None
+                    and exc.response.status_code in _stale_status_codes
+                )
+                is_connect_err = isinstance(exc, httpx.ConnectError)
+                if not (governed and endpoint is not None and (is_stale_http or is_connect_err)):
+                    raise
+                reason = (
+                    f"HTTP {exc.response.status_code}"
+                    if is_stale_http
+                    else type(exc).__name__
+                )
+                old_name = endpoint.name
+                logger.warning(
+                    "OpenShell sandbox %s for session %s failed with %s; evicting and retrying on a fresh sandbox",
+                    old_name,
+                    chat_session_id,
+                    reason,
+                )
+                manager = get_openshell_manager()
+                await manager.evict_session_sandbox(chat_session_id, old_name, reason=reason)
+                try:
+                    endpoint = await manager.get_endpoint(chat_session_id)
+                except SandboxUnavailableError as e:
+                    return ToolResult.error(
+                        f"Python sandbox failed ({reason}) and replacement unavailable: {e}"
+                    )
+                tool_span = trace.get_current_span()
+                tool_span.set_attribute("sandbox.reclaimed", True)
+                tool_span.set_attribute("sandbox.reclaimed_from", old_name)
+                tool_span.set_attribute("sandbox.retry_reason", reason)
+                tool_span.set_attribute("sandbox.name", endpoint.name)
+                tool_span.set_attribute("sandbox.wait_ms", round(endpoint.wait_ms, 1))
+                tool_span.set_attribute("sandbox.cold_start", endpoint.cold_start)
+                route = {
+                    "base_url": endpoint.base_url,
+                    "headers": endpoint.headers,
+                    "client_kwargs": endpoint.httpx_kwargs,
+                }
+                response = await self._call_service(
+                    endpoint="/execute",
+                    method="POST",
+                    json_data=request_data,
+                    timeout=float(timeout_seconds + 10),
+                    retries=2 if is_training else 0,
+                    **route,
+                )
 
             success = response.get("success", False)
             output = response.get("output", "")
@@ -973,19 +878,6 @@ print(f"Structure has {len(coords)} atoms")
                         "mistake; aevom.describe_molecule(s) lists the groups "
                         "actually present, which is how a structure that is not "
                         "the one you meant gets caught before it is scored.]"
-                    )
-                if handwritten >= HANDWRITTEN_STRUCTURES:
-                    response_parts.append(
-                        f"\n[{handwritten} molecules in this code are written "
-                        "out as string literals. In a measured sample about 45% "
-                        "of hand-written structures were unusable -- a fifth "
-                        "would not parse at all, and most of the rest had "
-                        "drifted off the scaffold -- and the failures are "
-                        "silent. aevom.enumerate_analogs(lead, r_groups=[...]) "
-                        "attaches substituents with RDKit, so pass the "
-                        "substituents you have in mind and let it write the "
-                        "molecules: it cannot produce an unparseable one, and "
-                        "similarity_min keeps the rest on scaffold.]"
                     )
 
                 # If there are visualization events, mention them

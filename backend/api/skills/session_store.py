@@ -177,6 +177,11 @@ def _redis_catalog_key(session_id: str) -> str:
     return f"skill:{session_id}"
 
 
+def _redis_active_tools_key(session_id: str) -> str:
+    """Redis key for capability-pack tools unlocked in a session."""
+    return f"skill_tools:{session_id}"
+
+
 def _candidate_skill_ids(skill_id: str) -> list[str]:
     """Robust id candidates for lookup.
 
@@ -208,11 +213,82 @@ class SkillSessionStore:
 
     def __init__(self, session_ttl: float = DEFAULT_SESSION_TTL):
         self._session_ttl = session_ttl
+        # In-process fallback when Redis is unconfigured (e.g. unit tests).
+        self._memory_activated_tools: dict[str, set[str]] = {}
 
     async def _get_redis(self):
+        import inspect
         from api.redis import get_redis
 
-        return await get_redis()
+        client = get_redis()
+        if inspect.isawaitable(client):
+            return await client
+        return client
+
+    async def activate_tools_for_session(
+        self,
+        session_id: Optional[str],
+        tool_names: set[str] | list[str] | tuple[str, ...],
+    ) -> set[str]:
+        """Mark capability-pack tools as unlocked for ``session_id`` (4h TTL)."""
+        names = {str(t) for t in tool_names if t}
+        if not session_id or not names:
+            return names
+        mem = self._memory_activated_tools.setdefault(session_id, set())
+        mem.update(names)
+        try:
+            redis = await self._get_redis()
+            if redis is not None:
+                raw = await redis.get(_redis_active_tools_key(session_id))
+                existing: set[str] = set(json.loads(raw)) if raw else set()
+                merged = existing | mem
+                mem.update(merged)
+                await redis.set(
+                    _redis_active_tools_key(session_id),
+                    json.dumps(sorted(merged)),
+                    ex=int(self._session_ttl),
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "Using in-memory fallback for session tool activation (%s): %s",
+                session_id,
+                exc,
+            )
+        return set(mem)
+
+    async def get_activated_tools(self, session_id: Optional[str]) -> set[str]:
+        """Return capability-pack tools unlocked so far for ``session_id``."""
+        if not session_id:
+            return set()
+        mem = set(self._memory_activated_tools.get(session_id, ()))
+        try:
+            redis = await self._get_redis()
+            if redis is not None:
+                raw = await redis.get(_redis_active_tools_key(session_id))
+                if raw:
+                    loaded = {str(t) for t in json.loads(raw) if t}
+                    mem.update(loaded)
+                    self._memory_activated_tools[session_id] = set(mem)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "Could not read Redis activated tools for %s: %s",
+                session_id,
+                exc,
+            )
+        return mem
+
+    async def clear_activated_tools(self, session_id: Optional[str] = None) -> None:
+        """Clear unlocked tools (for ``session_id`` or all in-memory sessions in tests)."""
+        if session_id is None:
+            self._memory_activated_tools.clear()
+            return
+        self._memory_activated_tools.pop(session_id, None)
+        try:
+            redis = await self._get_redis()
+            if redis is not None and hasattr(redis, "delete"):
+                await redis.delete(_redis_active_tools_key(session_id))
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _load_catalog(self, session_id: str) -> dict[str, SkillMeta]:
         redis = await self._get_redis()

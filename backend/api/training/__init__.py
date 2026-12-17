@@ -23,10 +23,9 @@ DPO Training:
 
 GRPO Training (NeMo-Gym Integration):
     - CDDDatasetAdapter: Convert aevom-data-gen to NeMo-Gym format
-    - TrainingDataPreloader: Load molecules into storage at episode start
-    - TieredRewardComputer: Multi-tier reward computation
+    - TrainingProfile / resolve_rl_tool_schemas: Declarative tool-parity profiles
+    - compute_episode_rewards: Single-contract multi-tier reward computation
     - LLMJudge: Reasoning quality evaluation
-    - ConversationController: Advanced mode hypothesis->fix flow
 
 The NeMo-Gym resource server lives at training/nemo_gym_wrapper/app.py.
 """
@@ -47,33 +46,26 @@ from api.training.dataset_adapter import (
     convert_dataset,
 )
 
-from api.training.data_preloader import (
-    TrainingDataPreloader,
-    PreloadResult,
-    MockStorageService,
-    load_training_task,
-    iter_training_tasks,
-    preload_task_data,
+from api.training.profiles import (
+    TRAINING_PROFILES,
+    TrainingProfile,
+    get_training_profile,
+    resolve_rl_tool_schemas,
+    select_rl_active_tools,
 )
 
 from api.training.rewards import (
-    TieredRewardComputer,
+    REWARD_CATALOG,
+    TOOL_REWARD_SCHEDULE,
     ToolUsageStats,
     ToolUsageDetector,
+    compute_episode_rewards,
+    compute_tool_schedule_reward,
     detect_sabotage_type_in_text,
     detect_differentiation,
-    compute_reward,
+    extract_final_response_text,
+    normalize_ground_truth_for_judge,
     DEFAULT_REWARD_CONFIG,
-)
-
-from api.training.tool_detector import (
-    TrajectoryAnalyzer,
-    TrajectoryAnalysis,
-    PythonCodeAnalysis,
-    DockingAnalysis,
-    analyze_tool_calls,
-    extract_docking_results,
-    extract_computed_metrics,
 )
 
 from api.training.judge import (
@@ -84,14 +76,13 @@ from api.training.judge import (
     evaluate_reasoning,
 )
 
-from api.training.conversation_controller import (
-    ConversationController,
-    AdvancedModeConfig,
-    AdvancedModeState,
-    HypothesisDetectionResult,
-    ModificationDetectionResult,
-    detect_hypothesis_in_text,
-    detect_modification_in_code,
+from api.training.verifiers import (
+    TaskVerifier,
+    VerifierResult,
+    VERIFIER_REGISTRY,
+    get_verifier,
+    list_verifiers,
+    verify_episode_by_family,
 )
 
 __all__ = [
@@ -105,41 +96,35 @@ __all__ = [
     "MoleculePair",
     "TrainingTask",
     "convert_dataset",
-    # Preloader
-    "TrainingDataPreloader",
-    "PreloadResult",
-    "MockStorageService",
-    "load_training_task",
-    "iter_training_tasks",
-    "preload_task_data",
+    # Profiles
+    "TRAINING_PROFILES",
+    "TrainingProfile",
+    "get_training_profile",
+    "resolve_rl_tool_schemas",
+    "select_rl_active_tools",
     # Rewards
-    "TieredRewardComputer",
+    "REWARD_CATALOG",
+    "TOOL_REWARD_SCHEDULE",
     "ToolUsageStats",
     "ToolUsageDetector",
+    "compute_episode_rewards",
+    "compute_tool_schedule_reward",
     "detect_sabotage_type_in_text",
     "detect_differentiation",
-    "compute_reward",
+    "extract_final_response_text",
+    "normalize_ground_truth_for_judge",
     "DEFAULT_REWARD_CONFIG",
-    # Tool Detection
-    "TrajectoryAnalyzer",
-    "TrajectoryAnalysis",
-    "PythonCodeAnalysis",
-    "DockingAnalysis",
-    "analyze_tool_calls",
-    "extract_docking_results",
-    "extract_computed_metrics",
     # Judge
     "LLMJudge",
     "JudgePrompts",
     "JudgeResult",
     "MockJudge",
     "evaluate_reasoning",
-    # Advanced Mode
-    "ConversationController",
-    "AdvancedModeConfig",
-    "AdvancedModeState",
-    "HypothesisDetectionResult",
-    "ModificationDetectionResult",
-    "detect_hypothesis_in_text",
-    "detect_modification_in_code",
+    # RLVR Verifiers (P3.2)
+    "TaskVerifier",
+    "VerifierResult",
+    "VERIFIER_REGISTRY",
+    "get_verifier",
+    "list_verifiers",
+    "verify_episode_by_family",
 ]

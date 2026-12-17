@@ -109,6 +109,8 @@ class LoadSkillTool(BaseTool):
         }
 
     async def execute(self, arguments: dict[str, Any]) -> ToolResult:
+        from api.tools.packs import GATED_PACK_TOOL_NAMES, tools_for_skill
+
         skill_id = (arguments.get("skill_id") or "").strip()
         if not skill_id:
             return ToolResult.error("skill_id is required.")
@@ -119,7 +121,27 @@ class LoadSkillTool(BaseTool):
             return ToolResult.error(
                 f"Skill '{skill_id}' not found. Check [SKILLS AVAILABLE] for valid ids."
             )
-        return ToolResult.text(_format_skill_body(skill))
+
+        announced = (
+            skill.announcement.qualified_names if skill.announcement else ()
+        )
+        unlocked = tools_for_skill(
+            skill.id,
+            allowed_tools=skill.allowed_tools,
+            announced_tools=announced,
+        )
+        if unlocked and self._session_id:
+            await store.activate_tools_for_session(self._session_id, unlocked)
+
+        body_text = _format_skill_body(skill)
+        newly_gated = sorted(unlocked & GATED_PACK_TOOL_NAMES)
+        if newly_gated:
+            body_text += (
+                "\n\n---\n[Tools unlocked for this session: "
+                + ", ".join(newly_gated)
+                + "]"
+            )
+        return ToolResult.text(body_text)
 
 
 class LoadSkillResourceTool(BaseTool):

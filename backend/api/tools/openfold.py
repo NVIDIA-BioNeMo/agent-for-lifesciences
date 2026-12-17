@@ -28,15 +28,24 @@ import re
 import tempfile
 from typing import Any
 
-import httpx
 
+from api.msa import (
+    ChainMsa,
+    chain_msa_ref_property,
+    msa_metadata,
+    msa_mode_property,
+    msa_summary_lines,
+    parse_msa_mode,
+    resolve_chain_msa,
+    top_level_msa_ref_property,
+)
 from api.storage import (
     ArtifactNotFoundError,
     InvalidReferenceError,
     format_storage_message,
 )
 
-from .base import DataIOCategory, NvidiaApiTool, ToolResult
+from .base import ContentType, DataIOCategory, NvidiaApiError, NvidiaApiTool, ToolResult
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +53,6 @@ logger = logging.getLogger(__name__)
 OPENFOLD3_API_URL = (
     "https://health.api.nvidia.com/v1/biology/openfold/openfold3/predict"
 )
-
 # Valid characters for different molecule types
 VALID_AMINO_ACIDS = set("ACDEFGHIKLMNPQRSTVWY")
 VALID_DNA_NUCLEOTIDES = set("ATCG")
@@ -130,8 +138,8 @@ class OpenFold3Tool(NvidiaApiTool):
                 "name": "openfold3",
                 "description": (
                     "Predict 3D structure of biomolecular complexes using OpenFold3. "
-                    "Supports single proteins, protein-ligand docking, protein-DNA/RNA "
-                    "complexes, and multi-chain protein assemblies.\n\n"
+                    "Prefer `boltz2` by default (accepts SMILES directly). "
+                    "OpenFold3 failures are returned explicitly.\n\n"
                     "USE CASES:\n"
                     "- Single protein structure prediction\n"
                     "- Protein-ligand docking (predict how a small molecule binds)\n"
@@ -141,9 +149,11 @@ class OpenFold3Tool(NvidiaApiTool):
                     "1. Simple mode: Use 'sequence_ref' or 'sequence' for single proteins\n"
                     "2. Complex mode: Use 'molecules' array for multi-molecule predictions\n\n"
                     "MSA SUPPORT:\n"
-                    "Optionally provide 'msa_ref' from msa_search to use a real multiple "
-                    "sequence alignment instead of a single-sequence placeholder. This "
-                    "significantly improves prediction quality.\n\n"
+                    "Each protein chain gets an alignment automatically (msa='auto'), "
+                    "searched once per sequence and cached. Pass msa='none' to fold "
+                    "from the single sequence, or 'msa_ref' from msa_search (top-level, "
+                    "or per protein in the molecules array) to supply one yourself. "
+                    "The result says which each chain got.\n\n"
                     "MOLECULES ARRAY:\n"
                     "Each molecule object requires a 'type' field:\n"
                     "- protein: Requires 'sequence' or 'sequence_ref'\n"
@@ -209,6 +219,7 @@ class OpenFold3Tool(NvidiaApiTool):
                                             "Chain identifier (e.g., 'A', 'B'). Auto-assigned if not provided."
                                         ),
                                     },
+                                    "msa_ref": chain_msa_ref_property(),
                                 },
                                 "required": ["type"],
                             },
@@ -222,16 +233,8 @@ class OpenFold3Tool(NvidiaApiTool):
                             ),
                             "x-aevom-reference": {"data_type": "sequence"},
                         },
-                        "msa_ref": {
-                            "type": "string",
-                            "description": (
-                                "Reference to stored MSA from msa_search. "
-                                "When provided, uses the real MSA instead of a "
-                                "single-sequence placeholder. "
-                                "Improves structure prediction quality significantly."
-                            ),
-                            "x-aevom-reference": {"data_type": "msa"},
-                        },
+                        "msa_ref": top_level_msa_ref_property(),
+                        "msa": msa_mode_property(),
                         "sequence": {
                             "type": "string",
                             "description": (
@@ -380,46 +383,56 @@ class OpenFold3Tool(NvidiaApiTool):
             }
         }
 
-    async def _resolve_msa(self, msa_ref: str) -> dict[str, Any]:
-        """Retrieve a3m alignment from storage and wrap in OpenFold3 format."""
-        if self._storage is None:
-            raise ValueError("Storage service not available. Cannot retrieve MSA data.")
-        try:
-            content, _ = await self._storage.retrieve_with_metadata(msa_ref)
-            a3m_text = content.decode("utf-8")
-            logger.info(f"Retrieved MSA from {msa_ref} ({len(a3m_text)} chars)")
-            return {
-                "main_db": {
-                    "a3m": {
-                        "alignment": a3m_text,
-                        "format": "a3m",
-                    }
+    @staticmethod
+    def _a3m_msa(a3m_text: str) -> dict[str, Any]:
+        """Wrap an a3m alignment in OpenFold3's MSA format."""
+        return {
+            "main_db": {
+                "a3m": {
+                    "alignment": a3m_text,
+                    "format": "a3m",
                 }
             }
-        except InvalidReferenceError:
-            raise ValueError(
-                f"Invalid MSA reference: '{msa_ref}'. "
-                "Use msa_search first to generate an MSA."
+        }
+
+    async def _attach_msas(
+        self, msa_requests: list[tuple[dict[str, Any], str]], msa_mode: str
+    ) -> list[ChainMsa]:
+        """Give each protein chain its alignment, after validation has passed.
+
+        A chain without one keeps the single-sequence placeholder OpenFold3
+        requires in place of an MSA.
+        """
+        chain_msas = []
+        for api_mol, chain_msa_ref in msa_requests:
+            chain_msa = await resolve_chain_msa(
+                chain_id=api_mol["id"],
+                sequence=api_mol["sequence"],
+                msa_ref=chain_msa_ref,
+                mode=msa_mode,
+                storage=self._storage,
             )
-        except ArtifactNotFoundError:
-            raise ValueError(
-                f"MSA data not found for reference '{msa_ref}'. "
-                "The data may have expired or the reference is invalid."
-            )
+            if chain_msa.a3m:
+                api_mol["msa"] = self._a3m_msa(chain_msa.a3m)
+            chain_msas.append(chain_msa)
+        return chain_msas
 
     async def _process_molecules(
         self,
         molecules: list[dict[str, Any]],
         msa_ref: str = "",
-    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], list[tuple[dict[str, Any], str]]]:
         """Process molecules array into API format.
 
         Args:
             molecules: List of molecule specifications from user.
-            msa_ref: Optional MSA reference applied to the first protein molecule.
+            msa_ref: Optional MSA reference for the first protein chain that has
+                no ``msa_ref`` of its own.
 
         Returns:
-            Tuple of (api_molecules_list, combined_metadata).
+            Tuple of (api_molecules_list, combined_metadata, msa_requests), the
+            last pairing each protein chain with the msa_ref that won precedence
+            for it.
         """
         api_molecules = []
         combined_metadata: dict[str, Any] = {
@@ -430,6 +443,8 @@ class OpenFold3Tool(NvidiaApiTool):
         }
 
         chain_id_counter = ord("A")
+        top_level_msa_available = bool(msa_ref)
+        msa_requests: list[tuple[dict[str, Any], str]] = []
 
         for i, mol in enumerate(molecules):
             mol_type = mol.get("type", "").lower()
@@ -438,27 +453,30 @@ class OpenFold3Tool(NvidiaApiTool):
 
             combined_metadata["molecule_types"].append(mol_type)
 
+            if mol.get("msa_ref") and mol_type != "protein":
+                raise ValueError(
+                    f"Molecule {i + 1}: an MSA can only be supplied for a protein chain."
+                )
+
             if mol_type == "protein":
                 sequence, seq_metadata = await self._resolve_sequence(mol)
                 self._validate_protein_sequence(sequence)
 
-                # Use real MSA if provided (for first protein, or per-molecule msa_ref)
-                mol_msa_ref = mol.get("msa_ref", "")
-                effective_msa_ref = mol_msa_ref or msa_ref
-                if effective_msa_ref and combined_metadata["protein_count"] == 0:
-                    msa_data = await self._resolve_msa(effective_msa_ref)
-                    logger.info(f"Using real MSA from {effective_msa_ref}")
-                    msa_ref = ""  # consume the top-level ref for first protein only
-                else:
-                    msa_data = self._build_protein_msa(sequence)
+                chain_msa_ref = mol.get("msa_ref", "")
+                if not chain_msa_ref and top_level_msa_available:
+                    chain_msa_ref = msa_ref
+                    top_level_msa_available = False
 
                 api_mol = {
                     "type": "protein",
                     "id": chain_id,
                     "sequence": sequence,
-                    "msa": msa_data,
+                    "msa": self._build_protein_msa(sequence),
                 }
                 api_molecules.append(api_mol)
+                msa_requests.append((api_mol, chain_msa_ref))
+                if chain_msa_ref:
+                    combined_metadata["msa_ref"] = chain_msa_ref
                 combined_metadata["protein_count"] += 1
                 combined_metadata[f"protein_{chain_id}_length"] = len(sequence)
 
@@ -542,7 +560,7 @@ class OpenFold3Tool(NvidiaApiTool):
                     "Must be 'protein', 'ligand', 'dna', or 'rna'."
                 )
 
-        return api_molecules, combined_metadata
+        return api_molecules, combined_metadata, msa_requests
 
     async def execute(self, arguments: dict[str, Any]) -> ToolResult:
         """Execute OpenFold3 structure prediction.
@@ -558,6 +576,10 @@ class OpenFold3Tool(NvidiaApiTool):
         molecules_input = arguments.get("molecules", [])
         sequence_ref = arguments.get("sequence_ref", "")
         msa_ref = arguments.get("msa_ref", "")
+        try:
+            msa_mode = parse_msa_mode(arguments.get("msa"))
+        except ValueError as e:
+            return ToolResult.error(str(e))
         raw_sequence = arguments.get("sequence", "")
         output_format = arguments.get("output_format", "pdb").lower()
         diffusion_samples = arguments.get("diffusion_samples", 1)
@@ -589,6 +611,8 @@ class OpenFold3Tool(NvidiaApiTool):
                 f"diffusion_samples must be an integer between 1 and 5, got: {diffusion_samples}"
             )
 
+        api_molecules: list[dict[str, Any]] = []
+        msa_requests: list[tuple[dict[str, Any], str]] = []
         try:
             # Determine mode: complex (molecules array) vs simple (sequence/sequence_ref)
             if molecules_input:
@@ -604,7 +628,7 @@ class OpenFold3Tool(NvidiaApiTool):
                         "molecules array cannot contain more than 32 molecules."
                     )
 
-                api_molecules, combined_metadata = await self._process_molecules(
+                api_molecules, combined_metadata, msa_requests = await self._process_molecules(
                     molecules_input, msa_ref=msa_ref
                 )
 
@@ -615,7 +639,7 @@ class OpenFold3Tool(NvidiaApiTool):
                     "sequence_ref": sequence_ref,
                     "sequence": raw_sequence,
                 }
-                api_molecules, combined_metadata = await self._process_molecules(
+                api_molecules, combined_metadata, msa_requests = await self._process_molecules(
                     [simple_mol], msa_ref=msa_ref
                 )
 
@@ -624,6 +648,9 @@ class OpenFold3Tool(NvidiaApiTool):
                     "Provide either 'molecules' array for complex predictions, "
                     "or 'sequence_ref'/'sequence' for simple protein predictions."
                 )
+
+            chain_msas = await self._attach_msas(msa_requests, msa_mode)
+            combined_metadata.update(msa_metadata(chain_msas))
 
             # Build request ID from prediction_id or metadata
             request_id = prediction_id or combined_metadata.get(
@@ -650,21 +677,9 @@ class OpenFold3Tool(NvidiaApiTool):
                 f"Calling OpenFold3 API: {mol_summary} ({len(api_molecules)} molecules)"
             )
 
-            # Make the API call
-            headers = {
-                "Authorization": f"Bearer {self._get_api_key()}",
-                "Content-Type": "application/json",
-                "NVCF-POLL-SECONDS": "300",  # Allow up to 5 minutes for prediction
-            }
-
-            async with httpx.AsyncClient(timeout=350.0) as client:
-                response = await client.post(
-                    self.api_endpoint,
-                    headers=headers,
-                    json=request_data,
-                )
-                response.raise_for_status()
-                result = response.json()
+            result = await self._call_nvidia_api(
+                request_data, poll_seconds=300, service_name="OpenFold3", retry=False
+            )
 
             # Extract structure from response
             outputs = result.get("outputs", [])
@@ -693,16 +708,19 @@ class OpenFold3Tool(NvidiaApiTool):
                 structure_content = self._normalize_pdb(structure_content)
 
             # Extract confidence scores
-            confidence_score = structure_data.get("confidence_score", 0.0)
-            plddt_score = structure_data.get("complex_plddt_score", 0.0)
-            pde_score = structure_data.get("complex_pde_score", 0.0)
-            ptm_score = structure_data.get("ptm_score", 0.0)
-            iptm_score = structure_data.get("iptm_score", 0.0)
+            confidence_score = structure_data.get("confidence_score")
+            plddt_score = structure_data.get("complex_plddt_score")
+            pde_score = structure_data.get("complex_pde_score")
+            ptm_score = structure_data.get("ptm_score")
+            iptm_score = structure_data.get("iptm_score")
+
+            def display_score(value, precision):
+                return f"{value:.{precision}f}" if isinstance(value, (int, float)) and not isinstance(value, bool) else "not available"
 
             logger.info(
-                f"OpenFold3 prediction complete: "
-                f"confidence={confidence_score:.3f}, pLDDT={plddt_score:.1f}, "
-                f"ipTM={iptm_score:.3f}"
+                "OpenFold3 prediction complete: confidence=%s, pLDDT=%s, ipTM=%s",
+                display_score(confidence_score, 3), display_score(plddt_score, 1),
+                display_score(iptm_score, 3),
             )
 
             # Store the structure
@@ -713,6 +731,7 @@ class OpenFold3Tool(NvidiaApiTool):
 
             # Build metadata for storage
             storage_metadata = {
+                "source": "openfold3",
                 "prediction_id": prediction_id,
                 "output_format": output_format,
                 "confidence_score": confidence_score,
@@ -722,6 +741,37 @@ class OpenFold3Tool(NvidiaApiTool):
                 "iptm_score": iptm_score,
                 **combined_metadata,
             }
+
+            pose_validation_note = ""
+            if combined_metadata.get("has_ligand"):
+                from .pose_validation import (
+                    format_pose_validation_note,
+                    validate_complex_structure,
+                )
+
+                ligand_chains = [
+                    {
+                        "chain_id": m["id"],
+                        "template_smiles": m.get("smiles"),
+                        "ccd": (
+                            m["ccd_codes"][0]
+                            if isinstance(m.get("ccd_codes"), list) and m["ccd_codes"]
+                            else m.get("ccd_codes")
+                        ),
+                    }
+                    for m in api_molecules
+                    if m.get("type") == "ligand"
+                ]
+                pb_val = await validate_complex_structure(
+                    complex_mmcif=structure_content if output_format == "cif" else None,
+                    complex_pdb=structure_content if output_format == "pdb" else None,
+                    ligand_chains=ligand_chains or None,
+                )
+                if pb_val and pb_val.get("results"):
+                    storage_metadata["pose_validation"] = pb_val
+                    pose_validation_note = format_pose_validation_note(
+                        pb_val, batch=(len(pb_val["results"]) > 1)
+                    )
 
             reference = await self._storage.store(
                 data_type="pdb",  # Use pdb type for both formats
@@ -764,16 +814,22 @@ class OpenFold3Tool(NvidiaApiTool):
             # Add confidence scores with explanations
             message += (
                 f"\n\nPrediction confidence scores:\n"
-                f"- Overall confidence: {confidence_score:.3f}\n"
-                f"- pLDDT score: {plddt_score:.1f} (local confidence, higher is better, max 100)\n"
-                f"- pTM score: {ptm_score:.3f} (predicted TM-score for overall fold)\n"
-                f"- ipTM score: {iptm_score:.3f} (interface TM-score"
+                f"- Overall confidence: {display_score(confidence_score, 3)}\n"
+                f"- pLDDT score: {display_score(plddt_score, 1)} (local confidence, higher is better, max 100)\n"
+                f"- pTM score: {display_score(ptm_score, 3)} (predicted TM-score for overall fold)\n"
+                f"- ipTM score: {display_score(iptm_score, 3)} (interface TM-score"
             )
 
             # Add ipTM interpretation for docking
             if combined_metadata["has_ligand"]:
                 message += ", key metric for docking quality"
             message += ")"
+
+            for line in msa_summary_lines(chain_msas):
+                message += f"\n{line}"
+
+            if pose_validation_note:
+                message += "\n" + pose_validation_note.rstrip("\n")
 
             if plddt_ref:
                 message += (
@@ -793,30 +849,11 @@ class OpenFold3Tool(NvidiaApiTool):
         except ValueError as e:
             logger.error(f"Validation error: {e}")
             return ToolResult.error(str(e))
-        except httpx.HTTPStatusError as e:
-            logger.error(f"OpenFold3 API HTTP error: {e}")
-            error_detail = ""
-            try:
-                error_json = e.response.json()
-                if "detail" in error_json:
-                    error_detail = f" Details: {error_json['detail']}"
-            except Exception:
-                if e.response.text:
-                    error_detail = f" Response: {e.response.text[:300]}"
+        except NvidiaApiError as e:
+            logger.error("OpenFold3 API error: %s", e)
             return ToolResult.error(
-                f"OpenFold3 API request failed with status {e.response.status_code}.{error_detail}"
-            )
-        except httpx.TimeoutException:
-            logger.error("OpenFold3 API timeout")
-            return ToolResult.error(
-                "OpenFold3 prediction timed out. Complex predictions may take longer. "
-                "Please try again later."
-            )
-        except httpx.RequestError as e:
-            logger.error(f"OpenFold3 API request error: {e}")
-            return ToolResult.error(
-                f"Failed to connect to OpenFold3 API: {str(e)}. "
-                "Please check your internet connection."
+                f"OpenFold3 prediction failed: {e}. No alternative predictor was run. "
+                "If a different scientific model is acceptable, call boltz2 explicitly."
             )
         except Exception as e:
             logger.exception("Failed to predict structure")

@@ -125,6 +125,81 @@ class SessionScopedStorage:
             reference, session_id=self._session_id, include_shared=self._read_shared
         )
 
+    async def describe(self, reference: str) -> dict:
+        """Type, description and metadata of an artifact this session owns, without its bytes."""
+        return await self._storage.describe(
+            reference, session_id=self._session_id, include_shared=self._read_shared
+        )
+
+    async def stat(self, reference: str) -> tuple[int, str]:
+        """(size, data type) of an artifact this session owns, without its bytes."""
+        return await self._storage.stat(reference, session_id=self._session_id, include_shared=self._read_shared)
+
+    async def open_stream(self, reference: str, byte_range: tuple[int, int] | None = None):
+        """Stream an artifact this session owns: (chunks, total size, data type)."""
+        return await self._storage.open_stream(
+            reference, session_id=self._session_id, include_shared=self._read_shared, byte_range=byte_range
+        )
+
+    @property
+    def blobs(self):
+        """The blob backend in use, or None when every artifact is in the row."""
+        return self._storage.blobs
+
+    def new_reference(self, data_type: str) -> str:
+        """A fresh reference for bytes a service will upload to this session's blob key."""
+        return self._storage.new_reference(data_type)
+
+    def presign_get(self, reference: str, expires_s: int = 3600) -> str:
+        """A time-limited URL a service can download this session's blob ``reference`` from."""
+        return self._storage.blobs.presign_get(self.blob_key(reference), expires_s=expires_s)
+
+    async def remaining_quota(self) -> Optional[int]:
+        """Bytes this session may still store, or None when there is no quota."""
+        return await self._storage.remaining_quota(self._session_id)
+
+    def blob_key(self, reference: str) -> str:
+        """Where this session's artifact ``reference`` lives in the blob store."""
+        from api.storage.blobs import blob_key
+
+        return blob_key(self._session_id, reference)
+
+    async def register_blob(
+        self,
+        reference: str,
+        data_type: str,
+        size_bytes: int,
+        metadata: dict | None = None,
+        ttl_hours: int | None = None,
+        description: str | None = None,
+    ) -> str:
+        """Catalogue bytes already uploaded to this session's blob key for ``reference``."""
+        meta = dict(metadata or {})
+        meta["session_id"] = self._session_id
+        return await self._storage.register_blob(reference, data_type, size_bytes, meta, ttl_hours, description)
+
+    async def restore(
+        self,
+        reference: str,
+        data_type: str,
+        content: bytes,
+        metadata: dict | None = None,
+        description: str | None = None,
+        created_at=None,
+    ) -> Optional[str]:
+        """Store a loaded state file's artifact under the reference it was given; returns its blob URI."""
+        meta = dict(metadata or {})
+        meta["session_id"] = self._session_id
+        return await self._storage.restore(reference, data_type, content, meta, description, created_at)
+
+    async def discard_blob(self, storage_uri: str) -> None:
+        """Delete bytes whose row is being rolled back."""
+        await self._storage.discard_blob(storage_uri)
+
+    async def list_for_export(self, data_type: str | None = None, limit: int = 100) -> list:
+        """This session's artifact rows (no content), for a streamed export."""
+        return await self._storage.list_for_export(self._session_id, data_type, limit)
+
     async def delete(self, reference: str) -> bool:
         """Delete an artifact, if this session owns it."""
         return await self._storage.delete(reference, session_id=self._session_id)
@@ -133,6 +208,24 @@ class SessionScopedStorage:
         """Check whether an artifact exists and this session can read it."""
         return await self._storage.exists(
             reference, session_id=self._session_id, include_shared=self._read_shared
+        )
+
+    async def record_summary(self, reference: str) -> dict:
+        """``num_records``, ``kind`` and ``manifest_ref`` of an artifact this session owns."""
+        return await self._storage.record_summary(
+            reference, session_id=self._session_id, include_shared=self._read_shared
+        )
+
+    async def record_rows(self, reference: str) -> list[dict]:
+        """Every record's manifest row for an SDF this session owns."""
+        return await self._storage.record_rows(
+            reference, session_id=self._session_id, include_shared=self._read_shared
+        )
+
+    async def attach_record_index(self, parent_ref: str, index, label: str | None = None) -> str | None:
+        """Record an SDF's index on it; returns the manifest reference, if one was stored."""
+        return await self._storage.attach_record_index(
+            parent_ref, index, session_id=self._session_id, label=label
         )
 
     def get_data_type(self, reference: str) -> str:
@@ -151,7 +244,7 @@ class SessionScopedStorage:
         self,
         query: str | None = None,
         data_type: str | None = None,
-        limit: int = 20,
+        limit: int | None = 20,
     ) -> list[dict]:
         """Search this session's artifacts."""
         return await self._storage.search_artifacts(

@@ -21,6 +21,7 @@ uvicorn[standard]>=0.34.0
 # scikit-learn arrives via the RDKit base image, but sandbox code is allowed to
 # import it, so it is named here to keep it from disappearing in a base image
 # change without a test failing.
+pandas>=2.2.0
 scipy>=1.14.0
 scikit-learn>=1.5.0
 
@@ -32,7 +33,7 @@ pubchempy>=1.0.4
 requests>=2.31.0
 
 # BioPython for PDB parsing
-biopython>=1.83
+biopython>=1.87
 
 # Structural biology and file-format conversion, matching the package set the
 # SMDD-Bench reference sandbox gives its agent.
@@ -45,8 +46,28 @@ biopython>=1.83
 openbabel-wheel>=3.1.1
 biotite>=1.0.0
 
+# MD trajectory analysis: sandbox code reads trajectories through
+# aevom.load_trajectory() and analyses them with MDTraj (RDF, RMSD, RMSF, DSSP,
+# H-bonds, with triclinic periodic boxes), then plots with matplotlib and shows
+# the figure with aevom.show_figure(). matplotlib already arrives through the
+# base image; it is named so that a base-image change cannot drop it silently.
+mdtraj>=1.10.0
+matplotlib>=3.8
+
 # Utilities
 pydantic>=2.0.0
+
+# Security floors for transitive dependencies
+anyio>=4.14.2
+certifi>=2026.10.18
+h11>=0.16.0
+idna>=3.15
+pillow>=13.0.0
+
+# FastAPI <=0.165.1 crashes on every request under opentelemetry-api >=1.46.0
+# (moved ProxyLoggerProvider + keyword-only get_logger args). Drop once FastAPI
+# supports opentelemetry-api >=1.46.
+opentelemetry-api>=1.45.2,<1.46
 
 
 

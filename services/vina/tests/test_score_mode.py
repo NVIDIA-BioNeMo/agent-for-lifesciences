@@ -220,8 +220,10 @@ class TestEndpoints:
         body = response.json()
         assert body["success"] is True, body["error"]
         assert body["docking_mode"] == "local"
-        assert body["gpu_accelerated"] is False
         assert len(body["poses"]) == 1
+        # False on every image: Uni-Dock implements `--local_only` only in its
+        # single-ligand mode, which runs on the CPU.
+        assert body["gpu_accelerated"] is False
 
     def test_dock_auto_keeps_the_supplied_conformer(self, crystal_case):
         """A ligand over the flexibility threshold would normally be re-embedded.
@@ -254,6 +256,149 @@ class TestEndpoints:
             prepare_ligand(sdf_content=(DATA / "ligand.sdf").read_text())[0]
         )
         assert rmsd(coordinates(body["poses"][0]["pdbqt"]), crystal) < 1.0
+
+
+class TestThePoseModeReachesUniDock:
+    """The GPU command must carry the mode flags, not hardcode a search.
+
+    Uni-Dock was restricted to `score_mode="search"` because its branch wrote
+    `--exhaustiveness` and `--num_modes` in unconditionally. A `local` request
+    would then have run a global search and returned a pose it had not
+    preserved -- the worst available failure, since the answer looks right.
+
+    The restriction is gone because Uni-Dock does accept `--local_only` and
+    `--score_only`. They are absent from its `--help`, so this asserts on the
+    command actually built rather than trusting the documentation: measured on
+    `5MW4` the flag minimised a crystal pose to 0.289 A, identical to CPU Vina
+    and against 0.742 A for a global search, so it is honoured and not ignored.
+    """
+
+    @pytest.fixture
+    def captured(self, monkeypatch, tmp_path):
+        """Run docking with the subprocess stubbed, and keep the command line."""
+        from app import docking
+
+        seen: dict = {}
+
+        class Result:
+            returncode = 0
+            stdout = "Estimated Free Energy of Binding   : -9.000 (kcal/mol)"
+            stderr = ""
+
+        def fake_run(cmd, **_kwargs):
+            seen["cmd"] = cmd
+            # `--score_only` writes nothing, so only the other modes need a file
+            # for the caller to parse. A GPU search names a directory instead.
+            if "--dir" in cmd:
+                ligand = Path(cmd[cmd.index("--gpu_batch") + 1])
+                out = Path(cmd[cmd.index("--dir") + 1]) / f"{ligand.stem}_out.pdbqt"
+            elif "--out" in cmd:
+                out = Path(cmd[cmd.index("--out") + 1])
+            else:
+                out = None
+            if out is not None:
+                out.write_text(
+                    "MODEL 1\n"
+                    "REMARK VINA RESULT:   -9.0      0.0      0.0\n"
+                    "ATOM      1  C   LIG L   1       0.000   0.000   0.000"
+                    "  1.00  0.00     0.000 C\n"
+                    "ENDMDL\n"
+                )
+            return Result()
+
+        monkeypatch.setattr(docking.subprocess, "run", fake_run)
+        monkeypatch.setattr(docking, "VINA_GPU_ENABLED", True)
+        monkeypatch.setattr(docking, "UNIDOCK_BINARY", "/usr/local/bin/unidock")
+
+        def run(mode, with_result=False):
+            seen.clear()
+            result = docking.run_docking(
+                receptor_pdbqt="ATOM      1  N   ALA A   1      0.000  0.000  0.000\n",
+                ligand_pdbqt="ATOM      1  C   LIG L   1      0.000  0.000  0.000\n",
+                center=(0.0, 0.0, 0.0),
+                size=(20.0, 20.0, 20.0),
+                score_mode=mode,
+            )
+            return (seen["cmd"], result) if with_result else seen["cmd"]
+
+        return run
+
+    def test_local_sends_local_only_to_unidock(self, captured):
+        cmd = captured("local")
+        assert cmd[0] == "/usr/local/bin/unidock"
+        assert "--local_only" in cmd
+
+    def test_score_sends_score_only_to_unidock(self, captured):
+        cmd = captured("score")
+        assert cmd[0] == "/usr/local/bin/unidock"
+        assert "--score_only" in cmd
+
+    def test_the_pose_preserving_modes_do_not_ask_for_a_search(self, captured):
+        # The actual bug this guards. `--exhaustiveness` alongside
+        # `--local_only` is Uni-Dock being told to search after being told not
+        # to, and whichever wins the caller cannot tell from the result.
+        for mode in ("local", "score"):
+            cmd = captured(mode)
+            assert "--exhaustiveness" not in cmd, mode
+            assert "--num_modes" not in cmd, mode
+            assert "--energy_range" not in cmd, mode
+
+    def test_score_only_is_not_given_an_output_path(self, captured):
+        # It does not move the ligand, so there is nothing to write, and Vina
+        # treats being asked as a usage error.
+        assert "--out" not in captured("score")
+
+    def test_search_still_sends_the_search_flags(self, captured):
+        cmd = captured("search")
+        assert "--search_mode" in cmd
+        assert "--local_only" not in cmd
+        assert "--score_only" not in cmd
+
+    def test_unidock_is_told_to_use_vina_scoring_in_every_mode(self, captured):
+        # Uni-Dock defaults to its own function; the graded metric and every
+        # stored affinity assume Vina's.
+        for mode in ("search", "local", "score"):
+            cmd = captured(mode)
+            assert "--scoring" in cmd and cmd[cmd.index("--scoring") + 1] == "vina", mode
+
+
+class TestTheSearchRunsOnTheGpu:
+    """`unidock --ligand` is a CPU search; only the batch modes use the GPU.
+
+    Measured with LD_DEBUG=libs: `--ligand` never loads libcuda and docks the
+    same with CUDA_VISIBLE_DEVICES empty, while `--gpu_batch` loads it and fails
+    with cudaErrorNoDevice without one.
+    """
+
+    captured = TestThePoseModeReachesUniDock.captured
+
+    def test_a_search_goes_through_the_batch_entry_point(self, captured):
+        cmd = captured("search")
+        assert "--gpu_batch" in cmd
+        assert "--ligand" not in cmd
+
+    def test_a_search_writes_to_a_directory_and_is_parsed_from_it(self, captured):
+        cmd, (success, poses, _affinity, _ms, _gpu, error) = captured(
+            "search", with_result=True
+        )
+        assert "--dir" in cmd and "--out" not in cmd
+        assert success, error
+        assert poses[0].affinity == pytest.approx(-9.0)
+
+    def test_a_search_uses_a_preset_not_exhaustiveness(self, captured):
+        from app.docking import GPU_SEARCH_MODE
+
+        cmd = captured("search")
+        assert cmd[cmd.index("--search_mode") + 1] == GPU_SEARCH_MODE
+        assert "--exhaustiveness" not in cmd
+
+    def test_only_the_search_reports_the_gpu(self, captured):
+        _cmd, search = captured("search", with_result=True)
+        assert search[4] is True
+        for mode in ("local", "score"):
+            cmd, result = captured(mode, with_result=True)
+            assert "--ligand" in cmd, mode
+            assert result[4] is False, mode
 
 
 @pytest.mark.skipif(not HAS_VINA, reason="vina binary not installed")

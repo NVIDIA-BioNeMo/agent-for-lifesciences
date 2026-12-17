@@ -25,11 +25,23 @@ calculation no tool covers.
 Everything in this section overrides habits from RDKit documentation written for
 a normal Python process.
 
-- **There is no filesystem.** `open()` is rejected, and so is every path-based
-  reader: use `Chem.MolFromPDBBlock`, `Chem.MolFromMolBlock` and
-  `Chem.SDMolSupplier`-free string parsing instead of `MolFromPDBFile` or
-  `SDMolSupplier`. Note that source text containing `File(` is refused outright
-  by the pattern scan, so `MolFromPDBFile(` will not even compile.
+- **There is no filesystem.** `open()` is rejected and path-based readers
+  (`MolFromPDBFile`, `SDMolSupplier("x.sdf")`) have nothing to read. Parse text
+  instead: `Chem.MolFromPDBBlock`, `Chem.MolFromMolBlock`, and for an SDF with
+  several molecules `supplier = Chem.SDMolSupplier(); supplier.SetData(text)`.
+  Never split an SDF on `$$$$` by hand.
+- **A ligand read from a PDB block is not its chemistry.** PDB records carry no
+  bond orders, so `MolFromPDBBlock(..., sanitize=True)` makes every bond single
+  and fills valences with invented hydrogens: aromatic rings come back saturated,
+  a nitrile as CH2-NH2, and the result sanitizes cleanly. Never take a SMILES or
+  a template from it. `aevom.ligand_from_pdb(pdb_ref, resname)` reads the bond
+  orders from the residue's own hydrogens (rdDetermineBonds) or a template, and
+  refuses with a status when the file cannot say.
+- **An SDF reference may hold many molecules.** `aevom.load_sdf_records(ref)`
+  returns `(record_ref, mol)` for every record (`mol` is `None` for one RDKit
+  could not read), and `record_ref` -- `sdf_abc12345:3` for the third -- is
+  what every tool takes for that one molecule. `aevom.load_rdkit_mol(ref)`
+  refuses a multi-record file rather than quietly returning its first record.
 - **No `os`, `sys`, `subprocess`, `requests`.** Anything reached through
   `sys.path` manipulation — most notably the SA-score contrib module — is
   unavailable. Use `aevom.sa_score(smiles)` instead.

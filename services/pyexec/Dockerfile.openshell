@@ -43,7 +43,9 @@ ENV PYTHONPATH=/app:/opt/rdkit/lib/python3.12/site-packages \
     PYTHONDONTWRITEBYTECODE=1 \
     HOME=/sandbox \
     PYEXEC_WARMUP=1 \
-    PYEXEC_CONNECTION_CLOSE=1
+    PYEXEC_CONNECTION_CLOSE=1 \
+    MPLBACKEND=Agg \
+    MPLCONFIGDIR=/sandbox/.matplotlib
 
 WORKDIR /sandbox
 USER sandbox

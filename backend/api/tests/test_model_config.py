@@ -312,6 +312,7 @@ class TestNemotron35SuperVlConfig:
         assert config.api_key_file == "/run/secrets/nvidia_api_key"
         assert config.supports_reasoning is True
         assert config.retains_reasoning is True
+        assert config.envelope_role == "system"
         assert config.template_name == "base"
         assert config.default_temperature == 0.7
 
@@ -319,6 +320,7 @@ class TestNemotron35SuperVlConfig:
         config = get_model_config("nemotron-3-5-super-vl")
         assert config.thinking_param == ""
         assert config.get_extra_body() == {}
+        assert config.get_extra_body(enable_thinking=False) == {}
 
 
 class TestNemotron35LightningConfig:

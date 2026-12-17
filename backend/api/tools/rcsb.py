@@ -34,20 +34,26 @@ and the injected experimental-method facet is what tells it what a narrow
 filter is costing.
 """
 
+import asyncio
+import hashlib
 import copy
+from dataclasses import dataclass
 import gzip
 import io
 import json
 import logging
 import re
-import tempfile
+import string
 import time
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import numpy as np
-from Bio.PDB import PDBParser, PDBIO, Select
+from Bio.PDB import MMCIFParser, PDBIO, PDBParser, Select
 from Bio.PDB.Atom import DisorderedAtom
+from Bio.PDB.Model import Model
+from Bio.PDB.PDBExceptions import PDBIOException
+from Bio.PDB.Structure import Structure
 
 from api.storage import format_storage_message
 
@@ -109,7 +115,7 @@ _ENTRY_FACTS_QUERY = """query($ids: [String!]!) {
 }"""
 
 _ENTRY_TITLE_QUERY = """query($ids: [String!]!) {
-  entries(entry_ids: $ids) { rcsb_id struct { title } }
+  entries(entry_ids: $ids) { rcsb_id struct { title } rcsb_entry_info { resolution_combined } }
 }"""
 
 # Per-hit truncation limits. These bound the worst case rather than the typical
@@ -298,6 +304,36 @@ async def _graphql(query: str, ids: list[str]) -> list[dict[str, Any]]:
 
     entries = (body.get("data") or {}).get("entries") or []
     return [entry for entry in entries if isinstance(entry, dict)]
+
+
+_CCD_SMILES_QUERY = (
+    "query($id: String!) { chem_comp(comp_id: $id) { "
+    "rcsb_chem_comp_descriptor { SMILES SMILES_stereo } } }"
+)
+_ccd_smiles_cache: dict[str, str] = {}
+
+
+async def ccd_smiles(code: str) -> str:
+    """The SMILES of a PDB chemical component (the stereo form when there is one), e.g. for bond orders.
+
+    Raises RcsbSearchError for an unknown code or an unreachable Data API.
+    """
+    code = code.strip().upper()
+    if code in _ccd_smiles_cache:
+        return _ccd_smiles_cache[code]
+    try:
+        status, body = await _post_json(DATA_GRAPHQL_URL, {"query": _CCD_SMILES_QUERY, "variables": {"id": code}})
+    except httpx.HTTPError as exc:
+        raise RcsbSearchError(f"Could not reach the RCSB Data API: {exc}") from exc
+    if status >= 400 or not isinstance(body, dict):
+        raise RcsbSearchError(f"RCSB Data API returned HTTP {status}.")
+    component = (body.get("data") or {}).get("chem_comp") or {}
+    descriptor = component.get("rcsb_chem_comp_descriptor") or {}
+    smiles = descriptor.get("SMILES_stereo") or descriptor.get("SMILES")
+    if not smiles:
+        raise RcsbSearchError(f"No chemical component '{code}' with a SMILES in the PDB's dictionary.")
+    _ccd_smiles_cache[code] = smiles
+    return smiles
 
 
 def _first_resolution(entry_info: dict[str, Any]) -> float | None:
@@ -586,7 +622,8 @@ class CleanForDockingSelect(Select):
     which should be called on the structure before saving.
     """
     
-    def __init__(self, keep_metals: bool = False, keep_ligands: bool = False):
+    def __init__(self, keep_metals: bool = False, keep_ligands: bool = False,
+                 keep_waters: bool = False):
         """Initialize the selector.
         
         Args:
@@ -596,9 +633,13 @@ class CleanForDockingSelect(Select):
                          Default False for docking preparation (ligands must be removed).
                          Set True to preserve native ligands for visualization or 
                          reference pose comparison.
+            keep_waters: If True, keeps the deposited waters. For analyses that
+                         need them -- which waters two co-crystals agree on,
+                         water bridges -- not for docking as-is.
         """
         self.keep_metals = keep_metals
         self.keep_ligands = keep_ligands
+        self.keep_waters = keep_waters
     
     def accept_residue(self, residue):
         """Accept residues based on configuration."""
@@ -609,9 +650,9 @@ class CleanForDockingSelect(Select):
         if hetflag == ' ':
             return True
         
-        # Remove water (flagged as 'W' or HETATM with HOH/DOD)
+        # Water (flagged as 'W' or HETATM with HOH/DOD) only when asked for
         if hetflag == 'W' or resname in WATER_RESIDUES:
-            return False
+            return self.keep_waters
         
         # Handle hetero residues (ligands, ions, additives)
         if hetflag.startswith('H_'):
@@ -633,6 +674,400 @@ class CleanForDockingSelect(Select):
 class NonWaterSelect(CleanForDockingSelect):
     """Backwards-compatible alias - now removes water AND ligands."""
     pass
+
+
+# Assembly modes exposed by fetch_and_clean_pdb
+AssemblyMode = Literal["complete", "first_model", "asymmetric_unit"]
+SourceFormat = Literal["pdb", "mmcif"]
+
+VALID_ASSEMBLY_MODES: tuple[AssemblyMode, ...] = (
+    "complete",
+    "first_model",
+    "asymmetric_unit",
+)
+
+# Legacy PDB format permits a single character in column 22 (62 usable IDs)
+# and 5-digit atom serial numbers (1..99,999).
+_PDB_CHAIN_POOL: str = string.ascii_uppercase + string.ascii_lowercase + string.digits
+_MAX_PDB_CHAINS: int = len(_PDB_CHAIN_POOL)
+_MAX_PDB_ATOMS: int = 99_999
+
+_CIF_TOKEN_RE = re.compile(r"'([^']*)'|\"([^\"]*)\"|(\S+)")
+
+
+class StructureNormalizationError(Exception):
+    """Actionable failure when normalizing a fetched RCSB structure to single-model PDB."""
+
+
+@dataclass(frozen=True)
+class NormalizedStructure:
+    """Result of normalizing an RCSB structure to a single-MODEL PDB-compatible layout."""
+
+    structure: Structure
+    models_in_source: int
+    models_kept: int
+    was_flattened: bool
+    is_nmr_ensemble: bool
+    chain_remapping: list[dict[str, Any]]
+    available_chains: list[str]
+    kept_chains: list[str]
+    source_chains_by_model: list[list[str]]
+
+
+def _tokenize_cif_line(line: str) -> list[str]:
+    """Tokenize a single mmCIF data line, honoring single- and double-quoted strings."""
+    return [a or b or c for a, b, c in _CIF_TOKEN_RE.findall(line)]
+
+
+def _extract_experimental_method(content: str, source_format: SourceFormat) -> str | None:
+    """Extract the experimental method string directly from a PDB or mmCIF file header.
+
+    Reading the coordinate file itself (rather than relying on a GraphQL round-trip)
+    keeps NMR ensemble detection reliable offline and in unit tests.
+    """
+    if source_format == "pdb":
+        parts = [
+            line[10:].strip()
+            for line in content.splitlines()
+            if line.startswith("EXPDTA")
+        ]
+        joined = " ".join(p for p in parts if p)
+        return joined or None
+
+    lines = content.splitlines()
+    n = len(lines)
+    i = 0
+    while i < n:
+        stripped = lines[i].strip()
+        if stripped == "loop_":
+            i += 1
+            headers: list[str] = []
+            while i < n and lines[i].strip().startswith("_"):
+                headers.append(lines[i].strip())
+                i += 1
+            if "_exptl.method" in headers:
+                method_col = headers.index("_exptl.method")
+                methods: list[str] = []
+                while i < n:
+                    row = lines[i].strip()
+                    if (
+                        not row
+                        or row.startswith("#")
+                        or row.startswith("_")
+                        or row.startswith("loop_")
+                        or row.startswith("data_")
+                    ):
+                        break
+                    tokens = _tokenize_cif_line(row)
+                    if method_col < len(tokens):
+                        val = tokens[method_col].strip()
+                        if val and val not in ("?", "."):
+                            methods.append(val)
+                    i += 1
+                if methods:
+                    return "; ".join(methods)
+            continue
+
+        if stripped.startswith("_exptl.method") and (
+            len(stripped) == len("_exptl.method") or stripped[len("_exptl.method")].isspace()
+        ):
+            tokens = _tokenize_cif_line(stripped)
+            if len(tokens) >= 2:
+                val = tokens[1].strip()
+                return val if val not in ("?", ".") else None
+            # Value on the following line (including semicolon-delimited text field)
+            if i + 1 < n:
+                nxt = lines[i + 1].strip()
+                if nxt.startswith(";"):
+                    val = nxt[1:].strip()
+                    return val or None
+                nxt_tokens = _tokenize_cif_line(nxt)
+                if nxt_tokens:
+                    val = nxt_tokens[0].strip()
+                    return val if val not in ("?", ".") else None
+        i += 1
+    return None
+
+
+def _is_nmr_method(method: str | None) -> bool:
+    """Return True when the experimental method indicates an NMR ensemble."""
+    return bool(method and "NMR" in method.upper())
+
+
+async def _fetch_structure_text(
+    client: httpx.AsyncClient,
+    pdb_id: str,
+    assembly_id: int,
+    assembly_mode: AssemblyMode,
+) -> tuple[str, SourceFormat]:
+    """Download and decompress a PDB or mmCIF file from RCSB.
+
+    For biological assemblies (`complete` / `first_model`), prefers the legacy
+    `.pdb{assembly_id}.gz` file and falls back on 404 to `-assembly{assembly_id}.cif.gz`
+    (needed for large cryo-EM / >62-chain / >99,999-atom entries).
+    For `asymmetric_unit`, downloads the deposited `{pdb_id}.pdb.gz` with a 404
+    fallback to `{pdb_id}.cif.gz`.
+    """
+    if assembly_mode == "asymmetric_unit":
+        pdb_url = f"https://files.rcsb.org/download/{pdb_id}.pdb.gz"
+        cif_url = f"https://files.rcsb.org/download/{pdb_id}.cif.gz"
+        not_found_msg = (
+            f"PDB structure {pdb_id} was not found on RCSB. Verify the 4-character PDB ID."
+        )
+    else:
+        pdb_url = f"https://files.rcsb.org/download/{pdb_id}.pdb{assembly_id}.gz"
+        cif_url = f"https://files.rcsb.org/download/{pdb_id}-assembly{assembly_id}.cif.gz"
+        not_found_msg = (
+            f"PDB structure {pdb_id} not found or assembly {assembly_id} "
+            f"does not exist. Try assembly_id=1 or verify the PDB ID."
+        )
+
+    source_format: SourceFormat = "pdb"
+    response = await client.get(pdb_url)
+    if response.status_code == 404:
+        source_format = "mmcif"
+        response = await client.get(cif_url)
+        if response.status_code == 404:
+            raise FileNotFoundError(not_found_msg)
+
+    response.raise_for_status()
+    raw_bytes = response.content
+    if raw_bytes[:2] == b"\x1f\x8b":
+        text = gzip.decompress(raw_bytes).decode("utf-8")
+    else:
+        text = raw_bytes.decode("utf-8")
+    return text, source_format
+
+
+def _assign_pdb_chain_ids(
+    entries: list[tuple[int, str, Any]],
+) -> list[tuple[int, str, str, Any]]:
+    """Deterministically assign unique 1-character PDB chain IDs via a two-pass scheme.
+
+    Pass 1 reserves native 1-character chain IDs (prioritizing earlier MODELs so
+    MODEL 1 keeps its original chain IDs and no multi-character mmCIF chain ID
+    can steal a native single-character ID from another chain).
+    Pass 2 assigns remaining entries (colliding chains in MODEL 2+ and multi-char
+    mmCIF auth_asym_ids like 'A-2') the next unused ID from A-Z, a-z, 0-9.
+    """
+    if len(entries) > _MAX_PDB_CHAINS:
+        raise ValueError(
+            f"Cannot assign unique 1-character PDB chain IDs to {len(entries)} chains "
+            f"(limit: {_MAX_PDB_CHAINS})."
+        )
+
+    assigned: list[str | None] = [None] * len(entries)
+    used: set[str] = set()
+
+    # Pass 1: preserve valid, non-colliding single-character IDs (MODEL 1 wins ties).
+    for idx, (_model_num, orig_id, _chain) in enumerate(entries):
+        if len(orig_id) == 1 and (orig_id in _PDB_CHAIN_POOL or orig_id == " ") and orig_id not in used:
+            assigned[idx] = orig_id
+            used.add(orig_id)
+
+    # Pass 2: assign deterministic fresh 1-character IDs to collisions & multi-char IDs.
+    pool_iter = (ch for ch in _PDB_CHAIN_POOL if ch not in used)
+    for idx, (_model_num, _orig_id, _chain) in enumerate(entries):
+        if assigned[idx] is None:
+            new_id = next(pool_iter)
+            assigned[idx] = new_id
+            used.add(new_id)
+
+    return [
+        (model_num, orig_id, assigned[idx], chain_obj)  # type: ignore[misc]
+        for idx, (model_num, orig_id, chain_obj) in enumerate(entries)
+    ]
+
+
+def _normalize_structure(
+    structure: Structure,
+    *,
+    pdb_id: str,
+    assembly_id: int,
+    assembly_mode: AssemblyMode,
+    is_nmr: bool,
+    requested_chains: list[str] | None,
+) -> NormalizedStructure:
+    """Normalize a parsed RCSB structure into a single-MODEL, PDB-compatible Structure.
+
+    Handles crystallographic BIOMT multi-MODEL flattening, NMR ensemble protection,
+    mmCIF multi-character chain ID remapping, optional chain filtering, and the
+    62-chain legacy PDB limit.
+    """
+    models = list(structure.get_models())
+    models_in_source = len(models)
+    if models_in_source == 0:
+        raise StructureNormalizationError(
+            f"Structure {pdb_id} contains no coordinate models."
+        )
+
+    source_chains_by_model: list[list[str]] = [
+        [chain.id for chain in model] for model in models
+    ]
+
+    is_nmr_ensemble = False
+    was_flattened = False
+
+    if models_in_source == 1:
+        models_to_process = [models[0]]
+    elif assembly_mode == "first_model":
+        models_to_process = [models[0]]
+    elif assembly_mode == "asymmetric_unit":
+        # Deposited asymmetric units only contain multiple MODELs for conformational
+        # ensembles (NMR / integrative); never flatten ensemble states into chains.
+        models_to_process = [models[0]]
+        is_nmr_ensemble = is_nmr
+    elif is_nmr:
+        models_to_process = [models[0]]
+        is_nmr_ensemble = True
+    else:
+        # assembly_mode == "complete", non-NMR, multi-MODEL BIOMT assembly
+        models_to_process = models
+        was_flattened = True
+
+    models_kept = len(models_to_process)
+
+    # Collect (1-based model index, original chain id, chain object) in deterministic order.
+    raw_entries: list[tuple[int, str, Any]] = [
+        (model_idx, chain.id, chain)
+        for model_idx, model in enumerate(models_to_process, start=1)
+        for chain in model
+    ]
+
+    if not raw_entries:
+        raise StructureNormalizationError(
+            f"Structure {pdb_id} contains no chains in the selected model(s)."
+        )
+
+    model1_preview = ", ".join(source_chains_by_model[0][:20])
+    if len(source_chains_by_model[0]) > 20:
+        model1_preview += f", ... ({len(source_chains_by_model[0])} total in MODEL 1)"
+
+    if len(raw_entries) > _MAX_PDB_CHAINS:
+        if requested_chains:
+            # Pre-filter against source chain IDs so callers can extract a subset from
+            # large mmCIF complexes (e.g. ribosomes with >62 chains).
+            by_orig: dict[str, list[tuple[int, str, Any]]] = {}
+            for entry in raw_entries:
+                by_orig.setdefault(entry[1], []).append(entry)
+
+            missing = [req for req in requested_chains if req not in by_orig]
+            if missing:
+                sample = ", ".join(list(by_orig.keys())[:25])
+                if len(by_orig) > 25:
+                    sample += f", ... ({len(by_orig)} unique chain IDs total)"
+                raise StructureNormalizationError(
+                    f"Requested chain(s) not found in {pdb_id}: {', '.join(missing)}. "
+                    f"Available source chain IDs include: {sample}."
+                )
+
+            selected_raw: list[tuple[int, str, Any]] = []
+            for req in requested_chains:
+                selected_raw.extend(by_orig[req])
+
+            if len(selected_raw) > _MAX_PDB_CHAINS:
+                raise StructureNormalizationError(
+                    f"Requested chain(s) ({', '.join(requested_chains)}) in {pdb_id} "
+                    f"still span {len(selected_raw)} symmetry copies across "
+                    f"{models_kept} models, exceeding the {_MAX_PDB_CHAINS}-chain PDB limit. "
+                    f"Retry with assembly_mode='first_model' or assembly_mode='asymmetric_unit'."
+                )
+
+            assigned_selected = _assign_pdb_chain_ids(selected_raw)
+            available_chains = list(dict.fromkeys(e[1] for e in raw_entries))
+        else:
+            source_desc = (
+                f"Biological assembly {assembly_id} of {pdb_id}"
+                if assembly_mode != "asymmetric_unit"
+                else f"Asymmetric unit of {pdb_id}"
+            )
+            raise StructureNormalizationError(
+                f"{source_desc} contains {len(raw_entries)} chains across "
+                f"{models_kept} model(s), exceeding the {_MAX_PDB_CHAINS} single-character "
+                f"chain ID limit of legacy PDB format. Retry with "
+                f"assembly_mode='first_model', assembly_mode='asymmetric_unit', or "
+                f"chains=[...] (MODEL 1 chains: {model1_preview})."
+            )
+    else:
+        assigned_all = _assign_pdb_chain_ids(raw_entries)
+        available_chains = [new_id for _m, _orig, new_id, _c in assigned_all]
+
+        if requested_chains:
+            by_new = {entry[2]: entry for entry in assigned_all}
+            by_orig_assigned: dict[str, list[tuple[int, str, str, Any]]] = {}
+            for entry in assigned_all:
+                by_orig_assigned.setdefault(entry[1], []).append(entry)
+
+            selected_entries: list[tuple[int, str, str, Any]] = []
+            seen_new: set[str] = set()
+            missing = []
+
+            for req in requested_chains:
+                if req in by_new:
+                    entry = by_new[req]
+                    if entry[2] not in seen_new:
+                        selected_entries.append(entry)
+                        seen_new.add(entry[2])
+                elif req in by_orig_assigned:
+                    for entry in by_orig_assigned[req]:
+                        if entry[2] not in seen_new:
+                            selected_entries.append(entry)
+                            seen_new.add(entry[2])
+                else:
+                    missing.append(req)
+
+            if missing:
+                remaps = [
+                    f"MODEL {m} chain {orig} -> {new}"
+                    if m > 1
+                    else f"{orig} -> {new}"
+                    for m, orig, new, _c in assigned_all
+                    if new != orig
+                ]
+                remap_note = f" (remapped: {', '.join(remaps)})" if remaps else ""
+                raise StructureNormalizationError(
+                    f"Requested chain(s) not found in {pdb_id}: {', '.join(missing)}. "
+                    f"Available chains: {', '.join(available_chains)}{remap_note}."
+                )
+            assigned_selected = selected_entries
+        else:
+            assigned_selected = assigned_all
+
+    # Build a fresh single-MODEL Structure so PDBIO emits no MODEL/ENDMDL wrappers.
+    normalized = Structure(pdb_id)
+    out_model = Model(0)
+    normalized.add(out_model)
+
+    chain_remapping: list[dict[str, Any]] = []
+    kept_chains: list[str] = []
+
+    for model_idx, orig_id, new_id, chain_obj in assigned_selected:
+        parent_model = chain_obj.get_parent()
+        if parent_model is not None and chain_obj.id in parent_model:
+            parent_model.detach_child(chain_obj.id)
+        chain_obj.id = new_id
+        out_model.add(chain_obj)
+        kept_chains.append(new_id)
+        if new_id != orig_id:
+            chain_remapping.append(
+                {
+                    "chain": new_id,
+                    "source_model": model_idx,
+                    "source_chain": orig_id,
+                }
+            )
+
+    return NormalizedStructure(
+        structure=normalized,
+        models_in_source=models_in_source,
+        models_kept=models_kept,
+        was_flattened=was_flattened,
+        is_nmr_ensemble=is_nmr_ensemble,
+        chain_remapping=chain_remapping,
+        available_chains=available_chains,
+        kept_chains=kept_chains,
+        source_chains_by_model=source_chains_by_model,
+    )
 
 
 class SearchRcsbTool(BaseTool):
@@ -1039,380 +1474,642 @@ class SearchRcsbTool(BaseTool):
 
 
 class FetchAndCleanPdbTool(BaseTool):
-    """Fetch and clean a PDB structure for docking.
-    
-    This tool downloads the biological assembly of a PDB structure (not just
-    the asymmetric unit) and removes water molecules to prepare it for docking.
-    The cleaned structure is stored and a reference is returned.
-    
-    The biological assembly is important because:
-    - The asymmetric unit may not represent the functional oligomeric state
-    - Docking to the wrong assembly could give misleading results
-    
-    Water removal is standard docking preparation:
-    - Water molecules interfere with docking calculations
-    - Some explicit waters can be kept for specialized analyses
-    
+    """Fetch and clean a PDB/mmCIF structure from RCSB into a single-MODEL PDB.
+
+    Defaults to the complete biological assembly (`assembly_mode='complete'`),
+    flattening non-NMR multi-MODEL crystallographic BIOMT copies into a single
+    MODEL with unique 1-character chain IDs so downstream tools (Vina, PLIP,
+    OpenMM, Mol*, crystal_waters, prepare_receptor) all see the full complex.
+    Callers may also elect `assembly_mode='first_model'`,
+    `assembly_mode='asymmetric_unit'`, or filter to specific `chains`.
+
     Data Flow:
-        Input: PDB ID, assembly number (text)
-        Output: Stores cleaned PDB, returns reference
+        Input: PDB ID, assembly/chain options (text)
+        Output: Stores cleaned single-MODEL PDB, returns reference
     """
-    
+
     @property
     def name(self) -> str:
         return "fetch_and_clean_pdb"
-    
+
     @property
     def summary_template(self) -> str:
         return "Fetching and cleaning PDB structure {pdb_id}..."
-    
+
     @property
     def tool_type(self) -> ToolType:
         return ToolType.LOCAL
-    
+
     @property
     def data_io_category(self) -> DataIOCategory:
         return DataIOCategory.OUTPUT_STORES
-    
+
     def get_schema(self) -> dict[str, Any]:
         return {
             "type": "function",
             "function": {
                 "name": "fetch_and_clean_pdb",
                 "description": (
-                    "Download a PDB structure from RCSB and prepare it for use. "
-                    "Downloads the biological assembly (not asymmetric unit), removes "
-                    "water molecules and crystallization additives. By default, also "
-                    "removes drug-like ligands (for docking preparation).\n\n"
-                    "**TWO MODES:**\n"
-                    "1. **Docking mode (default, keep_ligands=false):** Removes all ligands. "
-                    "Returns BINDING SITE COORDINATES from removed ligands for use with vina_dock.\n"
-                    "2. **Holo mode (keep_ligands=true):** Keeps drug-like ligands in place. "
-                    "Use this to visualize the native ligand pose, compare docked poses to "
-                    "crystal poses, or study protein-ligand interactions.\n\n"
-                    "**CRITICAL FOR DOCKING:** When keep_ligands=false (default), this tool "
-                    "returns binding site coordinates ONLY if the structure had drug-like "
-                    "ligands that were removed. For docking, ALWAYS use a HOLO structure.\n\n"
-                    "**TIP FOR VISUALIZATION:** Set keep_ligands=true to see how the native "
-                    "ligand binds. This is useful for understanding binding modes before docking.\n\n"
-                    "Use this after search_rcsb to download a selected structure. "
-                    "The returned reference can be passed to visualize_pdb or vina_dock."
+                    "Retrieve RCSB coordinates. Default: cleaned single-model PDB with "
+                    "catalytic metals retained and removed-ligand site coordinates reported. "
+                    "NMR ensembles keep model 1. assembly_mode: complete (default), first_model or asymmetric_unit; see parameters for details.\n\n"
+                    "For design and exact numbering, output_mode='native_mmcif' preserves "
+                    "untouched deposited asymmetric-unit bytes and entity metadata. "
+                    "Optionally map target_chain into an observed-construct sequence and "
+                    "author/label residue map. Use structure_ref instead of pdb_id to "
+                    "inspect an existing native artifact. Native mode rejects cleaning, "
+                    "assembly and chain-filter options."
                 ),
                 "parameters": {
                     "type": "object",
                     "properties": {
+                        "output_mode": {
+                            "type": "string", "enum": ["cleaned_pdb", "native_mmcif"], "default": "cleaned_pdb",
+                            "description": "native_mmcif preserves untouched deposited coordinates, numbering and entities, without cleaning or chain filtering. Optionally map an observed chain for design.",
+                        },
+                        "structure_ref": {"type": "string", "description": "Existing session-owned native mmCIF to inspect instead of downloading; requires native_mmcif mode.", "x-aevom-reference": {"data_type": "mmcif"}},
+                        "target_chain": {"type": "string", "description": "Author chain to validate and store as an exact observed-construct sequence plus residue map in native_mmcif mode."},
+                        "partner_chain": {"type": "string", "description": "Optional distinct native protein partner author chain, validated alongside target_chain."},
                         "pdb_id": {
                             "type": "string",
                             "description": (
-                                "4-character PDB ID (e.g., '4I22', '2ITY'). "
+                                "4-character PDB ID (e.g., '4I22', '2VCI'). "
                                 "Can be obtained from search_rcsb."
                             ),
                         },
                         "assembly_id": {
                             "type": "integer",
                             "description": (
-                                "Biological assembly number. Default is 1 (the most "
-                                "common biological assembly). Use higher numbers only "
-                                "if you need a specific assembly."
+                                "Biological assembly number (default 1). Ignored when "
+                                "assembly_mode='asymmetric_unit'."
+                            ),
+                        },
+                        "assembly_mode": {
+                            "type": "string",
+                            "enum": list(VALID_ASSEMBLY_MODES),
+                            "description": (
+                                "Default complete: full biological assembly, flattening "
+                                "non-NMR MODEL copies into one model with unique chain IDs. "
+                                "first_model: model 1 of that assembly (one symmetry copy "
+                                "where BIOMT copies use MODELs). asymmetric_unit: deposited "
+                                "coordinates, ignoring assembly_id. NMR always keeps model 1."
+                            ),
+                        },
+                        "chains": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": (
+                                "Optional case-sensitive list of chain IDs to retain "
+                                "(e.g., ['A'] or ['A', 'B']). Isolates a single protomer or "
+                                "specific subunits from crystallographic or non-crystallographic "
+                                "assemblies, and lets you extract subsets from >62-chain mmCIF "
+                                "structures."
                             ),
                         },
                         "keep_ligands": {
                             "type": "boolean",
                             "description": (
-                                "Whether to keep drug-like ligands in the structure. "
-                                "Default is false (remove ligands for docking preparation).\n\n"
-                                "Set to TRUE when you want to:\n"
-                                "- Visualize the native ligand bound to the protein\n"
-                                "- Compare a docked pose to the crystal pose\n"
-                                "- Study protein-ligand interactions in the native state\n\n"
-                                "Set to FALSE (default) when you want to:\n"
-                                "- Prepare a receptor for docking with vina_dock\n"
-                                "- Get binding site coordinates from the removed ligand\n\n"
-                                "Note: Water and crystallization additives (buffers, ions) "
-                                "are always removed regardless of this setting."
+                                "Keep drug-like ligands. Default false (removes ligands for "
+                                "vina_dock and returns their binding-site coordinates). Set "
+                                "true for holo visualization, pose comparison, or "
+                                "plip_interactions. Crystallization additives (buffers, ions) "
+                                "are always removed."
+                            ),
+                        },
+                        "keep_waters": {
+                            "type": "boolean",
+                            "description": (
+                                "Keep deposited water molecules. Default false. Set true only "
+                                "for water analysis (crystal_waters, plip_interactions water "
+                                "bridges). Not for docking as-is: pick waters with "
+                                "prepare_receptor and call vina_dock(remove_water=false)."
+                            ),
+                        },
+                        "keep_metals": {
+                            "type": "boolean",
+                            "description": (
+                                "Keep catalytically important metal ions (ZN, MG, CA, MN, FE, CU, "
+                                "etc.). Default true so metalloenzyme/kinase active-site ions are "
+                                "preserved; set false to strip all metal ions."
                             ),
                         },
                         "description": {
                             "type": "string",
                             "description": (
                                 "Short description of the structure for reference tracking "
-                                "(e.g., 'COX-2 receptor cleaned for docking'). "
-                                "This helps identify the stored structure later."
+                                "(e.g., 'HSP90a receptor cleaned for docking')."
                             ),
                         },
                     },
-                    "required": ["pdb_id"],
                 },
             },
         }
-    
-    async def _get_entry_title(self, pdb_id: str) -> str:
-        """Look up the entry title, returning "" if it cannot be determined.
 
-        The title is descriptive metadata only, so a failure here must not stop
-        the download that follows.
+    async def _native_mmcif(self, arguments: dict[str, Any]) -> ToolResult:
+        from .structure_mapping import native_identity, observed_chain
+        from .http_common import bounded_get
+
+        if self._storage is None:
+            return ToolResult.error("Storage service not available")
+        if any(arguments.get(key) is not None for key in ("chains", "keep_ligands", "keep_waters", "keep_metals", "assembly_id", "assembly_mode")):
+            return ToolResult.invalid_arguments("Native mmCIF mode preserves the deposited asymmetric unit untouched; omit cleaning, assembly and chain-filter options")
+        ref = arguments.get("structure_ref")
+        pdb_id = str(arguments.get("pdb_id") or "").strip().upper()
+        if bool(ref) == bool(pdb_id):
+            return ToolResult.invalid_arguments("Provide exactly one of pdb_id or structure_ref in native mode")
+        if arguments.get("partner_chain") and not arguments.get("target_chain"):
+            return ToolResult.invalid_arguments("partner_chain requires target_chain")
+        try:
+            session_id = self._session_id or getattr(self._storage, "session_id", None)
+            if ref:
+                if self._storage.get_data_type(ref) not in {"mmcif", "cif", "annotated_cif", "pdb"}:
+                    raise ValueError("structure_ref must be a stored native structure")
+                content, meta = await self._storage.retrieve_with_metadata(ref)
+                meta = dict(meta or {})
+            else:
+                if not re.fullmatch(r"[A-Z0-9]{4}", pdb_id):
+                    raise ValueError("Valid 4-character PDB ID is required")
+                url = f"https://files.rcsb.org/download/{pdb_id}.cif"
+                async with httpx.AsyncClient(timeout=60.0, follow_redirects=False) as client:
+                    content = await bounded_get(client, url, max_bytes=50 * 1024 * 1024)
+                meta = {"source": "rcsb_native", "pdb_id": pdb_id, "source_url": url,
+                        "session_id": session_id, "sha256": hashlib.sha256(content).hexdigest()}
+            if not content.lstrip().startswith(b"data_"):
+                raise ValueError("Native mode requires original mmCIF, including entity metadata")
+            info = None
+            target = arguments.get("target_chain")
+            partner = arguments.get("partner_chain") or ""
+            if target is not None:
+                if not isinstance(target, str) or not target.strip() or not isinstance(partner, str):
+                    raise ValueError("Use nonempty author target_chain and an optional author partner_chain")
+                info = await asyncio.to_thread(observed_chain, content, target, partner)
+                identity = await asyncio.to_thread(native_identity, content, info["target_label_chain"])
+            if not ref:
+                ref = await self._storage.store("mmcif", content, meta, description=arguments.get("description") or f"Untouched native {pdb_id} asymmetric unit")
+            result_meta = {"native_ref": ref, "sha256": hashlib.sha256(content).hexdigest()}
+            if info is not None:
+                sequence_ref = await self._storage.store("sequence", info["sequence"].encode("ascii"),
+                    {"source": "observed_structure", "source_ref": ref, "session_id": session_id,
+                     "target_chain": target, "scope": "observed_construct", "native_identity": identity},
+                    description=f"Exact observed chain {target}; no missing residues invented")
+                mapping_ref = await self._storage.store("json", json.dumps({**info, "source_ref": ref, "sequence_ref": sequence_ref, "native_identity": identity}).encode(),
+                    {"source": self.name, "source_ref": ref, "session_id": session_id}, description="Native author/label/observed residue map")
+                result_meta.update(sequence_ref=sequence_ref, mapping_ref=mapping_ref, target_chain=target,
+                    target_length=info["target_length"], native_identity=identity, warnings=info["warnings"])
+            return ToolResult.data_reference(reference=ref, data_type="mmcif",
+                message="Native mmCIF preserved untouched. " + json.dumps(result_meta), metadata=result_meta)
+        except Exception as exc:
+            return ToolResult.error(f"Cannot obtain native mmCIF or map observed chain: {exc}")
+
+    async def _get_entry_facts(self, pdb_id: str) -> tuple[str, float | None]:
+        """The entry title and resolution, or ("", None) when they cannot be found.
+
+        Descriptive metadata only, so a failure here must not stop the download
+        that follows. The resolution matters more than it looks: the assembly
+        file carries no REMARK 2, so without this the cleaned structure cannot
+        say how well its waters are determined.
         """
         try:
             entries = await _graphql(_ENTRY_TITLE_QUERY, [pdb_id])
         except (RcsbSearchError, httpx.HTTPError) as exc:
             logger.warning("Could not fetch title for %s: %s", pdb_id, exc)
-            return ""
+            return "", None
         if not entries:
-            return ""
-        return (entries[0].get("struct") or {}).get("title") or ""
-    
+            return "", None
+        title = (entries[0].get("struct") or {}).get("title") or ""
+        combined = (entries[0].get("rcsb_entry_info") or {}).get("resolution_combined") or []
+        resolution = float(combined[0]) if combined and combined[0] is not None else None
+        return title, resolution
+
     async def execute(self, arguments: dict[str, Any]) -> ToolResult:
-        """Fetch and clean a PDB structure."""
-        pdb_id = arguments.get("pdb_id", "").strip().upper()
+        """Fetch and clean a PDB/mmCIF structure into a single-MODEL PDB."""
+        output_mode = arguments.get("output_mode", "cleaned_pdb")
+        if output_mode == "native_mmcif":
+            return await self._native_mmcif(arguments)
+        if output_mode != "cleaned_pdb" or any(arguments.get(key) is not None for key in ("structure_ref", "target_chain", "partner_chain")):
+            return ToolResult.invalid_arguments("Use output_mode='native_mmcif' with structure_ref or observed-chain mapping options")
+        pdb_id = str(arguments.get("pdb_id") or "").strip().upper()
         assembly_id = arguments.get("assembly_id", 1)
-        keep_ligands = arguments.get("keep_ligands", False)
+        assembly_mode_raw = arguments.get("assembly_mode", "complete")
+        chains_raw = arguments.get("chains")
+        keep_ligands = bool(arguments.get("keep_ligands", False))
+        keep_waters = bool(arguments.get("keep_waters", False))
+        keep_metals = bool(arguments.get("keep_metals", True))
         description = arguments.get("description")
-        
+
         if not pdb_id or len(pdb_id) != 4:
             return ToolResult.error("Valid 4-character PDB ID is required")
-        
+
+        if isinstance(assembly_id, bool) or not isinstance(assembly_id, int) or assembly_id < 1:
+            return ToolResult.invalid_arguments(
+                f"assembly_id must be a positive integer (e.g., 1); got {assembly_id!r}."
+            )
+
+        assembly_mode: AssemblyMode = "complete" if assembly_mode_raw is None else assembly_mode_raw
+        if not isinstance(assembly_mode, str) or assembly_mode not in VALID_ASSEMBLY_MODES:
+            return ToolResult.invalid_arguments(
+                f"assembly_mode must be one of {', '.join(VALID_ASSEMBLY_MODES)}; "
+                f"got {assembly_mode!r}."
+            )
+
+        requested_chains: list[str] | None = None
+        if chains_raw is not None:
+            if not isinstance(chains_raw, list) or len(chains_raw) == 0:
+                return ToolResult.invalid_arguments(
+                    "chains must be a non-empty list of chain IDs (e.g., ['A']), "
+                    "or omitted to keep all chains."
+                )
+            parsed_chains: list[str] = []
+            for item in chains_raw:
+                if not isinstance(item, str) or not item.strip():
+                    return ToolResult.invalid_arguments(
+                        "Each entry in chains must be a non-empty chain ID string."
+                    )
+                cid = item.strip()
+                if cid not in parsed_chains:
+                    parsed_chains.append(cid)
+            requested_chains = parsed_chains
+
         if self._storage is None:
             return ToolResult.error("Storage service not available")
-        
+
         try:
             ligand_mode = "keeping ligands" if keep_ligands else "removing ligands"
-            logger.info(f"Fetching PDB {pdb_id} assembly {assembly_id} ({ligand_mode})")
-            
-            title = await self._get_entry_title(pdb_id)
-            
-            # Download biological assembly
-            # Format: {pdb_id}.pdb{assembly_id}.gz for PDB format biological assembly
-            assembly_url = f"https://files.rcsb.org/download/{pdb_id}.pdb{assembly_id}.gz"
-            
+            source_log = (
+                "asymmetric unit"
+                if assembly_mode == "asymmetric_unit"
+                else f"assembly {assembly_id} ({assembly_mode})"
+            )
+            logger.info(f"Fetching PDB {pdb_id} {source_log} ({ligand_mode})")
+
+            title, resolution = await self._get_entry_facts(pdb_id)
+
             async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.get(assembly_url)
-                
-                if response.status_code == 404:
-                    # Try alternative URL format for CIF
-                    cif_url = f"https://files.rcsb.org/download/{pdb_id}-assembly{assembly_id}.cif.gz"
-                    response = await client.get(cif_url)
-                    
-                    if response.status_code == 404:
-                        return ToolResult.error(
-                            f"PDB structure {pdb_id} not found or assembly {assembly_id} "
-                            f"does not exist. Try assembly_id=1 or verify the PDB ID."
-                        )
-                
-                response.raise_for_status()
-            
-            # Decompress
-            pdb_content = gzip.decompress(response.content).decode('utf-8')
-            
-            logger.info(f"Downloaded {len(pdb_content)} bytes for {pdb_id}")
-            
-            # Parse and clean with Biopython
-            parser = PDBParser(QUIET=True)
-            
-            # Write to temp file for parsing (PDBParser needs a file)
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.pdb', delete=False) as f:
-                f.write(pdb_content)
-                temp_input = f.name
-            
-            try:
-                structure = parser.get_structure(pdb_id, temp_input)
-            finally:
-                import os
-                os.unlink(temp_input)
-            
+                raw_text, source_format = await _fetch_structure_text(
+                    client, pdb_id, assembly_id, assembly_mode
+                )
+
+            logger.info(
+                "Downloaded %d bytes (%s) for %s", len(raw_text), source_format, pdb_id
+            )
+
+            exp_method = _extract_experimental_method(raw_text, source_format)
+            is_nmr = _is_nmr_method(exp_method)
+
+            if source_format == "mmcif":
+                parser: Any = MMCIFParser(QUIET=True, auth_chains=True)
+            else:
+                parser = PDBParser(QUIET=True)
+            raw_structure = parser.get_structure(pdb_id, io.StringIO(raw_text))
+
+            norm = _normalize_structure(
+                raw_structure,
+                pdb_id=pdb_id,
+                assembly_id=assembly_id,
+                assembly_mode=assembly_mode,
+                is_nmr=is_nmr,
+                requested_chains=requested_chains,
+            )
+            structure = norm.structure
+
             # Remove alternate conformations (altloc A, B, etc.) to keep only primary
             # This prevents "duplicate" atoms in visualization and analysis
             altlocs_removed = remove_alternate_conformations(structure)
             if altlocs_removed > 0:
-                logger.info(f"Removed {altlocs_removed} alternate conformations from {pdb_id}")
-            
-            # Count waters, ligands, and atoms before cleaning
-            # Also extract center of mass for significant ligands (useful for docking)
+                logger.info(
+                    "Removed %d alternate conformations from %s", altlocs_removed, pdb_id
+                )
+
+            # Count waters, ligands, and atoms before cleaning and compute binding-site
+            # centers on the normalized single-MODEL structure (deterministic chain order:
+            # MODEL 1 chains first, unique 1-char chain IDs so keys never collide).
             water_count = 0
             ligand_count = 0
-            ligand_names = []
-            ligand_binding_sites = {}  # Dict of ligand centers for docking guidance
+            ligand_names: list[str] = []
+            ligand_binding_sites: dict[str, dict[str, Any]] = {}
             total_atoms_before = 0
-            chains = set()
-            
-            for model in structure:
-                for chain in model:
-                    chains.add(chain.id)
-                    for residue in chain:
-                        total_atoms_before += len(residue)
-                        resname = residue.get_resname().strip()
-                        hetflag = residue.id[0]
-                        resnum = residue.id[1]
-                        chain_id = chain.id
-                        
-                        if resname in WATER_RESIDUES or hetflag == 'W':
-                            water_count += 1
-                        elif hetflag.startswith('H_'):
-                            # It's a ligand or ion
-                            ligand_count += 1
-                            
-                            # For significant ligands (not ions/buffers), compute center of mass
-                            if resname not in COMMON_NON_DRUG_LIGANDS:
-                                ligand_names.append(resname)
-                                
-                                # Compute center of mass for this ligand
-                                coords = [atom.coord for atom in residue]
-                                if coords:
-                                    coords_array = np.array(coords)
-                                    center = coords_array.mean(axis=0)
-                                    
-                                    lig_id = f"{resname}_{chain_id}_{resnum}"
-                                    ligand_binding_sites[lig_id] = {
-                                        "name": resname,
-                                        "chain": chain_id,
-                                        "resnum": resnum,
-                                        "center_x": round(float(center[0]), 2),
-                                        "center_y": round(float(center[1]), 2),
-                                        "center_z": round(float(center[2]), 2),
-                                        "num_atoms": len(coords)
-                                    }
-            
-            # Write cleaned structure
+            ordered_chains: list[str] = []
+
+            model0 = structure[0]
+            for chain in model0:
+                ordered_chains.append(chain.id)
+                for residue in chain:
+                    total_atoms_before += len(residue)
+                    resname = residue.get_resname().strip()
+                    hetflag = residue.id[0]
+                    resnum = residue.id[1]
+                    icode = residue.id[2].strip() if len(residue.id) > 2 else ""
+                    chain_id = chain.id
+
+                    if resname in WATER_RESIDUES or hetflag == "W":
+                        water_count += 1
+                    elif hetflag.startswith("H_"):
+                        ligand_count += 1
+                        if resname not in COMMON_NON_DRUG_LIGANDS:
+                            ligand_names.append(resname)
+                            coords = [atom.coord for atom in residue]
+                            if coords:
+                                center = np.array(coords).mean(axis=0)
+                                res_label = f"{resnum}{icode}" if icode else str(resnum)
+                                lig_id = f"{resname}_{chain_id}_{res_label}"
+                                ligand_binding_sites[lig_id] = {
+                                    "name": resname,
+                                    "chain": chain_id,
+                                    "resnum": resnum,
+                                    "center_x": round(float(center[0]), 2),
+                                    "center_y": round(float(center[1]), 2),
+                                    "center_z": round(float(center[2]), 2),
+                                    "num_atoms": len(coords),
+                                }
+
+            if total_atoms_before == 0:
+                return ToolResult.error(
+                    f"Structure {pdb_id} contained no atoms after parsing ({source_format})."
+                )
+
+            selector = CleanForDockingSelect(
+                keep_metals=keep_metals,
+                keep_ligands=keep_ligands,
+                keep_waters=keep_waters,
+            )
+
+            expected_atoms_after = sum(
+                len(residue)
+                for chain in model0
+                for residue in chain
+                if selector.accept_residue(residue)
+            )
+            if expected_atoms_after == 0:
+                return ToolResult.error(
+                    f"No atoms remained in {pdb_id} after cleaning "
+                    f"(chains={ordered_chains}, keep_ligands={keep_ligands}, "
+                    f"keep_waters={keep_waters}). Try selecting a protein chain "
+                    f"or setting keep_ligands=true."
+                )
+            if expected_atoms_after > _MAX_PDB_ATOMS:
+                avail_preview = ", ".join(norm.available_chains[:20])
+                if len(norm.available_chains) > 20:
+                    avail_preview += f", ... ({len(norm.available_chains)} total)"
+                return ToolResult.error(
+                    f"Structure {pdb_id} has {expected_atoms_after:,} atoms after cleaning, "
+                    f"exceeding the {_MAX_PDB_ATOMS:,}-atom limit of legacy PDB format. "
+                    f"Retry with chains=[...] or assembly_mode='first_model' to select "
+                    f"a smaller subset (available chains: {avail_preview})."
+                )
+
+            # Write cleaned single-MODEL PDB in memory (no MODEL/ENDMDL wrappers)
             io_out = PDBIO()
             io_out.set_structure(structure)
-            
             output_buffer = io.StringIO()
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.pdb', delete=False) as f:
-                temp_output = f.name
-            
             try:
-                # Use selector configured based on keep_ligands setting
-                selector = CleanForDockingSelect(keep_ligands=keep_ligands)
-                io_out.save(temp_output, selector)
-                with open(temp_output, 'r') as f:
-                    cleaned_content = f.read()
-            finally:
-                import os
-                os.unlink(temp_output)
-            
-            # Count atoms after cleaning
-            parser_clean = PDBParser(QUIET=True)
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.pdb', delete=False) as f:
-                f.write(cleaned_content)
-                temp_clean = f.name
-            
-            try:
-                structure_clean = parser_clean.get_structure(f"{pdb_id}_clean", temp_clean)
-                total_atoms_after = sum(
-                    len(residue)
-                    for model in structure_clean
-                    for chain in model
-                    for residue in chain
+                io_out.save(output_buffer, selector)
+            except PDBIOException as exc:
+                return ToolResult.error(
+                    f"Structure {pdb_id} exceeds legacy PDB format limits ({exc}). "
+                    f"Retry with chains=[...] or assembly_mode='first_model' to select "
+                    f"a compatible subset."
                 )
-            finally:
-                import os
-                os.unlink(temp_clean)
-            
+
+            cleaned_content = output_buffer.getvalue()
+            # PDBIO writes no headers, and the assembly file had no REMARK 2
+            # to lose; put the resolution back so the file says how well its
+            # waters are determined (crystal_waters reads it).
+            if resolution is not None:
+                cleaned_content = (
+                    f"REMARK   2 RESOLUTION.  {resolution:6.2f} ANGSTROMS.\n"
+                    + cleaned_content
+                )
+
+            # Re-parse cleaned PDB in memory to confirm valid PDB output and atom count
+            structure_clean = PDBParser(QUIET=True).get_structure(
+                f"{pdb_id}_clean", io.StringIO(cleaned_content)
+            )
+            total_atoms_after = sum(
+                len(residue)
+                for model in structure_clean
+                for chain in model
+                for residue in chain
+            )
+
+            unique_ligand_names = list(dict.fromkeys(ligand_names))
+
             # Store the cleaned structure
             metadata = {
                 "pdb_id": pdb_id,
-                "assembly_id": assembly_id,
+                "assembly_id": None if assembly_mode == "asymmetric_unit" else assembly_id,
+                "assembly_mode": assembly_mode,
+                "source_format": source_format,
+                "models_in_source": norm.models_in_source,
+                "models_kept": norm.models_kept,
+                "was_flattened": norm.was_flattened,
+                "is_nmr_ensemble": norm.is_nmr_ensemble,
+                "chain_remapping": norm.chain_remapping,
+                "requested_chains": requested_chains,
                 "title": title[:200] if title else "",
-                "chains": list(chains),
-                "water_molecules_removed": water_count,
+                "resolution_a": resolution,
+                "chains": ordered_chains,
+                "water_molecules_removed": 0 if keep_waters else water_count,
+                "water_molecules_kept": water_count if keep_waters else 0,
+                "keep_waters": keep_waters,
                 "keep_ligands": keep_ligands,
                 "ligands_removed": 0 if keep_ligands else ligand_count,
                 "ligands_kept": ligand_count if keep_ligands else 0,
-                "ligand_names": list(set(ligand_names)),
+                "ligand_names": unique_ligand_names,
                 "ligand_binding_sites": ligand_binding_sites,  # Centers of mass for docking
                 "atoms_before_cleaning": total_atoms_before,
                 "atoms_after_cleaning": total_atoms_after,
             }
-            
+
             reference = await self._storage.store(
                 data_type="pdb",
                 content=cleaned_content.encode("utf-8"),
                 metadata=metadata,
                 description=description,
             )
-            
+
             mode_str = "holo (ligands kept)" if keep_ligands else "docking (ligands removed)"
-            logger.info(f"Stored PDB {pdb_id} as {reference} [{mode_str}]")
-            
+            logger.info("Stored PDB %s as %s [%s]", pdb_id, reference, mode_str)
+
+            source_description = (
+                f"{pdb_id} (asymmetric unit)"
+                if assembly_mode == "asymmetric_unit"
+                else f"{pdb_id} (assembly {assembly_id})"
+            )
+
             # Build response message
             message = format_storage_message(
                 data_type="pdb",
                 reference=reference,
-                source_description=f"{pdb_id} (assembly {assembly_id})",
+                source_description=source_description,
                 accepting_tools=["visualize_pdb", "vina_dock"],
             )
-            
-            # Build detailed message based on mode
-            mode_description = "with ligands preserved (holo mode)" if keep_ligands else "for docking (ligands removed)"
-            
-            message += (
-                f"\n\nStructure details ({mode_description}):\n"
-                f"- PDB ID: {pdb_id}\n"
-                f"- Assembly: {assembly_id}\n"
-                f"- Title: {title[:80]}{'...' if len(title) > 80 else ''}\n"
-                f"- Chains: {', '.join(sorted(chains))}\n"
-                f"- Water molecules removed: {water_count}\n"
+
+            mode_description = (
+                "with ligands preserved (holo mode)"
+                if keep_ligands
+                else "for docking (ligands removed)"
             )
-            
+
+            detail_lines = [
+                f"- PDB ID: {pdb_id}",
+                (
+                    "- Source: asymmetric unit (deposited coordinates)"
+                    if assembly_mode == "asymmetric_unit"
+                    else f"- Assembly: {assembly_id} (mode: {assembly_mode})"
+                ),
+            ]
+            if source_format == "mmcif":
+                detail_lines.append("- Source format: mmCIF (converted to PDB)")
+            if title:
+                detail_lines.append(
+                    f"- Title: {title[:80]}{'...' if len(title) > 80 else ''}"
+                )
+            else:
+                detail_lines.append("- Title: ")
+            if resolution is not None:
+                detail_lines.append(f"- Resolution: {resolution:.2f} A")
+
+            # Report multi-MODEL flattening, remapping, NMR ensemble, or first_model truncation
+            remap_parts = [
+                f"MODEL {r['source_model']} chain {r['source_chain']} -> chain {r['chain']}"
+                if r["source_model"] > 1
+                else f"chain {r['source_chain']} -> chain {r['chain']}"
+                for r in norm.chain_remapping
+            ]
+            if norm.was_flattened:
+                remap_suffix = (
+                    f" (chain remapping: {', '.join(remap_parts)})" if remap_parts else ""
+                )
+                detail_lines.append(
+                    f"- Assembly models: {norm.models_in_source} crystallographic symmetry "
+                    f"copies flattened into 1 model{remap_suffix}"
+                )
+                if requested_chains is None:
+                    first_chain = ordered_chains[0] if ordered_chains else "A"
+                    detail_lines.append(
+                        f"- Tip: To keep only a single symmetry copy (e.g. monomer docking/MD), "
+                        f"re-fetch with assembly_mode='first_model' or chains=['{first_chain}']."
+                    )
+            elif norm.is_nmr_ensemble and norm.models_in_source > 1:
+                detail_lines.append(
+                    f"- NMR ensemble: kept representative MODEL 1 of "
+                    f"{norm.models_in_source} conformers (conformational states are never "
+                    f"merged into chains)"
+                )
+            elif norm.models_in_source > 1 and assembly_mode == "first_model":
+                omitted = norm.models_in_source - 1
+                copy_word = "copy" if omitted == 1 else "copies"
+                detail_lines.append(
+                    f"- Assembly models: kept MODEL 1 of {norm.models_in_source} "
+                    f"(omitted {omitted} symmetry {copy_word}; use assembly_mode='complete' "
+                    f"for the full biological complex)"
+                )
+            elif norm.models_in_source > 1 and assembly_mode == "asymmetric_unit":
+                detail_lines.append(
+                    f"- Ensemble models: kept MODEL 1 of {norm.models_in_source} models "
+                    f"in deposited asymmetric unit"
+                )
+            elif remap_parts:
+                detail_lines.append(
+                    f"- Chain ID remapping (PDB 1-char limit): {', '.join(remap_parts)}"
+                )
+
+            if requested_chains is not None:
+                avail_display = ", ".join(norm.available_chains[:20])
+                if len(norm.available_chains) > 20:
+                    avail_display += f", ... ({len(norm.available_chains)} total)"
+                detail_lines.append(
+                    f"- Chain filter: kept {', '.join(ordered_chains)} "
+                    f"(from available {avail_display})"
+                )
+
+            detail_lines.append(f"- Chains: {', '.join(ordered_chains)}")
+            if keep_waters:
+                detail_lines.append(
+                    f"- Water molecules KEPT: {water_count} (not for docking as-is; "
+                    f"choose waters with prepare_receptor)"
+                )
+            else:
+                detail_lines.append(f"- Water molecules removed: {water_count}")
+
+            message += f"\n\nStructure details ({mode_description}):\n" + "\n".join(detail_lines) + "\n"
+
             if keep_ligands:
-                # Holo mode - ligands were kept
-                if ligand_names:
-                    message += f"- Ligands KEPT: {', '.join(set(ligand_names))}\n"
+                if unique_ligand_names:
+                    message += f"- Ligands KEPT: {', '.join(unique_ligand_names)}\n"
                 message += f"- Atoms after cleaning: {total_atoms_after:,} (protein + ligands)"
-                
-                # Provide ligand location info for reference
+
                 if ligand_binding_sites:
                     message += "\n\n" + "=" * 50
                     message += "\n**NATIVE LIGAND LOCATIONS (for reference)**"
                     message += "\n" + "=" * 50
                     message += "\nLigand center-of-mass coordinates:\n"
-                    
-                    for lig_id, info in ligand_binding_sites.items():
+
+                    for _lig_id, info in ligand_binding_sites.items():
                         message += (
                             f"\n{info['name']} (chain {info['chain']}, residue {info['resnum']}):\n"
                             f"  center: ({info['center_x']}, {info['center_y']}, {info['center_z']})\n"
                             f"  atoms: {info['num_atoms']}\n"
                         )
-                    
+
                     message += (
                         "\n**NOTE:** To dock new ligands to this structure, fetch it again "
                         "with keep_ligands=false to remove native ligands and get binding "
                         "site coordinates for vina_dock."
                     )
             else:
-                # Docking mode - ligands were removed
-                if ligand_names:
-                    message += f"- Ligands REMOVED: {', '.join(set(ligand_names))}\n"
+                if unique_ligand_names:
+                    message += f"- Ligands REMOVED: {', '.join(unique_ligand_names)}\n"
                 message += f"- Atoms after cleaning: {total_atoms_after:,} (protein only)"
-                
-                # Add binding site information prominently if ligands were removed
+
                 if ligand_binding_sites:
                     message += "\n\n" + "=" * 50
                     message += "\n**BINDING SITE COORDINATES FOR DOCKING**"
                     message += "\n" + "=" * 50
                     message += "\nUse these EXACT values in vina_dock:\n"
-                    
-                    for lig_id, info in ligand_binding_sites.items():
+
+                    for _lig_id, info in ligand_binding_sites.items():
                         message += (
                             f"\n{info['name']} binding site (chain {info['chain']}, residue {info['resnum']}):\n"
                             f"  center_x = {info['center_x']}\n"
                             f"  center_y = {info['center_y']}\n"
                             f"  center_z = {info['center_z']}\n"
                         )
-                    
-                    # Add explicit guidance
+
                     first_site = list(ligand_binding_sites.values())[0]
+                    if len(ligand_binding_sites) > 1:
+                        site_chains = {info["chain"] for info in ligand_binding_sites.values()}
+                        if len(site_chains) > 1:
+                            message += (
+                                f"\nNote: {len(ligand_binding_sites)} binding-site copies are "
+                                f"present across {len(site_chains)} chains; chain "
+                                f"{first_site['chain']} (MODEL 1 primary site) is selected "
+                                f"as recommended below.\n"
+                            )
+                        else:
+                            message += (
+                                f"\nNote: {len(ligand_binding_sites)} binding sites are present "
+                                f"on chain {first_site['chain']}; {first_site['name']} "
+                                f"(residue {first_site['resnum']}) is selected as recommended below.\n"
+                            )
                     message += (
-                        f"\n**RECOMMENDED:** For vina_dock, use the {first_site['name']} binding site:\n"
-                        f"  vina_dock(..., center_x={first_site['center_x']}, center_y={first_site['center_y']}, center_z={first_site['center_z']})"
+                        f"\n**RECOMMENDED:** For vina_dock, use the {first_site['name']} "
+                        f"(chain {first_site['chain']}) binding site:\n"
+                        f"  vina_dock(..., center_x={first_site['center_x']}, "
+                        f"center_y={first_site['center_y']}, center_z={first_site['center_z']})"
                     )
-            
+
             return ToolResult.data_reference(
                 reference=reference,
                 data_type="pdb",
                 message=message,
                 metadata=metadata,
             )
-            
+
+        except FileNotFoundError as exc:
+            return ToolResult.error(str(exc))
+        except StructureNormalizationError as exc:
+            return ToolResult.error(str(exc))
         except httpx.HTTPStatusError as e:
             logger.error(f"HTTP error fetching PDB {pdb_id}: {e}")
             return ToolResult.error(

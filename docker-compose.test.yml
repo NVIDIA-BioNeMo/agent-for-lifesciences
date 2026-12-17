@@ -21,9 +21,13 @@
 #
 # Bind mounts use ${HOST_PROJECT_PATH} because docker-outside-of-docker resolves
 # mount sources against the host daemon, not the devcontainer filesystem.
+# scripts/run-tests.sh stages the mount sources to /tmp on the daemon when
+# HOST_PROJECT_PATH is not directly visible there (devcontainers without .env,
+# GitLab CI runners sharing the host Docker socket).
 #
-# pytest (and a couple of test-only extras) are installed at container runtime
-# rather than baked into the images, so production image contents are unchanged.
+# Each *-tests service honors AEVOM_<SVC>_IMAGE so CI's pre-deploy gate on main
+# can run the suites against the exact $CI_REGISTRY_IMAGE/*:$IMAGE_TAG images
+# built in the build stage (--no-build) rather than rebuilding locally.
 #
 # Its own project name keeps `make test` off the app stack's network: sharing
 # the project would replace aevom_default and take the backend's pinned
@@ -37,13 +41,13 @@ services:
     build:
       context: ./services/rdkit
       dockerfile: Dockerfile
-    image: aevom-rdkit:latest
+    image: ${AEVOM_RDKIT_IMAGE:-aevom-rdkit:latest}
     profiles: ["test"]
 
   # The RDKit image is where safe-mol is installed (with a torch-free __init__
   # shim), so the SAFE conversion suite has to run here rather than in pyexec.
   rdkit-tests:
-    image: aevom-rdkit:latest
+    image: ${AEVOM_RDKIT_IMAGE:-aevom-rdkit:latest}
     profiles: ["test"]
     working_dir: /app
     entrypoint: ["sh", "-c"]
@@ -60,6 +64,7 @@ services:
       dockerfile: backend/Dockerfile
       args:
         VERSION: ${VERSION:-0.0.0-dev}
+    image: ${AEVOM_API_IMAGE:-aevom-api:latest}
     profiles: ["test"]
     working_dir: /app
     entrypoint: ["sh", "-c"]
@@ -69,9 +74,12 @@ services:
         python -m pytest api/tests api/tools/tests api/training/tests -v --tb=short
     volumes:
       - ${HOST_PROJECT_PATH:-.}/backend/api:/app/api
-      # Curated skills live beside api/ in the image; mount them so the builtin
-      # registry test sees the working tree rather than the baked-in copy.
+      # Curated and library skills live beside api/ in the image; mount them so
+      # registry and context-floor tests see the working tree rather than the
+      # baked-in copy.
       - ${HOST_PROJECT_PATH:-.}/backend/skills:/app/skills:ro
+      - ${HOST_PROJECT_PATH:-.}/backend/library-skills:/app/library-skills:ro
+      - ${HOST_PROJECT_PATH:-.}/prompts.md:/prompts.md:ro
       # test_model_config.py and test_eval_compose_parity.py read deployment
       # config from the repo root, which they locate relative to their own file.
       # In the container that resolves to /, so mount those paths there. The
@@ -79,13 +87,74 @@ services:
       - ${HOST_PROJECT_PATH:-.}/deploy:/deploy:ro
       - ${HOST_PROJECT_PATH:-.}/docker-compose.yml:/docker-compose.yml:ro
       - ${HOST_PROJECT_PATH:-.}/docker-compose.eval.yml:/docker-compose.eval.yml:ro
+      # test_db_reset.py checks that every stack start resets session data once.
+      - ${HOST_PROJECT_PATH:-.}/docker-compose.dev.yml:/docker-compose.dev.yml:ro
+      - ${HOST_PROJECT_PATH:-.}/Makefile:/Makefile:ro
+
+  # The blob store as the dev stack runs it (SeaweedFS), so the S3 backend is
+  # tested against a real server: put/get, ranges, presigned uploads, prefix
+  # deletes, the age sweep and the lifecycle rule. Started by run-tests.sh with
+  # the storage suite and removed afterwards.
+  # SeaweedFS creates a collection of up to 7 volumes per S3 bucket and defaults
+  # to 30 GB per volume (auto-capping slots to free_disk / 30 GB), so 6 per-test
+  # buckets would otherwise require >1.26 TB free on the runner host. Cap test
+  # volume size at 64 MB and provide 64 slots (~3 MB actual data written).
+  storage-s3:
+    image: chrislusf/seaweedfs:4.50
+    profiles: ["test"]
+    command:
+      [
+        "server",
+        "-dir=/data",
+        "-s3",
+        "-s3.port=8333",
+        "-s3.config=/etc/seaweedfs/s3.json",
+        "-master.volumeSizeLimitMB=64",
+        "-volume.max=64",
+      ]
+    volumes:
+      - type: bind
+        source: ${HOST_PROJECT_PATH:-.}/deploy/dev/seaweedfs-s3.json
+        target: /etc/seaweedfs/s3.json
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8333/healthz"]
+      interval: 3s
+      timeout: 5s
+      retries: 20
+
+  storage-tests:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      args:
+        VERSION: ${VERSION:-0.0.0-dev}
+    image: ${AEVOM_API_IMAGE:-aevom-api:latest}
+    profiles: ["test"]
+    working_dir: /app
+    depends_on:
+      storage-s3:
+        condition: service_healthy
+    environment:
+      - AEVOM_TEST_S3_ENDPOINT=http://storage-s3:8333
+      - AEVOM_TEST_S3_ACCESS_KEY=aevom-dev
+      - AEVOM_TEST_S3_SECRET_KEY=aevom-dev-secret-not-for-production
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        pip install -q pytest pytest-asyncio &&
+        python -m pytest api/storage/tests -v --tb=short
+    volumes:
+      - ${HOST_PROJECT_PATH:-.}/backend/api:/app/api
 
   vina-tests:
     build:
       context: ./services/vina
       dockerfile: Dockerfile
       target: cpu-final
-    image: aevom-vina:latest
+    image: ${AEVOM_VINA_IMAGE:-aevom-vina:latest}
     profiles: ["test"]
     working_dir: /app
     entrypoint: ["sh", "-c"]
@@ -103,7 +172,7 @@ services:
     build:
       context: ./services/admet
       dockerfile: Dockerfile
-    image: aevom-admet:latest
+    image: ${AEVOM_ADMET_IMAGE:-aevom-admet:latest}
     profiles: ["test"]
     working_dir: /app
     entrypoint: ["sh", "-c"]
@@ -120,7 +189,7 @@ services:
     build:
       context: ./services/plip
       dockerfile: Dockerfile
-    image: aevom-plip:latest
+    image: ${AEVOM_PLIP_IMAGE:-aevom-plip:latest}
     profiles: ["test"]
     working_dir: /app
     entrypoint: ["sh", "-c"]
@@ -131,26 +200,102 @@ services:
     volumes:
       - ${HOST_PROJECT_PATH:-.}/services/plip:/app
 
+  # OpenMM and PDBFixer are only in this image. The suite runs real (tiny)
+  # simulations on the CPU platform. pytest ships in the image's conda
+  # environment, and micromamba's entrypoint activates it, so nothing is
+  # installed at start-up.
+  md-tests:
+    build:
+      context: ./services/md
+      dockerfile: Dockerfile
+      target: cpu-final
+    image: ${AEVOM_MD_IMAGE:-aevom-md:latest}
+    profiles: ["test"]
+    working_dir: /app
+    command: ["python", "-m", "pytest", "tests", "-v", "--tb=short", "-p", "no:cacheprovider"]
+    volumes:
+      - ${HOST_PROJECT_PATH:-.}/services/md:/app
+
+  # The md GPU image: cuPotential against stock OpenMM on CUDA. Needs a GPU and
+  # the NVIDIA runtime, so only `make test-md-gpu` runs it, never `make test`.
+  # MD_CUDA_DEVICE_INDEX picks the GPU on a machine with more than one.
+  md-gpu-tests:
+    build:
+      context: ./services/md
+      dockerfile: Dockerfile
+      target: gpu-final
+    image: ${AEVOM_MD_GPU_IMAGE:-aevom-md-gpu:latest}
+    profiles: ["test"]
+    working_dir: /app
+    command: ["python", "-m", "pytest", "tests/test_cupotential.py", "-v", "--tb=short", "-p", "no:cacheprovider"]
+    environment:
+      - MD_CUDA_DEVICE_INDEX=${MD_CUDA_DEVICE_INDEX:-}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - ${HOST_PROJECT_PATH:-.}/services/md:/app
+
+  # GNINA v1.3.2 CNN rescoring service (CPU image runs --no_gpu).
+  gnina-tests:
+    build:
+      context: ./services/gnina
+      dockerfile: Dockerfile
+      target: cpu-final
+    image: ${AEVOM_GNINA_IMAGE:-aevom-gnina:latest}
+    profiles: ["test"]
+    working_dir: /app
+    command: ["python3", "-m", "pytest", "tests", "-v", "--tb=short", "-p", "no:cacheprovider"]
+    volumes:
+      - ${HOST_PROJECT_PATH:-.}/services/gnina:/app
+
+  gnina-gpu-tests:
+    build:
+      context: ./services/gnina
+      dockerfile: Dockerfile
+      target: gpu-final
+    image: ${AEVOM_GNINA_GPU_IMAGE:-aevom-gnina-gpu:latest}
+    profiles: ["test"]
+    working_dir: /app
+    command: ["python3", "-m", "pytest", "tests", "-v", "--tb=short", "-p", "no:cacheprovider"]
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    volumes:
+      - ${HOST_PROJECT_PATH:-.}/services/gnina:/app
+
   pyexec-tests:
     build:
       context: ./services/pyexec
       dockerfile: Dockerfile
+    image: ${AEVOM_PYEXEC_IMAGE:-aevom-pyexec:latest}
     profiles: ["test"]
     working_dir: /app
     entrypoint: ["sh", "-c"]
     command:
       - >-
         pip install -q pytest httpx &&
-        python -m pytest tests -v --tb=short
+        PYTHONPATH="$${PYTHONPATH:+$${PYTHONPATH}:}/backend" python -m pytest tests -v --tb=short
     volumes:
       - ${HOST_PROJECT_PATH:-.}/services/pyexec:/app
+      # test_aevom_client_selection.py cross-checks _STANDARD_HEAVY_ATOMS against
+      # api.selections.residues so the sandbox and backend tables cannot drift.
+      - ${HOST_PROJECT_PATH:-.}/backend/api:/backend/api:ro
 
   # NeMo-Gym suite. Runs in the aevom-training image (built separately via
   # training/slurm/container/build_from_source.sh) which bakes in nemo_gym, ray,
   # responses_api_agents, the backend deps, the chemistry stack and fakeredis.
   # The runner only invokes this when aevom-training:latest is available.
   training-tests:
-    image: aevom-training:latest
+    image: ${AEVOM_TRAINING_IMAGE:-aevom-training:latest}
     profiles: ["test"]
     working_dir: /aevom
     entrypoint: ["sh", "-c"]

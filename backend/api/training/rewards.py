@@ -13,23 +13,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Tiered reward computation for Aevom training.
+"""Single-contract tiered reward computation for Aevom GRPO training.
 
-This module implements the multi-tier reward structure:
-- Tier 1: Tool usage rewards (docking, python_exec, RDKit, metrics)
-- Tier 2: Differentiation rewards (correctly identifying binding difference)
-- Tier 3: Advanced mode rewards (hypothesis, molecule modification, redocking)
-
-All reward weights are configurable via YAML configuration.
+This module implements the active multi-tier reward contract invoked by
+``AevomResourcesServer.verify()`` via :func:`compute_episode_rewards`:
+- Tier 1: Per-tool, per-call schedule (``TOOL_REWARD_SCHEDULE``, capped per tool, max 1.00)
+- Tier 2: Differentiation rewards (``REWARD_CATALOG``: ``correct_sabotage_id`` / ``partial_sabotage_id``)
+- Tier 3: Molecule fix rewards (``hypothesis_with_metric``, ``non_trivial_edit``, ``edit_redock_success``, ``affinity_recovered``, ``trivial_edit_penalty``)
 """
 
 import logging
 import re
+from contextlib import nullcontext
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import Any, Optional
-
-import yaml
 
 logger = logging.getLogger(__name__)
 
@@ -39,21 +36,16 @@ logger = logging.getLogger(__name__)
 # =============================================================================
 
 DEFAULT_REWARD_CONFIG = {
-    # Tier 1: Tool Usage (per-step, accumulated)
+    # Tier 1: Per-tool schedule + paired-metric noise threshold (feeds Tier 3)
     "tier1": {
-        "dock_attempt": 0.05,  # Called vina_dock
-        "python_exec_success": 0.05,  # python_exec without error
-        "rdkit_usage": 0.03,  # Used RDKit in python_exec
-        "metric_computed": 0.05,  # Computed LogP, TPSA, etc.
-        "differentiating_metric_computed": 0.10,  # Paired metric that differs
         "metric_noise_threshold": 0.05,
-        "max_tier1_reward": 0.60,  # Cap on tier 1 rewards
+        "tool_error_penalty_per_error": -0.05,
+        "tool_error_penalty_cap": -0.20,
     },
     # Tier 2: Differentiation (episode end)
     "tier2": {
-        "correct_differentiation": 0.30,  # Identified score difference
-        "correct_sabotage_type": 0.20,  # Named correct defect type
-        "partial_diagnosis": 0.10,  # Partially correct reasoning
+        "correct_sabotage_id": 0.50,
+        "partial_sabotage_id": 0.30,
     },
     # Tier 3: Advanced Mode (hypothesis -> edit -> redock)
     "tier3": {
@@ -65,10 +57,6 @@ DEFAULT_REWARD_CONFIG = {
         "edit_max_winner_sim": 0.99,
         "edit_min_loser_sim": 0.40,
         "target_recovery_fraction": 0.80,
-        # Legacy keys retained for backwards compatibility with existing tests
-        # and the non-wired TieredRewardComputer code path.
-        "molecule_modified": 0.50,
-        "redock_success": 0.50,
     },
     # Judge weight (judge reward is computed separately)
     "judge_weight": 0.30,
@@ -76,17 +64,17 @@ DEFAULT_REWARD_CONFIG = {
 
 
 # =============================================================================
-# Reward Catalog -- single source of truth for reward names and values
+# Episode-Level Reward Catalog (Tier 2 & Tier 3)
 # =============================================================================
 
 
 @dataclass(frozen=True)
 class RewardEntry:
-    """One entry in the reward catalog.
+    """One entry in the episode-level reward catalog (Tier 2 & Tier 3).
 
     Attributes:
         value: Reward magnitude awarded when this condition is met.
-        tier: Which tier this reward belongs to (1=tool usage, 2=differentiation, 3=fix).
+        tier: Which tier this reward belongs to (2=differentiation, 3=fix).
         description: Human-readable explanation of the reward trigger.
         tool_match: Tool names that trigger this reward and should receive the
             annotation.  ``None`` means the reward is episode-level and should
@@ -100,53 +88,6 @@ class RewardEntry:
 
 
 REWARD_CATALOG: dict[str, RewardEntry] = {
-    # ------------------------------------------------------------------
-    # Tier 1: Tool usage  (per-step, accumulated, capped at TIER1_MAX_REWARD)
-    # ------------------------------------------------------------------
-    # Hard floor reward for using ANY tool successfully. Awarded once PER
-    # successful tool call and annotated on that call's own tool.{name} span
-    # (see build_reward_annotations' per_tool_call_rewards path). tool_match is
-    # left None because the reward is not tied to a specific tool name; the
-    # per-call annotation targeting is handled explicitly by the caller.
-    "any_tool_usage": RewardEntry(
-        value=0.02,
-        tier=1,
-        description="Successfully called any tool (per-call floor reward)",
-        tool_match=None,
-    ),
-    "successful_dock": RewardEntry(
-        value=0.05,
-        tier=1,
-        description="Called vina_dock and received a valid affinity score",
-        tool_match=frozenset({"vina_dock"}),
-    ),
-    "python_exec_success": RewardEntry(
-        value=0.05,
-        tier=1,
-        description="Ran python_execute without error",
-        tool_match=frozenset({"python_execute"}),
-    ),
-    "rdkit_usage": RewardEntry(
-        value=0.03,
-        tier=1,
-        description="Used RDKit libraries in Python code",
-        tool_match=frozenset({"python_execute"}),
-    ),
-    "metric_computed": RewardEntry(
-        value=0.05,
-        tier=1,
-        description="Computed a molecular property (LogP, TPSA, QED, etc.)",
-        tool_match=frozenset({"python_execute"}),
-    ),
-    "differentiating_metric_computed": RewardEntry(
-        value=0.10,
-        tier=1,
-        description=(
-            "Computed at least one paired metric for winner & loser whose "
-            "absolute difference exceeds the noise threshold"
-        ),
-        tool_match=frozenset({"python_execute"}),
-    ),
     # ------------------------------------------------------------------
     # Tier 2: Differentiation  (episode-level, annotated on root span)
     # ------------------------------------------------------------------
@@ -211,30 +152,22 @@ REWARD_CATALOG: dict[str, RewardEntry] = {
     ),
 }
 
-TIER1_MAX_REWARD = 0.60
-
 
 # =============================================================================
-# Per-tool Tier-1 reward schedule (v0601a)  --  single source of truth
+# Per-tool Tier-1 reward schedule (v1206: success-only, zero crash bribes)
 # =============================================================================
 #
-# Tier-1 is computed as a per-tool, per-call schedule rather than episode-level
-# binary flags.  For each scheduled tool the agent earns ``attempt`` for every
-# call (success or fail) plus ``success`` for each successful call, with the
-# accumulated per-tool total clamped by that tool's ``cap``.  There is NO global
-# Tier-1 cap -- the per-tool caps bound it (effective Tier-1 max = sum of caps =
-# 1.00).  The training agent is advertised exactly these 5 tools
-# (get_training_tool_schemas()); any other/unknown tool name earns 0.
-#
-# This restores within-group reward variance (the count-sensitive per-call
-# accumulation differs across trajectories that touch the same tools), which the
-# previous episode-level binary flags collapsed to zero.
+# Tier-1 awards credit ONLY for successful tool calls (attempt=0.0). Previously
+# rewarding `attempt > 0` reinforced crashing tool calls (e.g. 99.97%-failing
+# molecule_info and 83%-failing python_execute in v1205g/h/i). Each scheduled
+# tool's accumulated contribution is clamped by its `cap`; effective Tier-1 max
+# = sum of caps = 1.00. Unscheduled tools earn 0.
 TOOL_REWARD_SCHEDULE: dict[str, dict[str, float]] = {
-    "vina_dock": {"attempt": 0.02, "success": 0.02, "cap": 0.08},
-    "molecule_info": {"attempt": 0.02, "success": 0.02, "cap": 0.08},
-    "structure_query": {"attempt": 0.04, "success": 0.04, "cap": 0.32},
-    "python_execute": {"attempt": 0.06, "success": 0.06, "cap": 0.48},
-    "visualize_pdb": {"attempt": 0.02, "success": 0.00, "cap": 0.04},
+    "vina_dock": {"attempt": 0.00, "success": 0.04, "cap": 0.08},
+    "molecule_info": {"attempt": 0.00, "success": 0.04, "cap": 0.08},
+    "structure_query": {"attempt": 0.00, "success": 0.08, "cap": 0.32},
+    "python_execute": {"attempt": 0.00, "success": 0.12, "cap": 0.48},
+    "visualize_pdb": {"attempt": 0.00, "success": 0.02, "cap": 0.04},
 }
 
 
@@ -287,63 +220,6 @@ def compute_tool_schedule_reward(
         tier1 += capped
 
     return tier1, breakdown
-
-
-def compute_tier1_reward(
-    tool_calls: list[dict],
-    catalog: Optional[dict[str, "RewardEntry"]] = None,
-    max_reward: float = TIER1_MAX_REWARD,
-) -> tuple[float, list[str]]:
-    """Compute per-step accumulated tier-1 reward from tool calls.
-
-    Walks each tool call and awards:
-    - ``successful_dock`` per successful vina_dock call
-    - ``python_exec_success`` per error-free python_execute call
-    - ``rdkit_usage`` once per episode if RDKit imports are detected
-    - ``metric_computed`` once per distinct metric keyword found
-
-    Returns:
-        Tuple of (capped_reward, list_of_awarded_reward_names).
-    """
-    cat = catalog or REWARD_CATALOG
-    reward = 0.0
-    awarded: list[str] = []
-    rdkit_awarded = False
-    metrics_awarded: set[str] = set()
-
-    for tc in tool_calls:
-        name = tc.get("tool_name", tc.get("name", ""))
-        success = tc.get("success", True)
-        output = str(tc.get("output", ""))
-
-        if name in ("vina_dock", "dock_ligand"):
-            if success and "error" not in output.lower()[:100]:
-                reward += cat.get("successful_dock", REWARD_CATALOG["successful_dock"]).value
-                awarded.append("successful_dock")
-
-        elif name in ("python_execute", "python_exec", "execute_python"):
-            if success and "error" not in output.lower()[:100]:
-                reward += cat.get("python_exec_success", REWARD_CATALOG["python_exec_success"]).value
-                awarded.append("python_exec_success")
-
-            code = tc.get("arguments", {}).get("code", "")
-            if not rdkit_awarded and code:
-                for pattern in RDKIT_PATTERNS:
-                    if re.search(pattern, code, re.IGNORECASE):
-                        reward += cat.get("rdkit_usage", REWARD_CATALOG["rdkit_usage"]).value
-                        awarded.append("rdkit_usage")
-                        rdkit_awarded = True
-                        break
-
-            combined = f"{code} {output}".lower()
-            for kw in METRIC_KEYWORDS:
-                if kw not in metrics_awarded and kw in combined:
-                    reward += cat.get("metric_computed", REWARD_CATALOG["metric_computed"]).value
-                    awarded.append("metric_computed")
-                    metrics_awarded.add(kw)
-
-    capped = min(reward, max_reward)
-    return capped, awarded
 
 
 # =============================================================================
@@ -426,7 +302,7 @@ SABOTAGE_TYPE_PATTERNS: dict[str, list[str]] = {
         r"too\s+large",
         r"overcrowd",
         r"van\s+der\s+waals.*clash",
-        r"size.*pocket",
+        r"(?:exceeds?|doesn'?t\s+fit|cannot\s+fit|does\s+not\s+fit|size\s+(?:mismatch|clash|conflict)).{0,30}pocket",
     ],
     "electrostatic_repulsion": [
         r"electrostatic\s*repulsion",
@@ -442,37 +318,35 @@ SABOTAGE_TYPE_PATTERNS: dict[str, list[str]] = {
         r"charge\s*repulsion",
     ],
     "loss_of_hbond": [
+        r"(?:loss|lost|missing|broken|disrupt\w*|eliminat\w*|reduc\w*|remov\w*)\s+(?:of\s+)?(?:a\s+|an\s+|the\s+)?(?:key\s+|critical\s+|important\s+|crucial\s+)?(?:hydrogen|h)[- ]?bond",
+        r"(?:hydrogen|h)[- ]?bond\s*(?:donor|acceptor|interaction|contact|network)?s?\s*(?:was\s+|were\s+|is\s+|are\s+)?(?:lost|removed|eliminated|missing|broken|disrupted|absent|reduced)",
         r"hydrogen\s*bond.*loss",
         r"loss.*hydrogen\s*bond",
         r"h[- ]?bond.*lost",
         r"lost.*h[- ]?bond",
         r"hbond.*remov",
         r"remov.*hbond",
-        r"hydrogen\s*bond\s*donor",
-        r"hydrogen\s*bond\s*acceptor",
-        r"h[- ]?bond\s*donor",
-        r"h[- ]?bond\s*acceptor",
+        r"(?:hydrogen|h)[- ]?bond\s*(?:donor|acceptor)\s*(?:was\s+|is\s+)?(?:removed|lost|eliminated|replaced|missing|absent)",
+        r"(?:removed|removal|lost|eliminated|missing|fewer|reduced|extra|additional)\s+(?:of\s+)?(?:a\s+|an\s+|the\s+)?(?:key\s+|critical\s+)?(?:hydrogen|h)[- ]?bond\s*(?:donor|acceptor)?",
         r"fewer.*h[- ]?bond",
         r"reduced.*h[- ]?bond",
         r"hydroxyl.*replaced",
         r"replaced.*hydroxyl",
-        r"extra.*h[- ]?bond\s*(donor|acceptor)",
-        r"additional.*h[- ]?bond",
         r"lacks?.*polar\s*contact",
         r"lacks?.*h[- ]?bond",
-        r"missing.*hydrogen",
-        r"(hbd|hba).*(differ|fewer|less|more|extra|additional)",
-        r"(differ|fewer|less|more|extra|additional).*(hbd|hba)",
-        r"polar\s*contact.*(key|critical|driv|explain|account|responsible)",
+        r"missing.*hydrogen\s*bond",
+        r"(hbd|hba).*(differ|fewer|less|more|extra|additional|lost|lower|higher|reduc)",
+        r"(differ|fewer|less|more|extra|additional|lost|lower|higher|reduc).*(hbd|hba)",
     ],
     "poor_solubility": [
         r"poor\s*solubility",
+        r"low\s*solubility",
         r"insolub",
         r"hydrophobic.*excess",
         r"too\s*(hydrophobic|lipophilic)",
-        r"logp.*(high|increas|exceed|above\s+[56])",
+        r"(?:excessive|overly|high|increased)\s*(?:hydrophob|lipophil)",
+        r"logp.*(high|increas|exceed|above\s+[56]|too\s+high)",
         r"(high|excessive)\s*logp",
-        r"lipophili",
         r"lipinski.*violat",
     ],
     "poor_permeability": [
@@ -910,6 +784,7 @@ def hypothesis_cites_metric(
 
     cues = hypothesis_patterns or [
         r"my\s+hypothesis\s+is",
+        r"\bhypothesis\s*:",
         r"i\s+(?:believe|think|hypothesize)\s+(?:that\s+|the\s+(?:reason|cause)\s+is)?",
         r"i\s+conclude\s+that",
         r"the\s+(?:likely|probable)\s+cause\s+is",
@@ -1054,108 +929,228 @@ def detect_molecule_edits(
     preloaded_refs: set[str] = set((preload_refs or {}).keys())
 
     # ------------------------------------------------------------------
-    # Find the first new sdf_*/smiles_* artifact created during the episode
+    # Collect ALL new sdf_*/smiles_*/mol_* artifacts created during the
+    # episode (do not stop at the first: agents routinely call
+    # aevom.store_smiles() on the preloaded ligands to feed molecule_info
+    # before designing an actual edited molecule).
     # ------------------------------------------------------------------
-    edit_ref: Optional[str] = None
-    edit_data_type: Optional[str] = None
-    for artifact in sorted(
-        storage_artifacts, key=lambda a: a.get("created_at") or ""
+    candidates: list[tuple[int, str, str]] = []
+    for idx, artifact in enumerate(
+        sorted(storage_artifacts, key=lambda a: a.get("created_at") or "")
     ):
         ref = artifact.get("reference", "")
         dtype = (artifact.get("data_type") or "").lower()
-        if ref in preloaded_refs:
+        if not ref or ref in preloaded_refs:
             continue
         if dtype in ("sdf", "smiles", "mol"):
-            edit_ref = ref
-            edit_data_type = dtype
-            break
+            candidates.append((idx, ref, dtype))
 
-    if edit_ref is None:
+    if not candidates:
         return result
 
-    result["edit_ref"] = edit_ref
+    # Track how each candidate ref was actually used in tool_calls.
+    dock_calls_by_ref: dict[str, list[dict]] = {}
+    molecule_info_refs: set[str] = set()
+    pyexec_store_smiles_conversion_calls: list[dict] = []
+    _sdf_load_markers = ("load_rdkit_mol", "load_sdf", "aevom.load(")
+    _edit_code_markers = (
+        "RWMol",
+        "EditableMol",
+        "ReplaceSubstructs",
+        "CombineMols",
+        "DeleteSubstructs",
+        "FragmentOnBonds",
+        "AddAtom",
+        "RemoveAtom",
+        "AddBond",
+        "RemoveBond",
+    )
 
-    # ------------------------------------------------------------------
-    # Compute Tanimoto vs winner & loser
-    # ------------------------------------------------------------------
-    winner_smiles = (ground_truth.get("winner_metrics") or {}).get("smiles") or ""
-    loser_smiles = (ground_truth.get("loser_metrics") or {}).get("smiles") or ""
-
-    edit_smiles: Optional[str] = None
-    if artifact_loader is not None:
-        try:
-            content = artifact_loader(edit_ref)
-            # Support both sync bytes-returning loaders and async coroutines
-            if hasattr(content, "__await__"):
-                # The caller is responsible for awaiting; we just received the
-                # coroutine.  Skip Tanimoto in that case -- callers should pass
-                # an already-awaited byte string via a sync wrapper instead.
-                logger.debug(
-                    "detect_molecule_edits got an awaitable loader -- caller "
-                    "must use detect_molecule_edits_async; skipping Tanimoto"
-                )
-                content = None
-        except Exception as e:
-            logger.warning(f"Failed to load edit artifact {edit_ref}: {e}")
-            content = None
-
-        if content is not None:
-            if edit_data_type == "smiles":
-                try:
-                    edit_smiles = (
-                        content.decode("utf-8", errors="replace").strip().split()[0]
-                    )
-                except Exception:
-                    edit_smiles = None
-            else:
-                edit_smiles = _smiles_from_sdf_bytes(content)
-
-    if edit_smiles:
-        result["edit_smiles"] = edit_smiles
-        if winner_smiles:
-            result["tanimoto_winner"] = _morgan_tanimoto(edit_smiles, winner_smiles)
-        if loser_smiles:
-            result["tanimoto_loser"] = _morgan_tanimoto(edit_smiles, loser_smiles)
-
-        tw = result["tanimoto_winner"]
-        tl = result["tanimoto_loser"]
-
-        if tw is not None and tw > edit_max_winner_sim:
-            result["is_trivial"] = True
-        elif tw is not None and tl is not None:
-            result["is_non_trivial"] = (
-                tw <= edit_max_winner_sim and tl >= edit_min_loser_sim
-            )
-        elif tw is not None and loser_smiles == "":
-            # No loser SMILES to compare -- accept as non-trivial if not a winner copy
-            result["is_non_trivial"] = tw <= edit_max_winner_sim
-    else:
-        # No way to compute Tanimoto -- fall back to: any new sdf/smiles
-        # artifact counts as a non-trivial edit attempt.  We cannot detect
-        # the trivial-winner case in this fallback path.
-        result["is_non_trivial"] = True
-
-    # ------------------------------------------------------------------
-    # Look for subsequent vina_dock calls that referenced the edit
-    # ------------------------------------------------------------------
     for call in tool_calls:
         name = call.get("tool_name", call.get("name", ""))
-        if name not in ("vina_dock", "dock_ligand"):
-            continue
         args = call.get("arguments", {}) or {}
-        ligand_ref = args.get("ligand_sdf_ref") or args.get("ligand_ref") or ""
-        if ligand_ref != edit_ref:
+        if name in ("vina_dock", "dock_ligand"):
+            ligand_ref = args.get("ligand_sdf_ref") or args.get("ligand_ref") or ""
+            if ligand_ref:
+                dock_calls_by_ref.setdefault(ligand_ref, []).append(call)
+        elif name == "molecule_info":
+            sref = args.get("smiles_ref") or ""
+            if sref:
+                molecule_info_refs.add(sref)
+        elif name in ("python_execute", "python_exec", "execute_python"):
+            code = str(args.get("code") or "")
+            if "store_smiles" in code:
+                pyexec_store_smiles_conversion_calls.append(call)
+
+    def _is_benign_winner_smiles_conversion(ref: str) -> bool:
+        """True if ``ref`` is a non-docked smiles_* artifact created solely
+        for ligand inspection (e.g. converting a preloaded SDF to canonical
+        SMILES to call ``molecule_info``), rather than a submitted edit."""
+        if ref in dock_calls_by_ref:
+            return False
+        if ref in molecule_info_refs:
+            return True
+        for call in pyexec_store_smiles_conversion_calls:
+            code = str((call.get("arguments") or {}).get("code") or "")
+            output = str(call.get("output") or "")
+            has_edit_ops = any(m in code for m in _edit_code_markers)
+            if has_edit_ops:
+                continue
+            loads_preloaded_sdf = any(m in code for m in _sdf_load_markers) and (
+                not preloaded_refs or any(pr in code for pr in preloaded_refs)
+            )
+            if loads_preloaded_sdf or (ref in output):
+                return True
+        return False
+
+    winner_smiles = (
+        (ground_truth.get("winner_metrics") or {}).get("smiles")
+        or ground_truth.get("winner_smiles")
+        or ""
+    )
+    loser_smiles = (
+        (ground_truth.get("loser_metrics") or {}).get("smiles")
+        or ground_truth.get("loser_smiles")
+        or ""
+    )
+
+    evaluated: list[tuple[int, dict[str, Any]]] = []
+    for idx, cand_ref, cand_dtype in candidates:
+        cand_docks = dock_calls_by_ref.get(cand_ref, [])
+        redock_attempted = bool(cand_docks)
+        redock_affinity: Optional[float] = None
+        redock_success = False
+        for call in cand_docks:
+            if call.get("success", True):
+                output = call.get("output", "") or ""
+                affinity = _extract_affinity_from_output(output)
+                if affinity is not None:
+                    redock_affinity = affinity
+                    redock_success = True
+
+        # A smiles_* ref passed only to molecule_info (and never docked) is
+        # property inspection, not a candidate molecular edit.
+        if (
+            cand_dtype == "smiles"
+            and not redock_attempted
+            and cand_ref in molecule_info_refs
+        ):
             continue
 
-        result["redock_attempted"] = True
-        if call.get("success", True):
-            output = call.get("output", "") or ""
-            affinity = _extract_affinity_from_output(output)
-            if affinity is not None:
-                result["redock_affinity"] = affinity
-                result["redock_success"] = True
+        cand_smiles: Optional[str] = None
+        if artifact_loader is not None:
+            try:
+                content = artifact_loader(cand_ref)
+                # Support both sync bytes-returning loaders and async coroutines
+                if hasattr(content, "__await__"):
+                    logger.debug(
+                        "detect_molecule_edits got an awaitable loader -- caller "
+                        "must use detect_molecule_edits_async; skipping Tanimoto"
+                    )
+                    content = None
+            except Exception as e:
+                logger.warning(f"Failed to load edit artifact {cand_ref}: {e}")
+                content = None
 
-    return result
+            if content is not None:
+                if cand_dtype == "smiles":
+                    try:
+                        cand_smiles = (
+                            content.decode("utf-8", errors="replace").strip().split()[0]
+                        )
+                    except Exception:
+                        cand_smiles = None
+                else:
+                    cand_smiles = _smiles_from_sdf_bytes(content)
+
+        tw: Optional[float] = None
+        tl: Optional[float] = None
+        is_trivial = False
+        is_non_trivial = False
+
+        if cand_smiles:
+            if winner_smiles:
+                tw = _morgan_tanimoto(cand_smiles, winner_smiles)
+            if loser_smiles:
+                tl = _morgan_tanimoto(cand_smiles, loser_smiles)
+
+            if tw is not None and tw > edit_max_winner_sim:
+                # Don't slap trivial_edit_penalty on a benign SDF->SMILES
+                # conversion of the preloaded winner that was never docked
+                # (e.g. preparing a smiles_ref for molecule_info before hitting
+                # max_steps).
+                if cand_dtype == "smiles" and _is_benign_winner_smiles_conversion(
+                    cand_ref
+                ):
+                    continue
+                is_trivial = True
+            elif tw is not None and tl is not None:
+                is_non_trivial = (
+                    tw <= edit_max_winner_sim and tl >= edit_min_loser_sim
+                )
+            elif tw is not None and loser_smiles == "":
+                # No loser SMILES to compare -- accept as non-trivial if not a winner copy
+                is_non_trivial = tw <= edit_max_winner_sim
+        else:
+            # No way to compute Tanimoto -- fall back to: any new sdf/smiles
+            # artifact counts as a non-trivial edit attempt.  We cannot detect
+            # the trivial-winner case in this fallback path.
+            is_non_trivial = True
+
+        evaluated.append(
+            (
+                idx,
+                {
+                    "edit_ref": cand_ref,
+                    "edit_smiles": cand_smiles,
+                    "tanimoto_winner": tw,
+                    "tanimoto_loser": tl,
+                    "is_trivial": is_trivial,
+                    "is_non_trivial": is_non_trivial,
+                    "redock_attempted": redock_attempted,
+                    "redock_affinity": redock_affinity,
+                    "redock_success": redock_success,
+                },
+            )
+        )
+
+    if not evaluated:
+        return result
+
+    # Selection priority across evaluated candidate artifacts:
+    # 1. Genuine non-trivial edits (prefer redock_success with best/lowest
+    #    affinity, then redock_attempted, then most recently created).
+    # 2. Trivial winner copies (prefer redock_attempted, then earliest).
+    # 3. Remaining non-qualifying edits (e.g. drifted too far from loser).
+    non_trivial_cands = [e for e in evaluated if e[1]["is_non_trivial"]]
+    if non_trivial_cands:
+        _, best = max(
+            non_trivial_cands,
+            key=lambda item: (
+                1 if item[1]["redock_success"] else 0,
+                -(
+                    item[1]["redock_affinity"]
+                    if item[1]["redock_affinity"] is not None
+                    else 0.0
+                ),
+                1 if item[1]["redock_attempted"] else 0,
+                item[0],
+            ),
+        )
+        return best
+
+    trivial_cands = [e for e in evaluated if e[1]["is_trivial"]]
+    if trivial_cands:
+        _, chosen = max(
+            trivial_cands,
+            key=lambda item: (
+                1 if item[1]["redock_attempted"] else 0,
+                -item[0],
+            ),
+        )
+        return chosen
+
+    return evaluated[0][1]
 
 
 async def detect_molecule_edits_async(
@@ -1171,31 +1166,34 @@ async def detect_molecule_edits_async(
     """Async variant of ``detect_molecule_edits`` that awaits ``storage.retrieve``.
 
     Use this from the resource server's ``verify()`` endpoint; it handles
-    fetching the edit artifact bytes via ``await storage.retrieve(ref)``.
+    fetching all candidate edit artifact bytes via ``await storage.retrieve(ref)``.
     """
     pre_loaded_bytes: dict[str, bytes] = {}
     if storage is not None:
-        # Find candidate edit refs first, then pre-fetch their bytes so the
-        # sync path doesn't need an awaitable loader.
+        # Pre-fetch bytes for EVERY non-preloaded molecule artifact so that
+        # an earlier inspection-only store_smiles() call never hides a real
+        # edited molecule created later in the episode.
         preloaded_refs: set[str] = set((preload_refs or {}).keys())
         for artifact in sorted(
             storage_artifacts, key=lambda a: a.get("created_at") or ""
         ):
             ref = artifact.get("reference", "")
             dtype = (artifact.get("data_type") or "").lower()
-            if ref in preloaded_refs:
+            if not ref or ref in preloaded_refs:
                 continue
             if dtype in ("sdf", "smiles", "mol"):
                 try:
                     pre_loaded_bytes[ref] = await storage.retrieve(ref)
                 except Exception as e:
                     logger.warning(f"Failed to retrieve edit artifact {ref}: {e}")
-                break  # only need the first edit
 
     def _loader(ref: str) -> Optional[bytes]:
         return pre_loaded_bytes.get(ref)
 
-    return detect_molecule_edits(
+    import asyncio
+
+    return await asyncio.to_thread(
+        detect_molecule_edits,
         tool_calls=tool_calls,
         storage_artifacts=storage_artifacts,
         ground_truth=ground_truth,
@@ -1229,230 +1227,435 @@ def _extract_affinity_from_output(output: str) -> Optional[float]:
 
 
 # =============================================================================
-# Tiered Reward Computer
+# Active Episode Reward Contract (invoked by AevomResourcesServer.verify)
 # =============================================================================
 
+SABOTAGE_KEYWORDS: dict[str, list[str]] = {
+    "poor_solubility": ["solubility", "hydrophobic", "logp", "insoluble"],
+    "poor_permeability": ["permeability", "polar", "tpsa", "membrane"],
+    "steric_clash": ["steric", "clash", "bulky", "size", "overcrowded"],
+    "electrostatic_repulsion": ["charge", "electrostatic", "repulsion", "ionic"],
+    "loss_of_hbond": ["hydrogen bond", "h-bond", "hbond", "donor", "acceptor"],
+}
 
-class TieredRewardComputer:
-    """Computes tiered rewards for training episodes.
 
-    This class implements the complete reward computation pipeline:
-    - Tier 1: Tool usage rewards (accumulated during episode)
-    - Tier 2: Differentiation rewards (at episode end)
-    - Tier 3: Advanced mode rewards (if enabled)
+def _extract_reasoning_item_text(item: Any) -> str:
+    """Extract readable text from a ``type == 'reasoning'`` output item."""
+    texts: list[str] = []
+    summary = (
+        item.get("summary", [])
+        if isinstance(item, dict)
+        else getattr(item, "summary", [])
+    )
+    if summary and isinstance(summary, list):
+        for s in summary:
+            text = s.get("text", "") if isinstance(s, dict) else getattr(s, "text", "")
+            if text:
+                texts.append(str(text))
+    if texts:
+        return "\n".join(texts)
 
-    Example:
-        computer = TieredRewardComputer.from_config("training/configs/rewards.yaml")
-
-        result = await computer.compute(
-            tool_calls=trajectory,
-            ground_truth=ground_truth,
-            response=model_response,
-        )
-
-        print(f"Total reward: {result['total_reward']}")
-    """
-
-    def __init__(self, config: dict):
-        """Initialize with configuration.
-
-        Args:
-            config: Reward configuration dictionary.
-        """
-        self.config = {**DEFAULT_REWARD_CONFIG, **config}
-        self.tool_detector = ToolUsageDetector()
-
-    @classmethod
-    def from_config(cls, config_path: str) -> "TieredRewardComputer":
-        """Create from YAML configuration file.
-
-        Args:
-            config_path: Path to YAML config file.
-
-        Returns:
-            Configured TieredRewardComputer instance.
-        """
-        config = {}
-        path = Path(config_path)
-
-        if path.exists():
-            with open(path) as f:
-                config = yaml.safe_load(f) or {}
-        else:
-            logger.warning(f"Rewards config not found at {config_path}, using defaults")
-
-        return cls(config)
-
-    async def compute(
-        self,
-        tool_calls: list[dict],
-        ground_truth: dict,
-        response: Any,
-        hypothesis_detected: bool = False,
-        molecule_modified: bool = False,
-        redock_result: Optional[dict] = None,
-    ) -> dict:
-        """Compute all tiers of rewards.
-
-        Args:
-            tool_calls: List of tool call records from the episode.
-            ground_truth: Ground truth information for the task.
-            response: The model's response object.
-            hypothesis_detected: Whether a hypothesis was detected.
-            molecule_modified: Whether the molecule was modified.
-            redock_result: Results from redocking modified molecule.
-
-        Returns:
-            Dictionary with reward breakdown and details.
-        """
-        result = {
-            "tier1_reward": 0.0,
-            "tier1_details": {},
-            "tier2_reward": 0.0,
-            "tier2_details": {},
-            "tier3_reward": 0.0,
-            "tier3_details": {},
-            "total_reward": 0.0,
-        }
-
-        # Analyze tool usage
-        usage_stats = self.tool_detector.analyze_trajectory(tool_calls)
-
-        # =================================================================
-        # Tier 1: Tool Usage Rewards
-        # =================================================================
-        tier1_config = self.config.get("tier1", {})
-        tier1_reward = 0.0
-        tier1_details = {}
-
-        # Docking attempts
-        dock_reward = usage_stats.dock_successes * tier1_config.get(
-            "dock_attempt", 0.05
-        )
-        tier1_details["dock_reward"] = dock_reward
-        tier1_details["dock_successes"] = usage_stats.dock_successes
-        tier1_reward += dock_reward
-
-        # Python exec success
-        exec_reward = usage_stats.python_exec_successes * tier1_config.get(
-            "python_exec_success", 0.05
-        )
-        tier1_details["exec_reward"] = exec_reward
-        tier1_details["exec_successes"] = usage_stats.python_exec_successes
-        tier1_reward += exec_reward
-
-        # RDKit usage
-        if usage_stats.rdkit_usage:
-            rdkit_reward = tier1_config.get("rdkit_usage", 0.03)
-            tier1_details["rdkit_reward"] = rdkit_reward
-            tier1_details["rdkit_functions"] = list(usage_stats.rdkit_functions_used)
-            tier1_reward += rdkit_reward
-
-        # Metrics computed
-        num_metrics = len(usage_stats.metrics_computed)
-        metric_reward = num_metrics * tier1_config.get("metric_computed", 0.05)
-        tier1_details["metric_reward"] = metric_reward
-        tier1_details["metrics_computed"] = list(usage_stats.metrics_computed)
-        tier1_reward += metric_reward
-
-        # Cap tier 1 reward
-        max_tier1 = tier1_config.get("max_tier1_reward", 0.50)
-        tier1_reward = min(tier1_reward, max_tier1)
-
-        result["tier1_reward"] = tier1_reward
-        result["tier1_details"] = tier1_details
-
-        # =================================================================
-        # Tier 2: Differentiation Rewards
-        # =================================================================
-        tier2_config = self.config.get("tier2", {})
-        tier2_reward = 0.0
-        tier2_details = {}
-
-        # Extract response text for analysis
-        response_text = ""
-        if hasattr(response, "output"):
-            for item in response.output:
-                if isinstance(item, dict) and item.get("type") == "message":
-                    content = item.get("content", [])
-                    for c in content:
-                        if isinstance(c, dict) and c.get("type") == "output_text":
-                            response_text += c.get("text", "")
-        elif isinstance(response, dict):
-            response_text = str(response.get("output", ""))
-
-        # Detect differentiation
-        diff_result = detect_differentiation(tool_calls, response_text, ground_truth)
-        tier2_details.update(diff_result)
-
-        if diff_result["differentiated"]:
-            tier2_reward += tier2_config.get("correct_differentiation", 0.30)
-
-        if diff_result["sabotage_correct"]:
-            tier2_reward += tier2_config.get("correct_sabotage_type", 0.20)
-        elif diff_result["sabotage_detected"]:
-            # Partial credit for detecting some type
-            tier2_reward += tier2_config.get("partial_diagnosis", 0.10)
-
-        result["tier2_reward"] = tier2_reward
-        result["tier2_details"] = tier2_details
-
-        # =================================================================
-        # Tier 3: Advanced Mode Rewards
-        # =================================================================
-        tier3_config = self.config.get("tier3", {})
-        tier3_reward = 0.0
-        tier3_details = {
-            "hypothesis_detected": hypothesis_detected,
-            "molecule_modified": molecule_modified,
-        }
-
-        if hypothesis_detected:
-            # Small reward for forming hypothesis
-            tier3_details["hypothesis_reward"] = 0.1
-            tier3_reward += 0.1
-
-        if molecule_modified:
-            tier3_reward += tier3_config.get("molecule_modified", 0.50)
-            tier3_details["modification_reward"] = tier3_config.get(
-                "molecule_modified", 0.50
-            )
-
-        if redock_result:
-            tier3_details["redock_result"] = redock_result
-
-            if redock_result.get("success"):
-                tier3_reward += tier3_config.get("redock_success", 0.50)
-                tier3_details["redock_reward"] = tier3_config.get(
-                    "redock_success", 0.50
+    content = (
+        item.get("content", [])
+        if isinstance(item, dict)
+        else getattr(item, "content", None)
+    )
+    if isinstance(content, str):
+        return content
+    if content and isinstance(content, list):
+        for c in content:
+            if isinstance(c, str):
+                texts.append(c)
+            else:
+                text = (
+                    c.get("text", "")
+                    if isinstance(c, dict)
+                    else getattr(c, "text", "")
                 )
+                if text:
+                    texts.append(str(text))
+    return "\n".join(texts)
 
-                # Check affinity recovery
-                modified_affinity = redock_result.get("modified_affinity")
-                winner_affinity = ground_truth.get("winner_vina", 0)
-                target_fraction = tier3_config.get("target_recovery_fraction", 0.80)
 
-                if modified_affinity and winner_affinity:
-                    # Vina scores are negative, lower is better
-                    # Recovery means getting close to winner's (more negative) score
-                    if modified_affinity <= winner_affinity * target_fraction:
-                        tier3_reward += tier3_config.get("affinity_recovered", 1.00)
-                        tier3_details["affinity_recovered"] = True
-                        tier3_details["recovery_ratio"] = (
-                            modified_affinity / winner_affinity
-                        )
+def extract_final_response_text(
+    response: Any,
+    *,
+    fallback_to_reasoning: bool = True,
+) -> str:
+    """Extract the model's final assistant text across dict and Pydantic shapes.
 
-        result["tier3_reward"] = tier3_reward
-        result["tier3_details"] = tier3_details
+    Handles:
+      - Plain ``str`` responses
+      - JSON-deserialized ``dict`` responses (``{"output": [...]}``)
+      - Pydantic ``NeMoGymResponse`` / OpenAI Responses objects (``response.output``)
+      - ``content`` items that are ``dict`` (``{"type": "output_text", "text": ...}``),
+        Pydantic objects (``.text``), or plain ``str``
+      - Optional fallback to the last ``reasoning`` block when the rollout hit
+        ``max_turns`` / ``max_tokens`` without emitting a ``message`` item.
+    """
+    if response is None:
+        return ""
+    if isinstance(response, str):
+        return response
 
-        # =================================================================
-        # Total Reward
-        # =================================================================
-        result["total_reward"] = (
-            result["tier1_reward"] + result["tier2_reward"] + result["tier3_reward"]
+    output_items: list[Any] = []
+    if isinstance(response, dict):
+        raw_out = response.get("output")
+        if isinstance(raw_out, str):
+            return raw_out
+        if isinstance(raw_out, list):
+            output_items = raw_out
+        elif isinstance(response.get("text"), str):
+            return response["text"]
+        elif isinstance(response.get("content"), str):
+            return response["content"]
+    elif hasattr(response, "output"):
+        raw_out = response.output
+        if isinstance(raw_out, str):
+            return raw_out
+        if raw_out:
+            output_items = list(raw_out)
+
+    message_parts: list[str] = []
+    last_reasoning = ""
+
+    for item in output_items:
+        if isinstance(item, str):
+            message_parts.append(item)
+            continue
+
+        item_type = (
+            item.get("type", "")
+            if isinstance(item, dict)
+            else getattr(item, "type", "")
+        )
+        if item_type == "reasoning":
+            r_text = _extract_reasoning_item_text(item)
+            if r_text:
+                last_reasoning = r_text
+            continue
+        if item_type in ("function_call", "function_call_output"):
+            continue
+
+        content = (
+            item.get("content")
+            if isinstance(item, dict)
+            else getattr(item, "content", None)
+        )
+        if isinstance(content, str):
+            if content:
+                message_parts.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, str):
+                    if part:
+                        message_parts.append(part)
+                elif isinstance(part, dict):
+                    part_type = part.get("type")
+                    if part_type in (None, "", "output_text", "text"):
+                        txt = part.get("text", "")
+                        if txt:
+                            message_parts.append(str(txt))
+                elif hasattr(part, "text"):
+                    txt = getattr(part, "text", "")
+                    if txt:
+                        message_parts.append(str(txt))
+        else:
+            txt = (
+                item.get("text", "")
+                if isinstance(item, dict)
+                else getattr(item, "text", "")
+            )
+            if isinstance(txt, str) and txt:
+                message_parts.append(txt)
+
+    combined = "".join(message_parts).strip()
+    if combined:
+        return combined
+    if fallback_to_reasoning and last_reasoning:
+        return last_reasoning.strip()
+    return ""
+
+
+def normalize_ground_truth_for_judge(ground_truth: dict) -> dict[str, Any]:
+    """Normalize ``ground_truth`` keys so ``LLMJudge`` always sees complete scores.
+
+    Preserves all keys on ``ground_truth`` while filling canonical
+    ``winner_vina``, ``loser_vina``, ``delta_vina``, and ``modification_desc``
+    from legacy aliases if needed.
+    """
+    gt = dict(ground_truth or {})
+    winner_vina = gt.get(
+        "winner_vina",
+        gt.get(
+            "winner_vina_score",
+            (gt.get("winner_metrics") or {}).get("vina_score"),
+        ),
+    )
+    loser_vina = gt.get(
+        "loser_vina",
+        gt.get(
+            "loser_vina_score",
+            (gt.get("loser_metrics") or {}).get("vina_score"),
+        ),
+    )
+    if winner_vina is not None:
+        gt["winner_vina"] = winner_vina
+    if loser_vina is not None:
+        gt["loser_vina"] = loser_vina
+
+    if gt.get("delta_vina") in (None, ""):
+        try:
+            if winner_vina is not None and loser_vina is not None:
+                gt["delta_vina"] = round(float(loser_vina) - float(winner_vina), 3)
+        except (TypeError, ValueError):
+            pass
+
+    mod_desc = gt.get("modification_desc") or gt.get("modification") or ""
+    if mod_desc:
+        gt["modification_desc"] = mod_desc
+    return gt
+
+
+async def compute_episode_rewards(
+    tool_calls: list[dict],
+    ground_truth: dict,
+    response: Any = "",
+    *,
+    storage: Optional[Any] = None,
+    preload_refs: Optional[dict[str, str]] = None,
+    rewards_config: Optional[dict[str, Any]] = None,
+    edit_span_cm: Optional[Any] = None,
+    require_visible_response: bool = True,
+) -> dict[str, Any]:
+    """Compute pre-judge episode rewards across Tiers 1, 2, and 3.
+
+    Single active reward contract shared by ``AevomResourcesServer.verify()``
+    and unit tests.
+
+    Returns a dictionary containing:
+      - ``tier1_reward``, ``tier1_per_tool``, ``tier1_details``
+      - ``tier2_reward``, ``tier2_details``
+      - ``tier3_reward``, ``tier3_details``
+      - ``pre_judge_total`` (floored at 0.0; gated to 0.0 when ``tool_calls``
+        is empty or when ``require_visible_response=True`` and no visible
+        assistant response was emitted)
+      - ``reward_gated_no_tools`` (bool)
+      - ``reward_gated_no_response`` (bool)
+      - ``response_text`` (extracted visible final response text; never falls
+        back to truncated ``<think>`` reasoning)
+      - ``tool_names_used`` (set of tool names called)
+    """
+    cfg = {
+        "metric_noise_threshold": DEFAULT_REWARD_CONFIG["tier1"][
+            "metric_noise_threshold"
+        ],
+        "tool_error_penalty_per_error": DEFAULT_REWARD_CONFIG["tier1"][
+            "tool_error_penalty_per_error"
+        ],
+        "tool_error_penalty_cap": DEFAULT_REWARD_CONFIG["tier1"][
+            "tool_error_penalty_cap"
+        ],
+        "edit_max_winner_sim": DEFAULT_REWARD_CONFIG["tier3"]["edit_max_winner_sim"],
+        "edit_min_loser_sim": DEFAULT_REWARD_CONFIG["tier3"]["edit_min_loser_sim"],
+        "target_recovery_fraction": DEFAULT_REWARD_CONFIG["tier3"][
+            "target_recovery_fraction"
+        ],
+    }
+    if rewards_config:
+        cfg.update(rewards_config)
+
+    # Never fall back to internal <think> reasoning for reward grading: an
+    # episode that exhausted max_output_tokens inside thinking without emitting
+    # a visible reply must not earn Tier-2 or Tier-3 hypothesis credit.
+    response_text = (
+        response.strip()
+        if isinstance(response, str)
+        else extract_final_response_text(response, fallback_to_reasoning=False)
+    )
+
+    # ---- Tier 1: Per-tool, per-call schedule (v1206: success-only + error penalty) ----
+    tool_names_used = {
+        tc.get("tool_name") or tc.get("name") or ""
+        for tc in tool_calls
+        if (tc.get("tool_name") or tc.get("name"))
+    }
+    tier1_reward, tier1_per_tool = compute_tool_schedule_reward(tool_calls)
+    num_tool_errors = sum(1 for tc in tool_calls if not tc.get("success", True))
+    err_per = float(cfg["tool_error_penalty_per_error"])
+    err_cap = float(cfg["tool_error_penalty_cap"])
+    tool_error_penalty = (
+        max(err_cap, num_tool_errors * err_per) if num_tool_errors > 0 and err_per < 0 else 0.0
+    )
+    tier1_details: dict[str, Any] = {
+        "tools_used": list(tool_names_used),
+        "expected_tools": list(TOOL_REWARD_SCHEDULE.keys()),
+        "per_tool": tier1_per_tool,
+        "tier1_total": tier1_reward,
+        "num_tool_errors": num_tool_errors,
+        "tool_error_penalty": tool_error_penalty,
+        "num_calls_by_tool": {
+            t: int(b["num_calls"]) for t, b in tier1_per_tool.items()
+        },
+        "num_successful_by_tool": {
+            t: int(b["num_successful"]) for t, b in tier1_per_tool.items()
+        },
+    }
+
+    paired_metrics = extract_paired_metrics(
+        tool_calls,
+        noise_threshold=float(cfg["metric_noise_threshold"]),
+    )
+    differentiating_metrics = [m for m in paired_metrics if m.get("differentiates")]
+    tier1_details["paired_metrics"] = paired_metrics
+    tier1_details["differentiating_metrics"] = [
+        m["metric"] for m in differentiating_metrics
+    ]
+
+    # ---- Tier 2: Differentiation reward (strict regex patterns, no bare substrings) ----
+    tier2_reward = 0.0
+    raw_sabotage_type = (ground_truth.get("sabotage_type") or "").strip().lower()
+    sabotage_type = _SABOTAGE_TYPE_ALIASES.get(raw_sabotage_type, raw_sabotage_type)
+    response_lower = response_text.lower()
+    tier2_details: dict[str, Any] = {"sabotage_type": sabotage_type}
+
+    if sabotage_type and response_text:
+        exact_match, _any_detected = check_sabotage_match(response_text, sabotage_type)
+        if exact_match:
+            tier2_reward = REWARD_CATALOG["correct_sabotage_id"].value
+        elif (
+            sabotage_type.replace("_", " ") in response_lower
+            or (
+                raw_sabotage_type
+                and raw_sabotage_type.replace("_", " ") in response_lower
+            )
+        ):
+            tier2_reward = REWARD_CATALOG["partial_sabotage_id"].value
+    tier2_details["identified"] = tier2_reward > 0
+
+    # ---- Tier 3: Advanced mode (hypothesis -> edit -> redock) ----
+    tier3_reward = 0.0
+    tier3_details: dict[str, Any] = {
+        "hypothesis_with_metric": None,
+        "edit_ref": None,
+        "tanimoto_winner": None,
+        "tanimoto_loser": None,
+        "is_trivial": False,
+        "is_non_trivial": False,
+        "redock_attempted": False,
+        "redock_affinity": None,
+        "redock_success": False,
+        "affinity_recovered": False,
+        "trivial_edit_penalty_applied": False,
+    }
+
+    if differentiating_metrics:
+        cited_metric = hypothesis_cites_metric(response_text, paired_metrics)
+        tier3_details["hypothesis_with_metric"] = cited_metric
+        if cited_metric:
+            tier3_reward += REWARD_CATALOG["hypothesis_with_metric"].value
+
+    edit_info: dict[str, Any] = {}
+    if storage is not None:
+        try:
+            storage_artifacts = await storage.list_artifacts(limit=200)
+        except Exception as e:
+            logger.warning(f"Could not list session artifacts: {e}")
+            storage_artifacts = []
+
+        cm = edit_span_cm if edit_span_cm is not None else nullcontext()
+        try:
+            with cm:
+                edit_info = await detect_molecule_edits_async(
+                    tool_calls=tool_calls,
+                    storage_artifacts=storage_artifacts,
+                    ground_truth=ground_truth,
+                    preload_refs=preload_refs,
+                    storage=storage,
+                    edit_max_winner_sim=float(cfg["edit_max_winner_sim"]),
+                    edit_min_loser_sim=float(cfg["edit_min_loser_sim"]),
+                )
+        except Exception as e:
+            logger.warning(f"detect_molecule_edits_async failed (non-fatal): {e}")
+            edit_info = {}
+
+    for k in (
+        "edit_ref",
+        "tanimoto_winner",
+        "tanimoto_loser",
+        "is_trivial",
+        "is_non_trivial",
+        "redock_attempted",
+        "redock_affinity",
+        "redock_success",
+    ):
+        if k in edit_info:
+            tier3_details[k] = edit_info[k]
+
+    if edit_info.get("is_non_trivial"):
+        tier3_reward += REWARD_CATALOG["non_trivial_edit"].value
+    elif edit_info.get("is_trivial"):
+        tier3_reward += REWARD_CATALOG["trivial_edit_penalty"].value
+        tier3_details["trivial_edit_penalty_applied"] = True
+
+    if not edit_info.get("is_trivial"):
+        if edit_info.get("redock_success"):
+            tier3_reward += REWARD_CATALOG["edit_redock_success"].value
+
+        redock_affinity = edit_info.get("redock_affinity")
+        winner_vina_raw = ground_truth.get(
+            "winner_vina",
+            ground_truth.get(
+                "winner_vina_score",
+                (ground_truth.get("winner_metrics") or {}).get("vina_score"),
+            ),
+        )
+        try:
+            winner_vina = (
+                float(winner_vina_raw) if winner_vina_raw is not None else None
+            )
+        except (TypeError, ValueError):
+            winner_vina = None
+
+        if (
+            redock_affinity is not None
+            and winner_vina is not None
+            and winner_vina < 0
+        ):
+            target = winner_vina * float(cfg["target_recovery_fraction"])
+            tier3_details["affinity_target"] = target
+            if redock_affinity <= target:
+                tier3_reward += REWARD_CATALOG["affinity_recovered"].value
+                tier3_details["affinity_recovered"] = True
+
+    reward_gated_no_tools = len(tool_calls) == 0
+    reward_gated_no_response = bool(require_visible_response and not response_text)
+    if reward_gated_no_tools or reward_gated_no_response:
+        tier1_reward = 0.0
+        tier2_reward = 0.0
+        tier3_reward = 0.0
+        tool_error_penalty = 0.0
+        pre_judge_total = 0.0
+    else:
+        pre_judge_total = max(
+            0.0, tier1_reward + tier2_reward + tier3_reward + tool_error_penalty
         )
 
-        return result
+    return {
+        "tier1_reward": tier1_reward,
+        "tier1_per_tool": tier1_per_tool,
+        "tier1_details": tier1_details,
+        "tier2_reward": tier2_reward,
+        "tier2_details": tier2_details,
+        "tier3_reward": tier3_reward,
+        "tier3_details": tier3_details,
+        "tool_error_penalty": tool_error_penalty,
+        "pre_judge_total": pre_judge_total,
+        "reward_gated_no_tools": reward_gated_no_tools,
+        "reward_gated_no_response": reward_gated_no_response,
+        "response_text": response_text,
+        "tool_names_used": tool_names_used,
+    }
 
 
 # =============================================================================
@@ -1653,32 +1856,3 @@ def build_reward_annotations(
         )
 
     return annotations
-
-
-def compute_reward(
-    tool_calls: list[dict],
-    ground_truth: dict,
-    response: Any,
-    config: Optional[dict] = None,
-) -> dict:
-    """Convenience function to compute rewards.
-
-    Args:
-        tool_calls: List of tool call records.
-        ground_truth: Ground truth information.
-        response: Model response.
-        config: Optional reward configuration.
-
-    Returns:
-        Reward computation result.
-    """
-    import asyncio
-
-    computer = TieredRewardComputer(config or {})
-    return asyncio.run(
-        computer.compute(
-            tool_calls=tool_calls,
-            ground_truth=ground_truth,
-            response=response,
-        )
-    )

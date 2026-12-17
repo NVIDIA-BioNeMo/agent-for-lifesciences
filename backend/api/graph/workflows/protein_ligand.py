@@ -26,7 +26,7 @@ Trigger: "How does X interact with Y?", "binding interactions", "analyze binding
 import logging
 from typing import Annotated, Any, Literal, Optional
 
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -63,7 +63,6 @@ This is the most comprehensive workflow. Complete ALL three phases.
 
 ## PHASE 1: Identify the Ligand
 - search_pubchem(name="molecule_name") to get CID and SMILES
-- lookup_ccd_code(molecule_name="molecule_name") to get CCD code for OpenFold3
 
 ## PHASE 2: Obtain 3D Structure (choose the best option)
 
@@ -75,12 +74,13 @@ Option A - Experimental Structure (PREFERRED when available):
 2. fetch_and_clean_pdb(pdb_id, keep_ligands=true) -> get structure WITH ligand
 3. visualize_pdb(pdb_ref)
 
-Option B - AI Prediction with OpenFold3:
+Option B - AI Co-Folding with Boltz-2 (default when no experimental holo structure exists, or when affinity estimate is wanted):
 1. fetch_protein_sequence(gene_name=...) -> get sequence_ref
-2. msa_search(sequence_ref=...) -> get msa_ref (improves prediction quality)
-3. lookup_ccd_code(molecule_name="ligand")
-4. openfold3(molecules=[{type: "protein", sequence_ref}, {type: "ligand", ccd_codes}], msa_ref=...)
-5. visualize_pdb(pdb_ref)
+2. boltz2(polymers=[{molecule_type: "protein", sequence_ref}], ligands=[{smiles: "...", predict_affinity: true}], diffusion_samples=5)
+   - Takes SMILES directly, so no CCD code is required. One ligand per call may set predict_affinity.
+3. visualize_pdb(mmcif_ref) — the viewer and plip_interactions read mmCIF directly
+   - The returned pIC50 is a model estimate for ranking, not a measured affinity.
+   - To dock the predicted complex afterwards, run convert_structure(structure_ref=..., target_format="pdb") first.
 
 Option C - Physics-based Docking (for novel ligands, receptor structure available):
 1. search_rcsb (no method filter) -> fetch_and_clean_pdb(keep_ligands=false)
@@ -88,15 +88,10 @@ Option C - Physics-based Docking (for novel ligands, receptor structure availabl
 3. vina_dock(receptor_ref, ligand_ref, center_x, center_y, center_z)
 4. visualize_pdb(docked_complex_ref)
 
-Option D - AI Prediction with Boltz-2 (novel ligand and no receptor structure, or
-affinity wanted alongside the complex):
-1. fetch_protein_sequence(gene_name=...) -> get sequence_ref
-2. msa_search(sequence_ref=...) -> get msa_ref
-3. boltz2(polymers=[{molecule_type: "protein", sequence_ref}], ligands=[{smiles: "...", predict_affinity: true}], msa_ref=...)
-   - Takes SMILES, so it does not need a CCD code. One ligand per call may set predict_affinity.
-4. visualize_pdb(mmcif_ref) — the viewer reads mmCIF directly
-   - The returned pIC50 is a model estimate for ranking, not a measured affinity.
-   - To dock the predicted complex afterwards, run convert_structure(structure_ref=..., target_format="pdb") first.
+Option D - OpenFold3 (only when explicitly requested):
+1. fetch_protein_sequence(gene_name=...) -> lookup_ccd_code(molecule_name="ligand")
+2. openfold3(molecules=[{type: "protein", sequence_ref}, {type: "ligand", ccd_codes}])
+3. visualize_pdb(pdb_ref)
 
 ## PHASE 3: Analyze Interactions
 
@@ -206,7 +201,7 @@ def build_protein_ligand_graph(
     tools: list[Any],
 ) -> Any:
     """Build the protein-ligand interaction analysis subgraph."""
-    from api.graph.state_modifier import inject_state_into_prompt
+    from api.graph.workflows import build_workflow_assembler
 
     relevant_names = {
         "search_rcsb",
@@ -232,37 +227,10 @@ def build_protein_ligand_graph(
         workflow_tools = tools
 
     llm_with_tools = llm.bind_tools(workflow_tools)
+    assemble = build_workflow_assembler(llm, llm_with_tools, PROTEIN_LIGAND_SYSTEM)
 
     async def agent_node(state: ProteinLigandState) -> dict:
-        viewer = state.get("viewer_state") or {}
-        storage = state.get("storage_state") or {}
-        selections = state.get("selections") or []
-        findings = state.get("findings") or []
-
-        augmented = inject_state_into_prompt(
-            PROTEIN_LIGAND_SYSTEM,
-            viewer,
-            storage,
-            selections,
-            findings=findings,
-            tool_budgets=state.get("tool_budgets") or [],
-            candidates=state.get("candidates") or [],
-            exclusions=state.get("exclusions") or [],
-        )
-
-        messages = list(state["messages"])
-        result_messages = []
-        system_replaced = False
-        for msg in messages:
-            if isinstance(msg, SystemMessage) and not system_replaced:
-                result_messages.append(SystemMessage(content=augmented))
-                system_replaced = True
-            else:
-                result_messages.append(msg)
-        if not system_replaced:
-            result_messages.insert(0, SystemMessage(content=augmented))
-
-        response = await llm_with_tools.ainvoke(result_messages)
+        response = await llm_with_tools.ainvoke(assemble(state))
         return {"messages": [response]}
 
     def should_continue(state: ProteinLigandState) -> Literal["tools", "__end__"]:

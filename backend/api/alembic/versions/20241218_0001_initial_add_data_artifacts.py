@@ -27,7 +27,8 @@ from typing import Sequence, Union
 
 from alembic import op
 import sqlalchemy as sa
-from sqlalchemy.dialects import postgresql
+
+from api.alembic.helpers import index_exists, jsonb_type, table_exists
 
 # revision identifiers, used by Alembic.
 revision: str = '0001'
@@ -38,22 +39,24 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     """Create data_artifacts table."""
-    op.create_table(
-        'data_artifacts',
-        sa.Column('id', sa.String(length=64), nullable=False),
-        sa.Column('data_type', sa.String(length=32), nullable=False),
-        sa.Column('content', sa.LargeBinary(), nullable=False),
-        sa.Column('metadata_json', postgresql.JSONB(astext_type=sa.Text()), nullable=False),
-        sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.text('now()'), nullable=False),
-        sa.Column('expires_at', sa.DateTime(timezone=True), nullable=True),
-        sa.PrimaryKeyConstraint('id')
-    )
-    op.create_index(
-        op.f('ix_data_artifacts_data_type'),
-        'data_artifacts',
-        ['data_type'],
-        unique=False
-    )
+    if not table_exists('data_artifacts'):
+        op.create_table(
+            'data_artifacts',
+            sa.Column('id', sa.String(length=64), nullable=False),
+            sa.Column('data_type', sa.String(length=32), nullable=False),
+            sa.Column('content', sa.LargeBinary(), nullable=False),
+            sa.Column('metadata_json', jsonb_type(), nullable=False),
+            sa.Column('created_at', sa.DateTime(timezone=True), server_default=sa.func.now(), nullable=False),
+            sa.Column('expires_at', sa.DateTime(timezone=True), nullable=True),
+            sa.PrimaryKeyConstraint('id'),
+        )
+    if not index_exists('data_artifacts', 'ix_data_artifacts_data_type'):
+        op.create_index(
+            op.f('ix_data_artifacts_data_type'),
+            'data_artifacts',
+            ['data_type'],
+            unique=False,
+        )
 
 
 def downgrade() -> None:

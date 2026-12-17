@@ -46,9 +46,11 @@ from typing import Any, Optional
 # earns its place in the prompt by predicting the next failure.
 MIN_OFFENDERS = 1
 
-# Alert families whose hits name a substructure. Kept explicit so a new gate that
-# happens to end in _alerts does not silently start producing exclusions.
-ALERT_GATES = frozenset({"pains_alerts", "brenk_alerts", "nih_alerts"})
+# Alert / substructure gates whose hits name a specific disallowed substructure.
+# Kept explicit so a new gate that merely ends in _alerts does not silently
+# start producing substructure exclusions.
+ALERT_GATES = frozenset({"pains_alerts", "brenk_alerts", "nih_alerts", "forbidden_smarts"})
+REQUIRED_GATES = frozenset({"required_smarts"})
 
 
 @dataclass
@@ -56,8 +58,9 @@ class Exclusion:
     """One reason later candidates are likely to fail, with its evidence.
 
     Attributes:
-        kind: ``"alert"`` for a named substructure, ``"property"`` for a bound.
-        feature: The alert description, or the gate name for a property.
+        kind: ``"alert"`` for a disallowed substructure, ``"required"`` for a
+            missing mandatory substructure, or ``"property"`` for a bound.
+        feature: The alert/SMARTS name, or the gate name for a property.
         bound: The threshold that was violated, for property rules.
         offenders: Canonical SMILES of the candidates this disqualified.
         worst: The furthest-out value observed, for property rules.
@@ -80,6 +83,11 @@ class Exclusion:
             return (
                 f"Avoid the {self.feature} substructure "
                 f"({self.count} {molecules} disqualified)"
+            )
+        if self.kind == "required":
+            return (
+                f"Include the {self.feature} substructure "
+                f"({self.count} {molecules} disqualified for missing it)"
             )
         bound = f" {self.bound}" if self.bound is not None else ""
         worst = f", worst {_number(self.worst)}" if self.worst is not None else ""
@@ -118,6 +126,7 @@ def derive(candidates: list[dict[str, Any]]) -> list[Exclusion]:
         feature costing the most enumerations is the one read first.
     """
     alerts: dict[str, Exclusion] = {}
+    required: dict[str, Exclusion] = {}
     properties: dict[str, Exclusion] = {}
 
     for row in candidates:
@@ -138,6 +147,13 @@ def derive(candidates: list[dict[str, Any]]) -> list[Exclusion]:
                         rule.offenders.append(smiles)
                 continue
 
+            if name in REQUIRED_GATES:
+                for item in gate.get("missing") or []:
+                    rule = required.setdefault(item, Exclusion("required", str(item)))
+                    if smiles not in rule.offenders:
+                        rule.offenders.append(smiles)
+                continue
+
             rule = properties.setdefault(
                 str(name), Exclusion("property", str(name), bound=gate.get("bound"))
             )
@@ -147,16 +163,17 @@ def derive(candidates: list[dict[str, Any]]) -> list[Exclusion]:
 
     rules = [
         rule
-        for rule in (*alerts.values(), *properties.values())
+        for rule in (*alerts.values(), *required.values(), *properties.values())
         if rule.count >= MIN_OFFENDERS
     ]
-    # Alerts before properties at equal count: an alert is actionable (remove the
-    # group) where a property bound only says the molecule was too something.
+    # Substructure rules (alert/required) before properties at equal count:
+    # substructure rules name exact chemistry to avoid or retain.
+    _kind_rank = {"alert": 0, "required": 1, "property": 2}
     return sorted(
         rules,
         key=lambda rule: (
             -rule.count,
-            0 if rule.kind == "alert" else 1,
+            _kind_rank.get(rule.kind, 2),
             rule.feature,
         ),
     )

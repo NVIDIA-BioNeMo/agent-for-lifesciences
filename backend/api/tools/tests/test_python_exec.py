@@ -183,6 +183,34 @@ class TestSchemaDocumentsTheEnvironment:
         assert "model=1" in description
         assert "extra_fields" in description
 
+    def test_trajectory_and_figure_helpers_are_advertised(self, tool):
+        # The plot only reaches the chat if the model pastes show_figure's line.
+        description = tool.get_schema()["function"]["description"]
+        assert "aevom.load_trajectory" in description and "aevom.iter_trajectory" in description
+        assert "aevom.show_figure" in description and "put it in your reply" in description
+        assert "mdtraj" in description
+
+    def test_introspection_is_advertised(self, tool):
+        description = tool.get_schema()["function"]["description"]
+        assert "help(obj)" in description and "inspect.signature" in description
+
+    def test_the_worked_examples_live_in_a_skill_not_in_every_prompt(self, tool, monkeypatch):
+        monkeypatch.delenv("AEVOM_TOOL_ALLOWLIST", raising=False)
+        monkeypatch.delenv("AEVOM_TOOL_DENYLIST", raising=False)
+        description = tool.get_schema()["function"]["description"]
+        assert 'load_skill(skill_id="python-sandbox")' in description
+        assert "aevom.enumerate_analogs" in description
+        assert "from rdkit.Chem import rdFMCS" not in description
+        assert len(description) < 10_000
+
+    def test_a_profile_without_load_skill_gets_the_examples_inline(self, tool, monkeypatch):
+        """It cannot reach the skill, so it must see what the skill would say."""
+        monkeypatch.setenv("AEVOM_TOOL_ALLOWLIST", "python_execute,admet_predict")
+        description = tool.get_schema()["function"]["description"]
+        assert "load_skill(" not in description.split("**Cheminformatics")[0][-200:]
+        assert "from rdkit.Chem import rdFMCS" in description
+        assert "aevom.constrained_pose" in description
+
 
 def _scoped_storage(session_id, refs):
     """A real SessionScopedStorage over a mocked DataStorageService.
@@ -389,6 +417,15 @@ class TestSayingSoWhereItHappens:
         assert "mol_from_smiles" in result.data
         assert "describe_molecule" in result.data
         assert "instead" not in result.data.split("2.7x")[0].split("[")[-1]
+        # Guard against the accidental duplicate contradictory note from d76fc09.
+        assert result.data.count("molecules here are written out") == 1
+        assert "45% of hand-written structures were unusable" not in result.data
+
+    def test_schema_documents_store_csv_and_generic_store(self, tool):
+        desc = tool.get_schema()["function"]["description"]
+        assert "store_csv" in desc
+        assert "store(data_type, content)" in desc
+        assert "there is no `csv` or `pandas`" not in desc
 
     @pytest.mark.asyncio
     async def test_naming_a_starting_point_is_left_alone(self, tool):
@@ -501,7 +538,7 @@ class TestOpenShellRouting:
         }
         self._wire(tool, monkeypatch, response=response)
         result = await tool.execute({"code": "import urllib.request"})
-        assert "PubChem and RCSB search" in result.data
+        assert "zero external internet egress" in result.data
 
     @pytest.mark.asyncio
     async def test_a_sandbox_timeout_names_the_exception_and_limit(self, tool, monkeypatch):

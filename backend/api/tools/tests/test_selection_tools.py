@@ -433,6 +433,35 @@ class TestShowEvent:
         atoms = [{"residue": {"chainId": "C", "seqNumber": None}}]
         assert show_event("selection_1", atoms, name=None)["residues"] == []
 
+    def test_water_and_non_polymer_residues_use_author_addressing(self):
+        atoms = [
+            {
+                "residue": {
+                    "chainId": "C",
+                    "seqNumber": 0,
+                    "authChainId": "S",
+                    "authSeqNumber": 161,
+                    "insCode": "",
+                    "entityType": "water",
+                }
+            },
+            {
+                "residue": {
+                    "chainId": "C",
+                    "seqNumber": 0,
+                    "authChainId": "S",
+                    "authSeqNumber": 205,
+                    "insCode": "",
+                    "entityType": "water",
+                }
+            },
+        ]
+        event = show_event("selection_w", atoms, name="waters")
+        assert event["residues"] == [
+            {"chain": "S", "seq": 161, "numbering": "auth", "entityType": "water"},
+            {"chain": "S", "seq": 205, "numbering": "auth", "entityType": "water"},
+        ]
+
     def test_a_huge_selection_is_truncated_and_says_so(self):
         atoms = [{"residue": {"chainId": "A", "seqNumber": i}} for i in range(1, 2501)]
         event = show_event("selection_1", atoms, name=None)

@@ -24,10 +24,14 @@ plain-dict events, the same shape the SDK's events dump to.
 
 import json
 
-import openai
 import pytest
-from api.graph.llm import _retryable_code
-from api.llm.client import create_client
+from api.graph.llm import (
+    ChatAevomLLM,
+    ProviderErrorExhaustedError,
+    RateLimitExhaustedError,
+    _retryable_code,
+)
+from api.llm.client import StreamError, create_client
 from api.llm.config import PROVIDER_OPENAI, ModelConfig
 from api.llm.openai_responses_client import (
     OUTPUT_ITEMS_KEY,
@@ -349,9 +353,57 @@ class TestStreaming:
             yield {"type": "response.created"}
             yield event
 
-        with pytest.raises(openai.APIError) as exc_info:
+        with pytest.raises(StreamError) as exc_info:
             list(OpenAIResponsesStreamingResponse(events()))
+        assert exc_info.value.status_code == retry_code
         assert _retryable_code(exc_info.value) == retry_code
+
+    def test_retry_loop_retries_transient_stream_error(self, monkeypatch):
+        monkeypatch.setattr("api.graph.llm.time.sleep", lambda _: None)
+        llm = ChatAevomLLM(client=OpenAIResponsesClient(gpt_config(), sdk_client=FakeSDK([])))
+        attempts = 0
+
+        def call():
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise StreamError("slow down", status_code=429, error_type="rate_limit_exceeded")
+            return "ok"
+
+        assert llm._with_rate_limit_retry(call) == "ok"
+        assert attempts == 2
+
+    def test_retry_loop_does_not_retry_terminal_stream_error(self, monkeypatch):
+        monkeypatch.setattr("api.graph.llm.time.sleep", lambda _: None)
+        llm = ChatAevomLLM(client=OpenAIResponsesClient(gpt_config(), sdk_client=FakeSDK([])))
+        attempts = 0
+
+        def call():
+            nonlocal attempts
+            attempts += 1
+            raise StreamError("bad prompt", status_code=None, error_type="invalid_prompt")
+
+        with pytest.raises(StreamError, match="bad prompt"):
+            llm._with_rate_limit_retry(call)
+        assert attempts == 1
+
+    @pytest.mark.parametrize(
+        "status_code, exhausted_cls",
+        [
+            (429, RateLimitExhaustedError),
+            (503, ProviderErrorExhaustedError),
+            (529, ProviderErrorExhaustedError),
+        ],
+    )
+    def test_retry_loop_exhaustion_maps_stream_error(self, monkeypatch, status_code, exhausted_cls):
+        monkeypatch.setattr("api.graph.llm.time.sleep", lambda _: None)
+        llm = ChatAevomLLM(client=OpenAIResponsesClient(gpt_config(), sdk_client=FakeSDK([])))
+
+        def call():
+            raise StreamError("busy", status_code=status_code)
+
+        with pytest.raises(exhausted_cls):
+            llm._with_rate_limit_retry(call)
 
 
 class FakeResponses:

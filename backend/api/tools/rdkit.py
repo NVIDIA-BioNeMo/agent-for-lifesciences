@@ -70,19 +70,12 @@ class RDKitMoleculeInfoTool(ContainerTool):
             "function": {
                 "name": "molecule_info",
                 "description": (
-                    "Get detailed molecular properties and information from a stored SMILES reference.\n\n"
+                    "Get detailed molecular properties and information from a stored SMILES or SDF reference.\n\n"
                     "Returns properties like molecular weight, formula, LogP, TPSA, "
                     "number of hydrogen bond donors/acceptors, rotatable bonds, etc.\n\n"
                     "WORKFLOW:\n"
-                    "1. First, use python_execute to look up a molecule (e.g., from PubChem) and "
-                    "store its SMILES using aevom.store_smiles()\n"
-                    "2. Then call this tool with the returned smiles_ref\n\n"
-                    "EXAMPLE PYTHON CODE (for python_execute):\n"
-                    "  import pubchempy as pcp\n"
-                    "  compound = pcp.get_compounds('caffeine', 'name')[0]\n"
-                    "  smiles_ref = aevom.store_smiles(compound.canonical_smiles, description='Caffeine')\n"
-                    "  print(f'Stored SMILES as: {smiles_ref}')\n\n"
-                    "Then call: molecule_info(smiles_ref=smiles_ref)"
+                    "- Pass either an existing `sdf_*` / `mol_*` reference directly, OR store a SMILES "
+                    "via `aevom.store_smiles(...)` in `python_execute` and pass the returned `smiles_*` reference."
                 ),
                 "parameters": {
                     "type": "object",
@@ -90,8 +83,8 @@ class RDKitMoleculeInfoTool(ContainerTool):
                         "smiles_ref": {
                             "type": "string",
                             "description": (
-                                "Reference to a stored SMILES string (e.g., 'smiles_abc123'). "
-                                "Obtain this by calling aevom.store_smiles() in python_execute."
+                                "Reference to a stored SMILES or SDF molecule "
+                                "(e.g., 'smiles_abc123' or 'sdf_abc123')."
                             ),
                             "x-aevom-reference": {"data_type": "smiles"},
                         },
@@ -125,37 +118,52 @@ class RDKitMoleculeInfoTool(ContainerTool):
             )
 
         try:
-            # 1. Retrieve the SMILES from storage
-            logger.info(f"Retrieving SMILES from {smiles_ref}")
+            # 1. Retrieve the molecule (SMILES or SDF/MOL) from storage
+            logger.info(f"Retrieving molecule from {smiles_ref}")
             try:
-                smiles_content, metadata = await self._storage.retrieve_with_metadata(
+                raw_content, metadata = await self._storage.retrieve_with_metadata(
                     smiles_ref
                 )
-                smiles = smiles_content.decode("utf-8").strip()
+                # Preserve leading newlines on SDF/MOL payloads (line 1 is the
+                # optional blank title line in V2000/V3000 headers; .strip()
+                # shifts the header by 1 line and breaks Chem.MolFromMolBlock).
+                raw_text = raw_content.decode("utf-8", errors="replace")
             except InvalidReferenceError:
                 return ToolResult.error(
-                    f"Invalid SMILES reference: '{smiles_ref}'. "
-                    "Use python_execute with aevom.store_smiles() to store a SMILES first, "
-                    "which returns a reference like 'smiles_abc12345'."
+                    f"Invalid molecule reference: '{smiles_ref}'. "
+                    "Pass a stored 'smiles_*' or 'sdf_*' reference (e.g., from [STORAGE STATE] "
+                    "or aevom.store_smiles() in python_execute)."
                 )
             except ArtifactNotFoundError:
                 return ToolResult.error(
-                    f"SMILES not found for reference '{smiles_ref}'. "
-                    "Use python_execute with aevom.store_smiles() to store a SMILES first."
+                    f"Molecule not found for reference '{smiles_ref}'. "
+                    "Pass an existing 'sdf_*' or 'smiles_*' reference from [STORAGE STATE]."
                 )
 
-            if not smiles:
+            if not raw_text.strip():
                 return ToolResult.error(
-                    f"Retrieved SMILES from '{smiles_ref}' is empty"
+                    f"Retrieved molecule content from '{smiles_ref}' is empty"
                 )
 
-            logger.info(f"Retrieved SMILES: {smiles[:50]}...")
+            dtype = str((metadata or {}).get("data_type") or "").lower()
+            is_sdf = (
+                dtype in ("sdf", "mol")
+                or smiles_ref.startswith(("sdf_", "mol_"))
+                or (("V2000" in raw_text or "V3000" in raw_text) and "M  END" in raw_text)
+            )
+            payload = {"sdf": raw_text} if is_sdf else {"smiles": raw_text.strip()}
+            logger.info(
+                "Retrieved %s from %s (%d chars)",
+                "SDF/MOL" if is_sdf else "SMILES",
+                smiles_ref,
+                len(raw_text),
+            )
 
             # 2. Call RDKit service to get molecule info
             response = await self._call_service(
                 endpoint="/molecule-info",
                 method="POST",
-                json_data={"smiles": smiles},
+                json_data=payload,
                 timeout=30.0,
             )
 
@@ -169,7 +177,10 @@ class RDKitMoleculeInfoTool(ContainerTool):
                     if description
                     else "Molecular Information"
                 )
-                header += f" ({info.get('canonical_smiles', smiles)}):"
+                display_smiles = info.get("canonical_smiles") or (
+                    "" if is_sdf else raw_text
+                )
+                header += f" ({display_smiles}):"
 
                 # Format as readable text for LLM
                 text_parts = [

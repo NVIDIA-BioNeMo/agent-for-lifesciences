@@ -410,30 +410,53 @@ export function runQuery(
 }
 
 
-/** A residue named by its label ids, which is how the backend addresses residues. */
+/**
+ * A residue addressed by label ids (polymers) or author ids (waters / non-polymers).
+ *
+ * Non-polymer and water entries in mmCIF share ``label_seq_id = 0``, so they
+ * set ``numbering: 'auth'`` (with optional ``insCode``) to address by
+ * ``auth_asym_id`` / ``auth_seq_id``.
+ */
 export interface LabelResidue {
   chain: string;
   seq: number;
+  numbering?: 'label' | 'auth';
+  insCode?: string;
+  entityType?: string;
 }
 
 /**
- * Build a MolScript expression for a list of residues given by label ids.
+ * Build a MolScript expression for a list of residues given by label or author ids.
  *
- * Label ids (label_asym_id / label_seq_id) are what the backend's selection
- * artifacts carry for every residue, so this needs no MolQL text on the wire
- * and no parsing. It matches whole residues, one group per residue.
+ * Polymer residues use ``label_asym_id`` / ``label_seq_id``. Entries with
+ * ``numbering === 'auth'`` use ``auth_asym_id`` / ``auth_seq_id`` (and
+ * ``pdbx_PDB_ins_code`` when ``insCode`` is non-empty) so mmCIF waters and
+ * ligands do not collapse onto ``label_seq_id = 0``.
  */
 export function residuesByLabelQuery(residues: LabelResidue[]): Expression {
-  const byChain = new Map<string, number[]>();
-  for (const { chain, seq } of residues) {
-    const seqs = byChain.get(chain);
-    if (seqs) seqs.push(seq);
-    else byChain.set(chain, [seq]);
+  const labelByChain = new Map<string, number[]>();
+  const authByChainIns = new Map<string, { chain: string; insCode: string; seqs: number[] }>();
+
+  for (const { chain, seq, numbering, insCode } of residues) {
+    if (numbering === 'auth') {
+      const ins = insCode ?? '';
+      const key = `${chain}\u0000${ins}`;
+      let group = authByChainIns.get(key);
+      if (!group) {
+        group = { chain, insCode: ins, seqs: [] };
+        authByChainIns.set(key, group);
+      }
+      group.seqs.push(seq);
+    } else {
+      const seqs = labelByChain.get(chain);
+      if (seqs) seqs.push(seq);
+      else labelByChain.set(chain, [seq]);
+    }
   }
 
-  const perChain: Expression[] = [];
-  byChain.forEach((seqs, chain) => {
-    perChain.push(
+  const perGroup: Expression[] = [];
+  labelByChain.forEach((seqs, chain) => {
+    perGroup.push(
       MS.core.logic.and([
         MS.core.rel.eq([
           MS.struct.atomProperty.macromolecular.label_asym_id(),
@@ -447,48 +470,80 @@ export function residuesByLabelQuery(residues: LabelResidue[]): Expression {
     );
   });
 
+  authByChainIns.forEach(({ chain, insCode, seqs }) => {
+    const clauses: Expression[] = [
+      MS.core.rel.eq([
+        MS.struct.atomProperty.macromolecular.auth_asym_id(),
+        chain,
+      ]),
+      MS.core.set.has([
+        MS.core.type.set(seqs),
+        MS.struct.atomProperty.macromolecular.auth_seq_id(),
+      ]),
+    ];
+    if (insCode) {
+      clauses.push(
+        MS.core.rel.eq([
+          MS.struct.atomProperty.macromolecular.pdbx_PDB_ins_code(),
+          insCode,
+        ])
+      );
+    }
+    perGroup.push(MS.core.logic.and(clauses));
+  });
+
   return MS.struct.generator.atomGroups({
     // An empty list must match nothing, not everything.
-    'residue-test': perChain.length === 0
+    'residue-test': perGroup.length === 0
       ? false
-      : perChain.length === 1
-        ? perChain[0]
-        : MS.core.logic.or(perChain),
+      : perGroup.length === 1
+        ? perGroup[0]
+        : MS.core.logic.or(perGroup),
     'group-by': MS.struct.atomProperty.macromolecular.residueKey(),
   });
 }
 
 
-/** One atom named by its label ids and label atom name. */
+/** One atom named by its label (or author) ids and atom name. */
 export interface LabelAtom {
   chain: string;
   seq: number;
   name: string;
+  numbering?: 'label' | 'auth';
+  insCode?: string;
+  entityType?: string;
 }
 
 /**
- * Build a MolScript expression for individual atoms given by label ids.
+ * Build a MolScript expression for individual atoms given by label or author ids.
  *
- * Atoms are grouped by chain and by the exact set of names chosen, and each
- * group becomes one test: ``chain = C and seq in {...} and atom name in {...}``.
- * That keeps the expression the size of the number of distinct choices rather
- * than the number of atoms, and is exact: two residues in a chain are only
- * tested together when they were given the same atom names. Each atom is its
- * own group.
+ * Atoms are grouped by chain (plus numbering / insCode) and by the exact set
+ * of names chosen, and each group becomes one test.
  */
 export function atomsByLabelQuery(atoms: LabelAtom[]): Expression {
-  // chain -> residue seq -> names
-  const residues = new Map<string, Map<number, Set<string>>>();
-  for (const { chain, seq, name } of atoms) {
-    let bySeq = residues.get(chain);
-    if (!bySeq) residues.set(chain, (bySeq = new Map()));
-    let names = bySeq.get(seq);
-    if (!names) bySeq.set(seq, (names = new Set()));
+  type Bucket = {
+    numbering: 'label' | 'auth';
+    chain: string;
+    insCode: string;
+    bySeq: Map<number, Set<string>>;
+  };
+  const buckets = new Map<string, Bucket>();
+  for (const { chain, seq, name, numbering, insCode } of atoms) {
+    const mode: 'label' | 'auth' = numbering === 'auth' ? 'auth' : 'label';
+    const ins = mode === 'auth' ? (insCode ?? '') : '';
+    const bKey = `${mode}\u0000${chain}\u0000${ins}`;
+    let bucket = buckets.get(bKey);
+    if (!bucket) {
+      bucket = { numbering: mode, chain, insCode: ins, bySeq: new Map() };
+      buckets.set(bKey, bucket);
+    }
+    let names = bucket.bySeq.get(seq);
+    if (!names) bucket.bySeq.set(seq, (names = new Set()));
     names.add(name);
   }
 
   const tests: Expression[] = [];
-  residues.forEach((bySeq, chain) => {
+  buckets.forEach(({ numbering, chain, insCode, bySeq }) => {
     // name-set signature -> the residues that share it
     const groups = new Map<string, { names: string[]; seqs: number[] }>();
     bySeq.forEach((names, seq) => {
@@ -499,19 +554,39 @@ export function atomsByLabelQuery(atoms: LabelAtom[]): Expression {
       else groups.set(signature, { names: sorted, seqs: [seq] });
     });
     groups.forEach(({ names, seqs }) => {
-      tests.push(
-        MS.core.logic.and([
-          MS.core.rel.eq([MS.struct.atomProperty.macromolecular.label_asym_id(), chain]),
+      if (numbering === 'auth') {
+        const clauses: Expression[] = [
+          MS.core.rel.eq([MS.struct.atomProperty.macromolecular.auth_asym_id(), chain]),
           MS.core.set.has([
             MS.core.type.set(seqs),
-            MS.struct.atomProperty.macromolecular.label_seq_id(),
+            MS.struct.atomProperty.macromolecular.auth_seq_id(),
           ]),
           MS.core.set.has([
             MS.core.type.set(names),
-            MS.struct.atomProperty.macromolecular.label_atom_id(),
+            MS.struct.atomProperty.macromolecular.auth_atom_id(),
           ]),
-        ])
-      );
+        ];
+        if (insCode) {
+          clauses.push(
+            MS.core.rel.eq([MS.struct.atomProperty.macromolecular.pdbx_PDB_ins_code(), insCode])
+          );
+        }
+        tests.push(MS.core.logic.and(clauses));
+      } else {
+        tests.push(
+          MS.core.logic.and([
+            MS.core.rel.eq([MS.struct.atomProperty.macromolecular.label_asym_id(), chain]),
+            MS.core.set.has([
+              MS.core.type.set(seqs),
+              MS.struct.atomProperty.macromolecular.label_seq_id(),
+            ]),
+            MS.core.set.has([
+              MS.core.type.set(names),
+              MS.struct.atomProperty.macromolecular.label_atom_id(),
+            ]),
+          ])
+        );
+      }
     });
   });
 

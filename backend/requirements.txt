@@ -17,6 +17,9 @@
 # uses to keep its native tracing from parenting the chat_request root span.
 fastapi>=0.142.0
 uvicorn[standard]>=0.24.0
+# Required by FastAPI UploadFile/Form endpoints (api/artifacts/routes.py);
+# previously arrived only transitively via arize-phoenix.
+python-multipart>=0.0.34
 httpx>=0.25.0
 sse-starlette>=1.8.0
 pydantic>=2.5.0
@@ -26,9 +29,14 @@ sqlalchemy[asyncio]>=2.0.23
 asyncpg>=0.29.0
 alembic>=1.13.0
 
+# Large artifacts in an S3-compatible store (ADR 0002). Imported only when
+# AEVOM_BLOB_BACKEND=s3, so tests and database-only deployments never load it.
+boto3>=1.35,<2
+
 # LLM Client
-# The Responses API client for OpenAI models was validated on 3.16-3.26.
-openai>=3.16,<4
+# Responses API client validated on 3.16+; >=3.59 ensures cached devcontainer
+# builds upgrade past the 3.59 APIError header-redaction change seen in CI.
+openai>=3.59,<4
 # Native Messages API for Claude models. The OpenAI-compatible endpoint rejects
 # adaptive thinking, the only thinking mode the 5.x models accept. Capped below
 # 1.0: that major moved the SDK from httpx to httpx2 and has not been validated.
@@ -44,28 +52,25 @@ Jinja2>=3.1.6
 
 # Email (user feedback relay). Async so relaying a message cannot block the
 # event loop the chat stream is running on.
-aiosmtplib>=3.0
+aiosmtplib>=5.1.2
 
 # Telemetry (OpenTelemetry + Arize Phoenix)
-arize-phoenix-otel>=0.6.0
-arize-phoenix==13.0.3  # Must match Docker image arizephoenix/phoenix:version-13.0.3
-# arize-phoenix 13.0.3 declares arize-phoenix-evals>=2.8.0 with no upper bound, but
-# its phoenix/experiments/functions.py still imports phoenix.evals.models.rate_limiters,
-# which was REMOVED in arize-phoenix-evals 3.0. Without this cap the resolver pulls
-# evals 3.x and `from phoenix.otel import register` (and `phoenix serve`) crash with
-# `ModuleNotFoundError: No module named 'phoenix.evals.models'`, silently disabling
-# all training telemetry. Cap to the 2.x line that still ships phoenix.evals.models.
-arize-phoenix-evals>=2.8.0,<3
-# arize-phoenix 13.0.3 pins strawberry-graphql 0.287.3, which accepts graphql-core <3.4
-# but imports graphql.execution.ExecutionContext -- REMOVED in graphql-core 3.3.0.
-# arize-phoenix-client registers an auto-loaded pytest plugin that imports phoenix,
-# so without this cap pytest itself dies at startup with an ImportError, and
-# `from phoenix.otel import register` fails, silently disabling telemetry.
-# Drop this cap when arize-phoenix is upgraded to a release with a newer strawberry.
-graphql-core>=3.2.0,<3.3
-opentelemetry-api>=1.20.0
-opentelemetry-sdk>=1.20.0
-opentelemetry-exporter-otlp-proto-grpc>=1.20.0
+# backend/ only exports OTLP traces (phoenix.otel) and submits span annotations
+# (phoenix.client). The Phoenix server itself runs in a separate container image
+# (arizephoenix/phoenix:version-15.7.0) or in the training/devcontainer images,
+# keeping its server-only dependencies (arize-phoenix, strawberry-graphql,
+# pydantic-ai-slim) out of aevom-api.
+arize-phoenix-otel>=0.15.0
+arize-phoenix-client>=2.4.0
+# Cap below 1.46: opentelemetry-api 1.46.0 moved ProxyLoggerProvider from
+# opentelemetry._logs._internal to opentelemetry.logs._internal (breaking
+# FastAPI <=0.165.1's _unconfigured() check) and made get_logger() args after
+# name keyword-only (crashing FastAPI's 3-positional-arg _logs.get_logger()
+# call on every request unless telemetry.logs is disabled). Drop once FastAPI
+# supports opentelemetry-api >=1.46.
+opentelemetry-api>=1.45.2,<1.46
+opentelemetry-sdk>=1.45.2,<1.46
+opentelemetry-exporter-otlp-proto-grpc>=1.45.2,<1.46
 
 # Redis (shared state for horizontal scaling)
 redis[hiredis]>=5.0.0
@@ -73,7 +78,7 @@ redis[hiredis]>=5.0.0
 # Structure manipulation. The RCSB APIs are reached over plain HTTP with httpx
 # rather than through the rcsb-api client, which calls asyncio.run() internally
 # and fetches a GraphQL schema at import time.
-biopython>=1.83
+biopython>=1.87
 
 # Numeric array artifacts. Skill endpoints return auxiliary numeric outputs
 # (PAE/pLDDT matrices, per-residue scores) that we persist as .npz `array`

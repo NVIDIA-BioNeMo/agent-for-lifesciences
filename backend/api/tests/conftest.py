@@ -23,6 +23,24 @@ import pytest
 from unittest.mock import AsyncMock, MagicMock
 
 
+@pytest.fixture(autouse=True)
+def no_rdkit_sdf_indexing(monkeypatch):
+    """Unit tests never reach the RDKit service to index an SDF.
+
+    The default indexer answers "unavailable", which is what a guarded tool
+    already tolerates. Tests about indexing pass their own fake indexer.
+    """
+    from api.artifacts import routes
+    from api.storage import service
+    from api.storage.sdf_index import SdfIndexUnavailableError
+
+    async def offline(_content: bytes):
+        raise SdfIndexUnavailableError("no RDKit service in unit tests")
+
+    monkeypatch.setattr(service, "index_sdf", offline)
+    monkeypatch.setattr(routes, "index_sdf", offline)
+
+
 @pytest.fixture
 def mock_storage():
     """Create a mock DataStorageService with common async methods stubbed."""

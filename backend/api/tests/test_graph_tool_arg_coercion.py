@@ -151,6 +151,112 @@ class TestTypeLists:
         assert {"array", "string"} <= types
 
 
+class TestAnyOfAndOneOfSchemas:
+    """``prepare_receptor.keep_waters`` uses ``anyOf`` without a top-level ``type``.
+
+    Defaulting missing ``type`` to ``"string"`` made ``keep_waters`` an
+    ``Optional[str]`` in Pydantic while ``PrepareReceptorTool.execute`` required
+    a list of labels (or ``"all"``/``"none"``), creating an unbreakable Catch-22.
+    """
+
+    @pytest.fixture
+    def prepare_args(self):
+        from api.tools.prepare_receptor import PrepareReceptorTool
+
+        schema = PrepareReceptorTool().get_schema()["function"]["parameters"]
+        return _json_schema_to_pydantic(
+            "prepare_receptor",
+            schema["properties"],
+            schema.get("required", []),
+        )
+
+    def test_keep_waters_accepts_a_list_of_labels(self, prepare_args):
+        parsed = prepare_args(
+            structure_ref="pdb_07a2fe9d",
+            keep_waters=["S/53", "S/161", "S/286"],
+        )
+        assert parsed.keep_waters == ["S/53", "S/161", "S/286"]
+
+    def test_keep_waters_accepts_json_stringified_list(self, prepare_args):
+        parsed = prepare_args(
+            structure_ref="pdb_07a2fe9d",
+            keep_waters='["S/HOH53", "S/HOH161"]',
+        )
+        assert parsed.keep_waters == ["S/HOH53", "S/HOH161"]
+
+    def test_keep_waters_accepts_all_or_none_strings(self, prepare_args):
+        assert prepare_args(structure_ref="pdb_07a2fe9d", keep_waters="all").keep_waters == "all"
+        assert prepare_args(structure_ref="pdb_07a2fe9d", keep_waters="none").keep_waters == "none"
+
+    def test_keep_waters_rejects_dict(self, prepare_args):
+        with pytest.raises(ValidationError):
+            prepare_args(structure_ref="pdb_07a2fe9d", keep_waters={"water": "S/53"})
+
+    def test_oneof_with_nullable_branch(self):
+        oneof_model = _json_schema_to_pydantic(
+            "oneof_demo",
+            {
+                "target": {
+                    "oneOf": [
+                        {"type": "array", "items": {"type": "string"}},
+                        {"type": "integer"},
+                        {"type": "null"},
+                    ]
+                }
+            },
+            [],
+        )
+        assert oneof_model(target=["A", "B"]).target == ["A", "B"]
+        assert oneof_model(target=3).target == 3
+        assert oneof_model().target is None
+
+
+class TestValidationFailureTelemetrySpan:
+    """Pydantic ``args_schema`` rejections must still emit an ERROR ``tool.<name>`` span."""
+
+    @pytest.mark.asyncio
+    async def test_pydantic_rejection_emits_error_tool_span(self, monkeypatch):
+        from langchain_core.tools.base import ToolException
+        from opentelemetry.sdk.trace import TracerProvider
+        from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+        from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+            InMemorySpanExporter,
+        )
+        from opentelemetry.trace import StatusCode
+        import api.telemetry as telemetry_mod
+
+        exporter = InMemorySpanExporter()
+        provider = TracerProvider()
+        provider.add_span_processor(SimpleSpanProcessor(exporter))
+        tracer = provider.get_tracer("test")
+        monkeypatch.setattr(telemetry_mod, "get_tracer", lambda: tracer)
+        monkeypatch.setattr(telemetry_mod, "should_skip_tool_spans", lambda: False)
+
+        schema = {
+            "type": "function",
+            "function": {
+                "name": "strict_tool",
+                "description": "Requires an integer count.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}},
+                    "required": ["count"],
+                },
+            },
+        }
+        wrapper = _make_tool_wrapper("strict_tool", schema)
+        with pytest.raises((ValidationError, ToolException)):
+            await wrapper.ainvoke({"count": "not_an_int"})
+
+        spans = exporter.get_finished_spans()
+        assert len(spans) == 1
+        span = spans[0]
+        assert span.name == "tool.strict_tool"
+        assert span.status.status_code == StatusCode.ERROR
+        assert span.attributes.get("tool.validation_error") is True
+        assert "count" in span.attributes.get("tool.error", "")
+
+
 class TestEveryRegisteredToolGetsAWrapper:
     """build_langchain_tools logs and skips a tool whose wrapper fails.
 

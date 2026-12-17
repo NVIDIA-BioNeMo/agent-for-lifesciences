@@ -20,8 +20,8 @@ flowchart TB
     end
 
     subgraph postgres ["PostgreSQL 16"]
-        DataArtifacts[("data_artifacts\nid: String(64) PK\ndata_type: String(32)\ncontent: LargeBinary\ndescription: String(256)\nsession_id: String(64)\nmetadata_json: JSONB\ncreated_at: DateTime\nexpires_at: DateTime")]
-        Jobs[("jobs\nid: UUID PK\ntool_name: String(255)\nstatus: Enum(PENDING,RUNNING,\nCOMPLETED,FAILED)\narguments: JSONB\nresult: JSONB\nerror: Text\ncreated_at, updated_at")]
+        DataArtifacts[("data_artifacts\nid: String(64) PK\ndata_type: String(32)\ncontent: LargeBinary (nullable)\nstorage_uri: String(512)\nsize_bytes: BigInteger\ndescription: String(256)\nsession_id: String(64)\nmetadata_json: JSONB\ncreated_at: DateTime\nexpires_at: DateTime")]
+        Jobs[("jobs\nid: UUID PK\ntool_name: String(255)\nstatus: Enum(PENDING,QUEUED_UPSTREAM,\nRUNNING,COMPLETED,FAILED,CANCELLED)\nclaimed_by, claimed_until (lease)\nidempotency_key, notified_at\narguments: JSONB\nresult: JSONB\nerror: Text\ncreated_at, updated_at")]
         TrainingQueries[("training_queries\nid: String(64) PK\nquery_text: Text\nexpected_tool: String(256)\ncategory: String(64)\noracle_prompt: Text\nis_active: Boolean\ncreated_at")]
     end
 
@@ -92,6 +92,41 @@ flowchart TB
     SandboxMgr --> sandbox_keys
     OwnerDeps --> owner_keys
 ```
+
+## Large Artifacts: the Blob Store
+
+Per ADR 0002, `internal_docs/docs/0002-large-artifact-storage.md`, the
+bytes of large artifacts live in an S3-compatible object store while their
+catalogue row stays in `data_artifacts`. `api/storage/blobs.py` defines the
+`BlobBackend` interface with two implementations, `S3Blobs` (boto3) and
+`MemoryBlobs` (tests); `AEVOM_BLOB_BACKEND` picks one (`db`, the default,
+keeps every artifact in Postgres).
+
+- **Placement.** Trajectory and OpenMM state types (`dcd`, `xtc`,
+  `openmm_state`, `openmm_system`) always go to the blob store, and so does
+  anything over `AEVOM_BLOB_MIN_BYTES` (8 MiB). The row then has
+  `storage_uri` and `size_bytes` and no `content`.
+- **Keys are session-scoped**: `sessions/{session_id}/{reference}`. Deleting an
+  artifact, its expiry, the hourly age sweeper (`AEVOM_BLOB_MAX_AGE_HOURS`,
+  72) and the per-deploy reset all delete the object with the row. A bucket
+  lifecycle rule is a backstop. Each session may hold
+  `AEVOM_SESSION_QUOTA_BYTES` (5 GiB).
+- **Reads.** `retrieve()` still returns bytes up to 64 MiB, so existing tools
+  are unchanged; above that it raises `ArtifactTooLargeForMemoryError`.
+  `open_stream()` serves the streaming routes, `GET /api/jobs/{id}/files/*`,
+  `GET /api/sandbox/data/{ref}` and the flag-gated
+  `GET /api/storage/artifact/{ref}/download`, all with HTTP `Range` support.
+- **Writes from services.** The md service uploads finished outputs straight
+  to presigned PUT URLs; the backend then registers the rows
+  (`register_blob`). The browser never talks to the store.
+- **Dev stack.** `make dev` runs SeaweedFS as the `s3` compose service
+  (dev-only credentials in `deploy/dev/seaweedfs-s3.json`); `make s3-ls`
+  lists the bucket and `make test-storage` runs the S3 integration tests.
+  `AEVOM_BLOB_BACKEND=db make dev` runs without it.
+
+Ephemeral tables and the `sessions/` prefix are cleared once per deploy by
+`python -m api.db.reset` (a Helm `pre-upgrade` hook, and a step of the
+`make up`/`make dev` targets), not on every API start.
 
 ## Who Can Read an Artifact
 

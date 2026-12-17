@@ -21,7 +21,7 @@ made a healthy endpoint fail every call. These tests pin an explicit, longer
 connect budget so the default cannot silently come back.
 """
 
-import httpx
+import openai
 
 from api.llm.client import (
     LLM_CONNECT_TIMEOUT_S,
@@ -33,8 +33,8 @@ from api.llm.client import (
 class TestTimeoutConstants:
     """The values themselves."""
 
-    def test_timeout_is_an_httpx_timeout(self):
-        assert isinstance(LLM_TIMEOUT, httpx.Timeout)
+    def test_timeout_is_an_openai_sdk_timeout(self):
+        assert isinstance(LLM_TIMEOUT, openai.Timeout)
 
     def test_connect_budget_exceeds_the_sdk_default(self):
         """5s is the SDK default and is what broke; we must be well above it."""

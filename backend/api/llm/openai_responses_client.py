@@ -37,14 +37,20 @@ from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
 from api.context import check_context_budget, record_budget_on_span, record_estimate_error
-from api.state.format import INJECTION_SENTINEL
-from api.telemetry import get_current_chat_span, get_current_iteration_span, get_tracer
+from api.state.format import INJECTION_SENTINEL, is_envelope_text
+from api.telemetry import (
+    active_tracer,
+    record_llm_request_openinference,
+    record_llm_response_openinference,
+    resolve_parent_context,
+)
 
 from .client import (
     LLM_CONNECT_TIMEOUT_S,
     LLM_READ_TIMEOUT_S,
     CompletionResponse,
     StreamChunk,
+    StreamError,
     _get_api_key,
     render_system_prompt,
 )
@@ -183,11 +189,13 @@ def to_responses_input(
     System and developer messages are hoisted into ``instructions``; each
     ``role: tool`` message becomes a ``function_call_output`` item.
 
-    The live state envelope the graph appends to the system prompt (viewer,
-    storage, session log, ...) changes on every iteration. OpenAI caches
-    ``instructions`` as a whole, so leaving it there makes every call a full
-    cache miss; it goes last in the input as a developer message instead,
-    keeping everything before it identical from one call to the next.
+    The live state envelope (viewer, storage, session log, ...) changes on
+    every iteration. OpenAI caches ``instructions`` as a whole, so leaving it
+    there makes every call a full cache miss; it goes last in the input as a
+    developer message instead, keeping everything before it identical from one
+    call to the next. The assembler already sends it as its own trailing
+    developer message; one still appended to a system prompt is split off by
+    ``INJECTION_SENTINEL`` and moved the same way.
     """
     instructions: list[str] = []
     envelopes: list[str] = []
@@ -196,6 +204,9 @@ def to_responses_input(
         role = message.get("role")
         if role in ("system", "developer"):
             text = _text_of(message.get("content"))
+            if is_envelope_text(text):
+                envelopes.append(text.strip())
+                continue
             head, sentinel, envelope = text.partition(INJECTION_SENTINEL)
             if head.strip():
                 instructions.append(head)
@@ -257,13 +268,14 @@ def _without_none(value: Any) -> Any:
     return value
 
 
-def _stream_error(error: dict[str, Any]) -> openai.APIError:
+def _stream_error(error: dict[str, Any]) -> StreamError:
     code = error.get("code") or error.get("type")
     status = _STREAM_ERROR_STATUS.get(str(code))
-    return openai.APIError(
+    return StreamError(
         str(error.get("message") or error),
-        request=None,
-        body={"code": status, "type": code, "message": error.get("message")},
+        status_code=status,
+        error_type=str(code) if code is not None else None,
+        body=error,
     )
 
 
@@ -481,6 +493,16 @@ class OpenAIResponsesStreamingResponse:
         span.set_attribute("llm.usage.thinking_tokens", self._reasoning_tokens)
         span.set_attribute("llm.usage.cache_read_tokens", self._cached_tokens)
         record_estimate_error(span, self._estimated_prompt_tokens, self._input_tokens)
+        record_llm_response_openinference(
+            span,
+            content=self.content or None,
+            reasoning=self.reasoning if self._reasoning else None,
+            tool_calls=tool_calls,
+            prompt_tokens=self._input_tokens,
+            completion_tokens=self._output_tokens,
+            cache_read=self._cached_tokens,
+            reasoning_tokens=self._reasoning_tokens,
+        )
 
         from api.telemetry import get_token_accumulator, get_token_counter
 
@@ -545,6 +567,7 @@ class OpenAIResponsesClient:
         messages: list[dict[str, Any]],
         tools: Optional[list[dict[str, Any]]] = None,
         max_tokens: Optional[int] = None,
+        disable_thinking: bool = False,
     ) -> dict[str, Any]:
         """Keyword arguments for ``responses.create``.
 
@@ -560,7 +583,9 @@ class OpenAIResponsesClient:
             "max_output_tokens": max_tokens or self.config.max_tokens,
             "reasoning": {"summary": "auto"},
         }
-        if self.config.effort:
+        if disable_thinking:
+            request["reasoning"]["effort"] = "low"
+        elif self.config.effort:
             request["reasoning"]["effort"] = self.config.effort
         if instructions:
             request["instructions"] = instructions
@@ -582,12 +607,15 @@ class OpenAIResponsesClient:
         tools: Optional[list[dict[str, Any]]],
         max_tokens: Optional[int],
         parent_span: Optional[Any],
+        disable_thinking: bool = False,
     ) -> OpenAIResponsesStreamingResponse:
-        parent = parent_span or get_current_iteration_span() or get_current_chat_span()
-        context = trace.set_span_in_context(parent) if parent else None
-        span = get_tracer().start_span(span_name, context=context)
+        span = active_tracer().start_span(
+            span_name, context=resolve_parent_context(parent_span)
+        )
 
-        request = self.build_request(messages, tools, max_tokens)
+        request = self.build_request(
+            messages, tools, max_tokens, disable_thinking=disable_thinking
+        )
         span.set_attribute("llm.model", self.config.name)
         span.set_attribute("llm.provider", self.config.provider)
         span.set_attribute("llm.temperature_omitted", True)
@@ -595,6 +623,12 @@ class OpenAIResponsesClient:
         span.set_attribute("llm.reasoning_effort", self.config.effort or "default")
         if tools:
             span.set_attribute("llm.tools_count", len(tools))
+        record_llm_request_openinference(
+            span,
+            model_name=self.config.name,
+            messages=messages,
+            tools=tools,
+        )
 
         budget = check_context_budget(
             self.config, messages, tools, max_output_tokens=request["max_output_tokens"]
@@ -631,9 +665,17 @@ class OpenAIResponsesClient:
         temperature: Optional[float] = None,
         max_tokens: Optional[int] = None,
         parent_span: Optional[Any] = None,
+        disable_thinking: bool = False,
     ) -> CompletionResponse:
         """Non-streaming result, gathered from a stream."""
-        response = self._open("llm.complete", messages, tools, max_tokens, parent_span).drain()
+        response = self._open(
+            "llm.complete",
+            messages,
+            tools,
+            max_tokens,
+            parent_span,
+            disable_thinking=disable_thinking,
+        ).drain()
         prompt_tokens, completion_tokens = response.usage
         return CompletionResponse(
             content=response.content or None,

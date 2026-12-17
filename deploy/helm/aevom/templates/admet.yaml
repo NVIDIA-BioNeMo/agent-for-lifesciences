@@ -38,7 +38,13 @@ spec:
       {{- end }}
       containers:
         - name: admet
+          {{- if and .Values.admet.gpu .Values.admet.gpu.enabled .Values.admet.gpu.image .Values.admet.gpu.image.repository }}
+          image: "{{ .Values.admet.gpu.image.repository }}:{{ .Values.admet.gpu.image.tag | default .Values.image.tag }}"
+          {{- else if and .Values.admet.gpu .Values.admet.gpu.enabled }}
+          image: {{ include "aevom.image" (dict "root" $ "component" "admet-gpu") }}
+          {{- else }}
           image: {{ include "aevom.image" (dict "root" $ "component" "admet") }}
+          {{- end }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           ports:
             - containerPort: 8000
@@ -48,6 +54,8 @@ spec:
                 configMapKeyRef:
                   name: aevom-config
                   key: LOG_LEVEL
+            - name: ADMET_DEVICE_MODE
+              value: {{ ternary "auto" "cpu" (and .Values.admet.gpu .Values.admet.gpu.enabled) | quote }}
             {{- range $key, $value := .Values.admet.env }}
             - name: {{ $key }}
               value: {{ $value | quote }}
@@ -75,7 +83,11 @@ spec:
             # 30 x 10s covers a cold start on a slow node without giving up.
             failureThreshold: 30
           resources:
+            {{- if and .Values.admet.gpu .Values.admet.gpu.enabled }}
+            {{- toYaml .Values.admet.gpu.resources | nindent 12 }}
+            {{- else }}
             {{- toYaml .Values.admet.resources | nindent 12 }}
+            {{- end }}
 ---
 apiVersion: v1
 kind: Service

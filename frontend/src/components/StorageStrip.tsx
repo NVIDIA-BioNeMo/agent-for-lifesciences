@@ -25,6 +25,12 @@ import {
   type ReactNode,
 } from "react";
 
+import {
+  DEFAULT_DOWNLOAD_CONFIG,
+  downloadExtension,
+  type DownloadConfig,
+} from "../lib/files";
+
 /**
  * Artifact data from the backend storage API.
  */
@@ -43,6 +49,10 @@ interface StorageStripProps {
   artifacts?: Artifact[];
   /** Loading state (used when artifacts are provided externally) */
   isLoading?: boolean;
+  /** Which artifacts the backend serves as files; entries outside it get no download button. */
+  downloadConfig?: DownloadConfig;
+  /** Callback when user clicks an entry's download button */
+  onDownload?: (artifact: Artifact) => void;
 }
 
 /**
@@ -92,6 +102,23 @@ const MSA_ICON = (
   </svg>
 );
 
+/** Arrow into a tray: the popover's per-entry download button. */
+const DOWNLOAD_ICON = (
+  <svg
+    width="10"
+    height="10"
+    viewBox="0 0 16 16"
+    fill="none"
+    stroke="currentColor"
+    strokeWidth="2"
+    strokeLinecap="round"
+    strokeLinejoin="round"
+    aria-hidden="true"
+  >
+    <path d="M8 2v8M4.5 6.5 8 10l3.5-3.5M3 13.5h10" />
+  </svg>
+);
+
 /**
  * Get the icon for a given data type.
  */
@@ -119,6 +146,11 @@ function getArtifactIcon(dataType: string): ReactNode {
       return MSA_ICON;
     case "skill":
       return "📖";
+    case "dcd":
+      // An MD trajectory: frames of the structure stored beside it.
+      return "🎞️";
+    case "csv":
+      return "📊";
     default:
       return "📦";
   }
@@ -212,6 +244,8 @@ function getArtifactLabel(dataType: string): string {
       return "MSA";
     case "skill":
       return "SKILL";
+    case "csv":
+      return "CSV";
     default:
       return dataType.toUpperCase().slice(0, 4);
   }
@@ -256,6 +290,7 @@ function getArtifactDescription(artifact: Artifact): string {
     "molecule_name",
     "smiles",
     "summary",
+    "filename",
   ]) {
     if (metadata[key]) {
       return String(metadata[key]);
@@ -274,6 +309,8 @@ function getArtifactDescription(artifact: Artifact): string {
     case "sdf":
     case "mol2":
       return "Molecule structure";
+    case "csv":
+      return "Table";
     case "selection": {
       const atomCount = Number(metadata.atom_count);
       const residueCount = Number(metadata.residue_count);
@@ -386,11 +423,15 @@ function ArtifactPopover({
   onInjectRef,
   onHoverStart,
   onHoverEnd,
+  downloadConfig,
+  onDownload,
 }: {
   state: PopoverState;
   onInjectRef: (ref: string) => void;
   onHoverStart: () => void;
   onHoverEnd: () => void;
+  downloadConfig: DownloadConfig;
+  onDownload?: (artifact: Artifact) => void;
 }) {
   const panelRef = useRef<HTMLDivElement>(null);
   const [placement, setPlacement] = useState<{
@@ -427,6 +468,9 @@ function ArtifactPopover({
 
   const label = getArtifactLabel(group.dataType);
   const count = group.entries.length;
+  const extensionOf = (entry: Artifact) =>
+    onDownload ? downloadExtension(entry, downloadConfig) : null;
+  const anyDownloadable = group.entries.some((entry) => extensionOf(entry) !== null);
 
   return (
     <div
@@ -450,32 +494,56 @@ function ArtifactPopover({
       </div>
 
       <div className="artifact-popover-entries" role="menu">
-        {group.entries.map((entry) => (
-          <div
-            key={entry.reference}
-            className="artifact-popover-entry"
-            role="menuitem"
-            tabIndex={0}
-            onClick={() => onInjectRef(entry.reference)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
-                e.preventDefault();
-                onInjectRef(entry.reference);
-              }
-            }}
-          >
-            <div className="artifact-popover-description">
-              {getArtifactDescription(entry)}
+        {group.entries.map((entry) => {
+          const extension = extensionOf(entry);
+          return (
+            <div
+              key={entry.reference}
+              className="artifact-popover-entry"
+              role="menuitem"
+              tabIndex={0}
+              onClick={() => onInjectRef(entry.reference)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onInjectRef(entry.reference);
+                }
+              }}
+            >
+              <div className="artifact-popover-description">
+                {getArtifactDescription(entry)}
+              </div>
+              <div className="artifact-popover-ref-row">
+                <code className="artifact-popover-reference">{entry.reference}</code>
+                {extension && (
+                  <button
+                    type="button"
+                    className="artifact-popover-download"
+                    aria-label={`Download ${entry.reference} as .${extension}`}
+                    title={`Download as .${extension}`}
+                    onClick={(e) => {
+                      // The entry itself inserts the reference on click.
+                      e.stopPropagation();
+                      onDownload?.(entry);
+                    }}
+                    // Enter and Space reach the entry's handler otherwise, which
+                    // would insert the reference instead of clicking this button.
+                    onKeyDown={(e) => e.stopPropagation()}
+                  >
+                    {DOWNLOAD_ICON}
+                  </button>
+                )}
+              </div>
             </div>
-            <code className="artifact-popover-reference">{entry.reference}</code>
-          </div>
-        ))}
+          );
+        })}
       </div>
 
       <div className="artifact-popover-hint">
         {count > 1
           ? "Click an entry to insert its reference"
           : "Click to insert its reference"}
+        {anyDownloadable ? ", or the arrow to download the file" : ""}
       </div>
     </div>
   );
@@ -487,12 +555,15 @@ function ArtifactPopover({
  * Artifacts are grouped into one chip per data type, badged with a count when
  * the group holds several. Hovering a chip opens a popover listing every entry
  * with its description; clicking an entry injects its reference into the chat
- * input. Hidden when no artifacts exist.
+ * input, and an entry in a downloadable format has a button beside its
+ * reference that saves it as a file. Hidden when no artifacts exist.
  */
 export default function StorageStrip({
   onInjectRef,
   artifacts = [],
   isLoading = false,
+  downloadConfig = DEFAULT_DOWNLOAD_CONFIG,
+  onDownload,
 }: StorageStripProps) {
   const [popover, setPopover] = useState<PopoverState | null>(null);
   const closeTimerRef = useRef<number | null>(null);
@@ -622,6 +693,8 @@ export default function StorageStrip({
           onInjectRef={handleInjectRef}
           onHoverStart={cancelClose}
           onHoverEnd={scheduleClose}
+          downloadConfig={downloadConfig}
+          onDownload={onDownload}
         />
       )}
     </div>

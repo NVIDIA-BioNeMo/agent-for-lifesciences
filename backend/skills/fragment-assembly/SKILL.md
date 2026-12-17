@@ -1,6 +1,6 @@
 ---
 name: Fragment Assembly
-description: Join two posed fragments into one molecule that keeps them where they sit, or grow a single posed fragment into open pocket space. Use when the task supplies fragment SDFs with coordinates plus a pocket and asks for a single molecule containing them -- "link these fragments", "connect fragment_0 and fragment_1", "grow this fragment", fragment linking, fragment merging, or scaffold assembly from crystallographic fragment hits.
+description: Join posed fragments into one molecule that keeps their 3D poses, or grow a single posed fragment into unfilled pocket subpockets to reach lead-level binding affinity. Use when the task supplies fragment SDF(s) with 3D coordinates plus a pocket PDB and asks for a single molecule containing them -- "link these fragments", "connect fragment_0 and fragment_1", "grow this fragment", fragment linking, fragment elaboration, or scaffold assembly from crystallographic fragment hits.
 allowed_tools:
   - fragment_exit_vectors
   - fragment_link
@@ -8,228 +8,217 @@ allowed_tools:
   - molecule_gates
   - probe_grid
   - python_execute
-  - vina_dock
   - boltz2
+  - plip_interactions
+  - query_candidates
+  - best_candidate
+  - submit_artifact
 ---
 
 # Fragment Assembly
 
-You are given fragment SDFs that carry coordinates and a pocket they sit in. You
-have to return one molecule that contains every fragment, holds each of them in
-three dimensions roughly where it was handed to you, and binds the target at
-least as well as the reference ligand the task was built from.
+You are given one or more posed fragment SDFs inside a protein binding pocket.
+Your molecule must clear **all four gates simultaneously**:
 
-Those are three gates, and they fail in opposite directions. A molecule
-containing both fragments is easy and almost always wrong on the second: a
-linker one bond too short pulls the fragments together; three bonds too long
-lets them drift; the right length hung off the wrong carbon points the bridge
-into the protein wall. All three are valid molecules, all three contain both
-fragments as disjoint substructures, and all three fail.
+1. **Substructure & stereochemistry:** contains every input fragment as disjoint,
+   covalently connected substructures, preserving any tetrahedral stereocenters
+   (`[C@H]`/`[C@@H]`) and required substitution patterns.
+2. **Drug-likeness & alerts (`molecule_gates`):** MW, logP, TPSA, HBD/HBA,
+   rotatable bonds (`<= 10`), formal charge, SA, PAINS, Brenk/NIH.
+3. **Unrestrained 3D pose retention (`boltz2` + `pose_drift < 2.0 A`):** when
+   co-folded unrestrained with the receptor, every fragment stays within 2.0 A
+   of its input pose.
+4. **Potency (`log10(IC50 in uM)` / `affinity_pred_value` < threshold and
+   `binding_probability > 0.7`):** a fragment binds weakly by definition; you
+   must fill enough complementary pocket volume and buried polar anchors to hit
+   lead-level potency (typically 350-550 Da, 25-42 heavy atoms, 3-5 rings).
 
-The third gate is the one that is quietly lost. A fragment is a starting point,
-not an answer -- it binds weakly by definition, which is why it was handed to
-you as a fragment. Returning it barely decorated satisfies every gate you can
-check offline and fails the one that decides the task.
+Never treat any single tool as a black box. At every phase, read the 3D
+observables (`pocket_profile`, `probe_grid`, `fragment_exit_vectors`,
+`inspect_pose`, `corridor_residues`, `pose_drift`), diagnose the exact physical
+bottleneck, and choose your next move from the data.
 
-`fragment_link` answers the geometry question offline, before any oracle is
-spent. Use it. Do not submit a molecule you have not put through it.
+## Phase 0: Map the 3D Pocket and Budget Before Designing Anything
 
-## Most of these tasks are growth, not linking
+Before enumerating a single candidate, run one fast `python_execute` + `probe_grid`
++ `fragment_exit_vectors` pass to ground your design in 3D:
 
-One fragment and a pocket is the common case, and it is a different problem: no
-bridge to size, no exit-vector pair to choose, nothing to hold together. What
-you are being asked is how much molecule the pocket will accept and where to put
-it. Read the input first and pick the workflow to match -- the linking machinery
-below has nothing to say about a single fragment, and reaching for it anyway is
-how a growth task ends as a decorated fragment.
+1. **Inspect the inputs:** Check how many fragments you have (1 = growth; 2 =
+   linking + likely elaboration), their SMILES, heavy-atom count, MW,
+   stereocenters, and rotatable bonds. Check `pocket.pdb` chains — if the pocket
+   residue list names multiple chains (e.g., homodimer `A` and `B`), **every
+   `boltz2` call must include all chains**.
+2. **Map the full pocket in 3D:**
+   - Call `aevom.pocket_profile(pocket_ref, frag_ref, radius=8.0)` in
+     `python_execute` to see lining residues, **buried backbone/sidechain polar
+     anchors** (hinge CO/NH, catalytic Asp/Glu, buried Ser/Thr/Tyr), hydrophobic
+     subpockets, metals/waters, and open growth directions.
+   - Call `probe_grid(receptor_pdb_ref=pocket_ref, center=<pocket center>, size=[22, 22, 22])`
+     to locate donor (`N_D`), acceptor (`O_A`), and hydrophobe (`C_H`) hotspots
+     across the *entire* pocket — not just immediately around a 6-atom fragment.
+3. **Rank exit vectors against those hotspots:**
+   - **1 fragment:** call `fragment_exit_vectors(fragment_sdf_refs=[frag0], pocket_pdb_ref=pocket_ref, target_points=<top probe_grid minima>)`. Read each
+     vector's `free_depth`, forward-cone polar anchors, hydrophobic lining,
+     `lead_headroom`, and stored `safe_ref`.
+   - **2 fragments:** call `fragment_exit_vectors(fragment_sdf_refs=[frag0, frag1], pocket_pdb_ref=pocket_ref, assemble_candidates=True)`. Read the
+     anchor distance, RB headroom, `corridor_residues` (steric walls vs.
+     backbone/sidechain H-bond partners), library bridges, and stored `safe_ref`s.
+4. **Write a concrete Subpocket Plan** before generating: name the 2-3 specific
+   pocket anchors/subpockets you will target and your target lead size (using
+   the MW/RB/TPSA budget up to ~350-550 Da rather than stopping at 220-280 Da).
 
-## Workflow
+## Phase 1: Design to Lead Scale (Regime-Specific)
 
-Two fragments, the common case:
+### Case A — Single Fragment (Multi-Stage, Multi-Vector Growth)
 
+Most tasks hand you a single 6-15 heavy-atom fragment (e.g., benzene, piperidine,
+fluorotoluene) inside a 20-44 residue pocket. **A single pocket-blind GenMol pass
+ranked by QED almost always stalls at ~220-280 Da and drifts 4-11 A in Boltz-2**
+because a small ring + generic tail has weak directional anchoring.
+
+Build in **two deliberate stages**:
+
+1. **Stage 1 (Anchor lock, -> ~220-320 Da):** Pick the growth vector pointing
+   into the strongest buried polar anchor + hydrophobic pocket from Phase 0.
+   Generate candidates via `genmol_generate_molecules(safe_ref=...)` (or
+   `fragment_link(fragment_sdf_refs=[frag0], pocket_pdb_ref=pocket_ref, generate=True)`)
+   **and** add rational hand-designed candidates built specifically to H-bond
+   to the forward-cone polar anchors (`backbone` CO/NH, catalytic Asp/Glu) while
+   filling the adjacent hydrophobic subpocket.
+2. **Inspect the Stage-1 placed pose in 3D:** Run `fragment_link(..., rescore_with_vina=True)`
+   and inspect the best placed pose with
+   `aevom.inspect_pose(pocket_ref, ligand_sdf_ref=pose_ref)`. Look at:
+   - which polar anchors are now satisfied vs. unsatisfied buried polars,
+   - which subpockets from `pocket_profile` / `probe_grid` are **still empty**.
+3. **Stage 2 (Multi-vector elaboration, -> ~350-520 Da, 3-5 rings):** Feed the
+   Stage-1 placed pose `sdf_ref` into `fragment_exit_vectors` (with the still-empty
+   `probe_grid` hotspots as `target_points`) to find a **second** open growth
+   vector on the Stage-1 core (either on the original fragment or on the Stage-1
+   group). Grow into that second subpocket, then verify Stage-2 candidates with
+   `fragment_link(fragment_sdf_refs=[frag0], ...)` against the **original**
+   input fragment SDF.
+
+### Case B — Two Fragments (Corridor-Matched Rigid Linking + Elaboration)
+
+1. **Check the corridor before picking a bridge:** Read `fragment_exit_vectors`
+   and `aevom.corridor_residues(pocket_ref, pair["anchor_a_coords"], pair["anchor_b_coords"])`.
+   - When the gap is 6-11.5 A, an alkyl chain breaks `RB <= 10`. Start with
+     **rigid bridges** from `fragment_link(fragment_sdf_refs=[f0, f1], pocket_pdb_ref=pocket_ref)`
+     (library entries include 7-11 A aryl, heterocyclic, amide, urea, and
+     bicyclic bridges) whose polar groups match `corridor_residues["polar_opportunities"]`.
+   - If library spans miss the geometry or fail gates, call `genmol_generate_molecules`
+     with the stored `safe_ref`, or widen the mask window if candidates fail as
+     "too short to span". Try the runner-up exit-vector pair before repeating
+     the same pair.
+2. **Do not stop at a minimal wire:** If the verified linked molecule is still
+   small (`< 320 Da`) or `aevom.inspect_pose` shows large unfilled subpockets
+   and unsatisfied pocket anchors, run **Stage-2 elaboration** off open vectors
+   of the linked core (keeping both original fragments intact) to earn the
+   remaining affinity.
+
+## Phase 2: Honest Offline 3D Triage
+
+Before spending any `boltz2` call, filter candidates offline in batches:
+
+- **Substructure & chirality:** Verify exact substructure match (`useChirality=True`
+  when any fragment has stereocenters) and pay attention to any `WARNING (chirality)`
+  from `fragment_link`. Never assume SMILES atom order selects a specific carbon
+  on a symmetric ring like benzene.
+- **Hard constraints (`molecule_gates`):** Check MW, logP, TPSA, HBD/HBA, RB,
+  charge, SA, PAINS, and Brenk/NIH upfront so you never spend co-folds on
+  disqualified scaffolds.
+- **Never mistake pinned 1-fragment fit for pose retention:** On a 1-fragment
+  task, `fragment_link` pins the fragment so its fit is near 0 A by construction;
+  it proves **clash-freedom only**. Rank 1-fragment survivors by:
+  1. `pocket_polar_contacts` and `buried_heavy_fraction` from `fragment_link`,
+  2. full 3D diagnosis from `aevom.inspect_pose(pocket_ref, ligand_sdf_ref=pose_ref)`
+     (zero unsatisfied buried ligand/protein polars, low solvent-exposed
+     hydrophobic surface, low strain),
+  3. local Vina rescore (`rescore_with_vina=True`).
+- On 2-fragment tasks, use `fragment_link` strain (`< 20-30 kcal/mol` ideal),
+  closest protein contact (`> 2.2 A`), polar contacts, and local Vina.
+- For large candidate pools (50-200 molecules), filter via `aevom.constrained_pose`
+  in `python_execute` so rejects do not bloat the conversation.
+
+## Phase 3: Closed-Loop `boltz2` Co-Fold & 3D Diagnosis
+
+Every `boltz2` call must include:
+- **Complete protein chain sequence(s)** (all chains listed in the pocket; pass
+  `structure_ref=pocket_ref` when chains/numbering match `pocket.pdb`, or extract
+  full chain sequences carefully and check chain length against pocket indices).
+- **Explicit `pocket` constraint** using the task's pocket residues.
+- **`predict_affinity=True`** on the ligand.
+- **`reference_fragment_refs=[frag0, ...]` and `pocket_pdb_ref=pocket_ref`** so
+  `boltz2` automatically computes pocket-CA aligned per-fragment RMSD (`< 2.0 A`)
+  and logs `log_ic50_um`, `boltz_binding_probability`, and `boltz_fragment_rmsd_max`
+  directly into the session candidate ledger.
+- Use `diffusion_samples=5` for screening iterations and confirm finalists at
+  `diffusion_samples=10`.
+
+After **every** `boltz2` result, inspect the 3D pose in `python_execute`:
+```python
+drift = aevom.pose_drift(mmcif_ref, reference_refs=[frag0], pocket_ref=pocket_ref, pocket_residues=pocket_res)
+diag = aevom.inspect_pose(mmcif_ref)
 ```
-1. fragment_link(fragment_sdf_refs=[...], pocket_pdb_ref=...)
-       -- with no candidates it picks the exit vectors, sizes the bridge,
-          builds candidates from the measured linker library and verifies them
-2. read the survivors: strain, protein contact, Table 6 verdict
-3. fragment_link(..., candidate_smiles=[...], rescore_with_vina=true)
-       -- your own edits, once you know what the geometry wants
-4. boltz2 on the single best survivor, with the pocket constraint
-```
+Then branch strictly on the two orthogonal failure modes — **never blindly tweak
+`-F`/`-Cl`/`-Me` on a drifted or undersized core**:
 
-When the library has nothing that spans the gap, add the generator:
+- **Branch 1 — Fragment drifted (`max_fragment_rmsd >= 2.0 A`):**
+  - *Why:* Weak directional anchoring around the fragment (1-fragment growth) or
+    strained/wrong-span linker (2-fragment linking).
+  - *Fix:* Read `inspect_pose(mmcif_ref)` to see where Boltz-2 moved the ligand
+    and which anchors pulled it away. Add a strong directional H-bond or rigid
+    spacer anchored directly at the fragment's true subpocket, or switch exit
+    vector / linker span. Do **not** spend 5 more co-folds micro-decorating a
+    scaffold that already drifted.
+- **Branch 2 — Pose holds (`max_fragment_rmsd < 2.0 A`), but affinity misses
+  threshold (`log10(IC50) >= threshold` or `binding_probability <= 0.7`):**
+  - *Why:* Unfilled pocket volume, missing buried H-bond, or desolvation penalty.
+  - *Fix:* Read `diag["flags"]`, `diag["unsatisfied_buried_polar"]`,
+    `diag["complementarity"]["solvent_exposed_hydrophobic_atoms"]`, and
+    `diag["internal_geometry"]`. Remove unsatisfied buried polar atoms (or pair
+    them with a pocket partner), replace solvent-exposed hydrophobes with polar
+    solubilizers, and **grow a new vector into the largest empty subpocket**
+    from `pocket_profile` / `probe_grid` until you approach lead scale (350-550 Da).
+- **Branch 3 — Pose holds and affinity clears, but `molecule_gates` fails:**
+  - *Why:* Geometry is right; chemistry (logP, RB, SA, alert) is wrong.
+  - *Fix:* Preserve exact linker span and anchor vectors; make bioisosteric swaps
+    (e.g., phenyl -> pyridine/pyrimidine to cut logP, alkyl -> alkyne/ring to cut RB).
 
-```
-1. fragment_exit_vectors(fragment_sdf_refs=[...], pocket_pdb_ref=...)
-       -- ranked pairs, the linker atom-count window, a safe_ref per pair
-2. genmol_generate_molecules(safe_ref=<the best pair's template>)
-3. fragment_link(..., candidate_csv_ref=<from step 2>)
-```
+## Phase 4: Ledger-Backed Verified Submission
 
-or, equivalently and in one call, `fragment_link(..., generate=true)`.
+Every `boltz2` and `fragment_link` result is automatically recorded in the
+session candidate ledger (surviving turn boundaries and compaction — never scrape
+mmCIF files for affinity).
 
-One fragment is a growth problem, not a linking one:
+1. Call `query_candidates(rank_by="log_ic50_um", passing_only=True)` and
+   `best_candidate(rank_by="log_ic50_um", passing_only=True)` to review all
+   measured candidates across the entire session.
+2. Confirm your finalist at `diffusion_samples=10` with `pocket`,
+   `predict_affinity=True`, and `reference_fragment_refs`, and confirm it passes
+   `molecule_gates` and exact fragment substructure/chirality.
+3. Submit the **exact SMILES string inline**:
+   ```
+   submit_artifact(content="<exact verified SMILES>", data_type="smiles", label="solution.smi", criteria=[...])
+   ```
+   **Never** pass an earlier `smiles_*` artifact reference from GenMol or an
+   earlier turn without confirming the exact SMILES echoed back.
 
-```
-1. probe_grid(receptor_pdb_ref=..., center=<pocket centre>)
-       -- where a hydrophobe, a donor and an acceptor would each want to sit,
-          and how much unfilled volume there is to aim at
-2. fragment_exit_vectors(fragment_sdf_refs=[one], pocket_pdb_ref=...,
-                         target_points=<the best minima>)
-3. genmol_generate_molecules on the growth template -- ask for substituents that
-       reach the minima from step 1, not for the smallest thing that attaches
-4. fragment_link to verify the fragment stays put, then molecule_gates
-5. boltz2 on the best few, and read the affinity, not just the probability
-6. grow again toward whatever probe minima are still unoccupied, until the
-       affinity stops improving or a gate starts failing
-```
+## Hard Rules
 
-Step 6 is the loop, and skipping it is the single most common way this task is
-lost. One pass of growth almost never reaches the reference ligand's potency.
-
-With hundreds of candidates -- a generated library, a systematic scan -- run the
-loop in `python_execute` with `aevom.constrained_pose()` instead, so the rejects
-never reach this conversation.
-
-## Reading the numbers
-
-**RMSD is not a result.** The fragment atoms were pinned to their given
-coordinates before minimisation, so a fit near zero says the constraint was
-applied, nothing more. Three things carry signal:
-
-- **Embedding failure.** A candidate that cannot be built in 3D at all is the
-  clearest answer you will get: that topology cannot bridge those poses. Do not
-  retry it with a different seed; change the linker.
-- **Strain**, in kcal/mol above the molecule's own free minimum. This is what
-  holding the fragments in place costs. Tens are normal; a few hundred means the
-  molecule is being bent into a shape it does not want, and a co-fold will let
-  it relax and move the fragments.
-- **Closest protein contact.** Under about 2 Å the linker is inside the wall.
-  The remedy is a different exit-vector pair or a bridge with a different shape,
-  not a shorter one.
-
-**A property failure and a geometry failure need opposite fixes.** A candidate
-that holds its poses but breaks Table 6 is geometrically right and chemically
-wrong -- change what the linker is made of, not how long it is. Shortening it
-will break the geometry too.
-
-## Potency is a stated threshold, so treat it as one
-
-The task states the affinity you have to beat, as a line like
-`affinity_pred_value < -1.34 (lower is better)`. It is a hard target with a
-number on it, exactly like the weight ceiling, and it is the one most often left
-unmet while every other gate reads green. Quote it to yourself early and check
-each candidate against it, or the gates you can compute offline will crowd it
-out.
-
-**Use the headroom.** The property limits are the shape of the answer. A
-molecular-weight ceiling near 600 with a fragment near 200 is telling you that
-roughly two thirds of the molecule is still yours to build; an answer near 250 Da
-has used almost none of it and will lose on affinity no matter how well the
-fragment sits. Rotatable bonds, TPSA and logP are the real budget -- spend them
-close to their limits rather than banking them. A molecule that passes every gate
-with room to spare has usually left its potency on the table.
-
-**Read the affinity, not the probability.** `boltz2` reports
-`binding_probability` alongside `pic50` and `log_ic50_um`. The probability
-saturates -- it will read comfortably above 0.7 for a weak binder that fills the
-pocket at all -- so it tells you the molecule is in the right place, not that it
-is good. `log_ic50_um` is the number the threshold is written in; drive it down.
-Doing so is iterative: co-fold, keep what helped, grow again. A single co-fold
-reports a number; three tell you which direction is working.
-
-**Judge the pool, not just the pick.** Choosing the best of several candidates
-is worth nothing if all of them are fragment-sized -- the winner of that
-comparison still misses the affinity threshold by a log unit or more. Before
-selecting, check that at least one candidate is a serious attempt at the
-threshold. If none is, the answer is to build better candidates, not to rank the
-ones you have.
-
-Growth costs pose fidelity if you are careless, so check both together. A
-substituent that improves affinity while pulling the fragment out of position has
-traded one gate for another.
-
-## The rotatable-bond gate decides most of these
-
-Fragment pairs in this task sit at least 6 Å apart. Spanning that with an alkyl
-chain costs five or six rotatable bonds against a budget of ten, and the
-fragments themselves have usually spent several already. The passing answer is
-almost always rigid: an alkyne, a para-phenylene, an amide, a bicyclopentane, a
-biphenyl. `references/linker-library.md` is the measured table -- span,
-rotatable-bond cost and path length for every entry -- and both tools rank by
-that cost, so take what they offer before inventing a chain.
-
-## Strategy
-
-*This section is the decision procedure. Follow it in order.*
-
-1. **Measure before you enumerate.** Get the exit-vector geometry first. The
-   anchor distance, the angle between the vectors, and the clearance of the tube
-   between them determine which bridges are even possible. Enumerating before
-   measuring produces candidates that fail for a reason you could have known.
-
-2. **Commit to one exit-vector pair, but check the runner-up before you spend an
-   oracle.** The top-ranked pair is right most of the time, not always. If
-   nothing verifies against it, the pair is the thing to change -- re-running the
-   same pair with more candidates repeats a mistake more expensively.
-
-3. **Try the library before the generator.** It costs nothing, answers in
-   milliseconds, and every entry is a motif a medicinal chemist would recognise
-   with a span that was measured rather than asserted. Reach for GenMol when the
-   span falls between library entries, when the geometry needs a shape the
-   library does not carry, or when the library's candidates all fail Table 6.
-
-4. **Widen the mask before you widen the search.** If generated molecules keep
-   failing the pose check on length, the atom-count window is the wrong window --
-   move it, do not generate more molecules inside it.
-
-5. **Rescore locally, never globally.** The pose you built is the answer being
-   tested. A global docking search will find a different pose, score that, and
-   report it as though it were yours. `rescore_with_vina=true` does local
-   minimisation from the pose in hand, which is the question you are asking.
-
-6. **Spend co-folds on survivors, and spend more than one.** The oracle is the
-   only thing that settles the pose and affinity gates, and it is budgeted at
-   several calls rather than one. A candidate that fails strain, clash or Table 6
-   offline will not pass it, so never spend one on those. But do not stop at a
-   single call either: the first co-fold tells you where you stand and the next
-   two tell you whether growing helped. If a fragment comes back out of pose, go
-   back to step 2 rather than co-folding the next candidate down.
-
-7. **Stop on the affinity, not on the checklist.** Every offline gate passing is
-   what a decorated fragment looks like, so it is not a reason to submit. Stop
-   when growth has stopped improving `pic50`, when the property budget is
-   genuinely spent, or when the co-fold budget is out -- whichever comes first.
-
-8. **Submit what you verified.** The most common recorded failure in this task is
-   not chemistry: it is enumerating something that works and then submitting
-   something else. Every survivor is written to the candidate ledger with its
-   numbers; use `best_candidate` to pick, and state the SMILES you are
-   submitting alongside the numbers that justified it.
-
-## Hard rules
-
-- Never submit a molecule that has not been through `fragment_link`.
-- Never report an RMSD near zero as evidence the molecule is good.
-- Never submit a fragment-sized molecule. If your answer's weight is close to the
-  fragments you were given and far below the ceiling you were allowed, you have
-  not done the task yet.
-- Never treat a high `binding_probability` as potency. Quote `pic50`.
-- Never pass the fragment SDF or the pose SDF as text into a tool call; these
-  tools exchange references.
-- If no candidate verifies, say so and say which gate they failed. A reported
-  dead end with a diagnosis is worth more than a molecule that passes gates 1-4
-  and will fail the co-fold.
+- Never design without mapping the 3D pocket first (`pocket_profile`, `probe_grid`, `fragment_exit_vectors`).
+- Never report 1-fragment `fragment_link` pinned fit (`0.01 A`) as Boltz-2 pose RMSD; always measure unrestrained drift (`reference_fragment_refs` / `aevom.pose_drift`).
+- Never spend >2 co-folds micro-tweaking halogens/methyls on a `< 300 Da` molecule or a drifted pose (`>= 2.0 A`); grow into an empty subpocket or fix anchoring instead.
+- Never drop protein chains on a multi-chain pocket (e.g., homodimers `A+B`).
+- Always pass `content="<exact SMILES>", data_type="smiles"` to `submit_artifact` and verify the echoed SMILES matches your winner.
 
 ## References
 
-Load these when you need them, with
-`load_skill_resource(skill_id="fragment-assembly", path="...")`:
-
-- `references/linker-library.md` -- the measured library: span range, rotatable-
-  bond cost, heavy atoms and path length for every entry, and how to read it.
-- `references/geometry-cookbook.md` -- what the geometry numbers mean, how the
-  atom-count window is derived, mask sizing for GenMol, and the failure modes
-  each descriptor predicts.
-- `references/worked-example.md` -- one case end to end, with the actual calls
-  and the numbers they returned.
+Load with `load_skill_resource(skill_id="fragment-assembly", path="...")`:
+- `references/worked-example.md` -- two end-to-end trajectories (1-fragment
+  two-stage growth and 2-fragment rigid corridor linking + elaboration) using
+  the 3D vision primitives.
+- `references/geometry-cookbook.md` -- exit-vector geometry, cone anchors,
+  mask sizing, rotatable-bond arithmetic, and failure-diagnosis table.
+- `references/linker-library.md` -- measured spans, RB costs, and path lengths
+  for the curated bridge library.

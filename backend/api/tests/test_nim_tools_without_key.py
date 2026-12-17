@@ -130,3 +130,16 @@ def test_structure_prediction_workflow_is_dropped_with_its_tools(keys, monkeypat
     keys.add(ANTHROPIC_KEY_FILE)
     names = {tool.name for tool in workflows.build_workflow_tools(object(), [])}
     assert "run_structure_prediction" not in names
+
+
+def test_selected_local_tools_remain_registered_without_hosted_key(keys, monkeypatch):
+    from api.tools.msa_search import MSASearchTool
+    from api.tools.boltz2 import Boltz2Tool
+    from api.tools.openfold import OpenFold3Tool
+    keys.add(ANTHROPIC_KEY_FILE)
+    monkeypatch.setenv("AEVOM_SELECTED_LOCAL_NIMS", "0,1,1,1")
+    reg = ToolRegistry()
+    for tool in (MSASearchTool(), Boltz2Tool(), OpenFold3Tool(), StubNimTool()):
+        reg.register(tool)
+    assert {"msa_search", "boltz2", "openfold3"}.issubset(reg.tool_names)
+    assert "stub_nim" in reg.unavailable

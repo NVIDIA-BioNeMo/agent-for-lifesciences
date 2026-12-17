@@ -38,8 +38,11 @@ from typing import Any, Iterable, Optional, Sequence
 from .residues import _residue_from_payload
 from .structure import StructureAtom
 
-# "56", "52A" (insertion code), "100-120"
-_SPEC = re.compile(r"^\s*(-?\d+)([A-Za-z]?)\s*(?:-\s*(-?\d+)([A-Za-z]?))?\s*$")
+# "56", "52A" (insertion code), "100-120", "HOH161" (explicit water)
+_SPEC = re.compile(
+    r"^\s*(?:(HOH|WAT|H2O|DOD)\s*)?(-?\d+)([A-Za-z]?)\s*(?:-\s*(-?\d+)([A-Za-z]?))?\s*$",
+    re.IGNORECASE,
+)
 
 # Atom keywords, which stand for sets of names. Hydrogens are in neither:
 # structures from the PDB do not have them, and a hotspot is heavy atoms.
@@ -65,12 +68,15 @@ class ResidueSpan:
     # and ``sidechain``. None means no opinion, so the call-wide ``atoms``
     # argument (or every atom) applies.
     atoms: Optional[tuple[str, ...]] = None
+    # True when explicitly written as HOH161 / WAT161 so waters on a mixed chain match.
+    water: bool = False
 
     def __str__(self) -> str:
+        prefix = "HOH" if self.water else ""
         base = (
-            f"{self.start}{self.ins_code}"
+            f"{prefix}{self.start}{self.ins_code}"
             if self.start == self.end
-            else f"{self.start}-{self.end}"
+            else f"{prefix}{self.start}-{self.end}"
         )
         return f"{base}:{','.join(self.atoms)}" if self.atoms else base
 
@@ -151,16 +157,17 @@ def parse_residue_spec(items: Iterable[Any]) -> list[ResidueSpan]:
                 f"'{item}' names no atoms after the ':'. Write '56:OH,CZ', or "
                 "just '56' for the whole residue."
             )
-        start, ins_a, end, _ins_b = match.groups()
+        water_prefix, start, ins_a, end, _ins_b = match.groups()
+        is_water = bool(water_prefix)
         if end is None:
-            spans.append(ResidueSpan(int(start), int(start), ins_a, atoms))
+            spans.append(ResidueSpan(int(start), int(start), ins_a, atoms, water=is_water))
         else:
             low, high = int(start), int(end)
             if low > high:
                 raise SelectionError(
                     f"Range '{item}' runs backwards; write it low to high."
                 )
-            spans.append(ResidueSpan(low, high, atoms=atoms))
+            spans.append(ResidueSpan(low, high, atoms=atoms, water=is_water))
     if not spans:
         raise SelectionError("No residues were given.")
     return spans
@@ -185,6 +192,7 @@ def select_residues(
     *,
     numbering: str = "author",
     atom_names: Optional[Sequence[str] | str] = None,
+    include_waters: bool = False,
 ) -> ResidueSelectionResult:
     """Pick residues of one chain by number.
 
@@ -197,6 +205,10 @@ def select_residues(
         atom_names: Keep only these atoms of each residue (``["CA"]``), or the
             keyword ``backbone`` or ``sidechain``. None keeps them all. A span
             that names its own atoms (``"56:OH"``) uses those instead.
+        include_waters: When True, allow water (``HOH``) residues on mixed
+            polymer+water chains. Dedicated water-only chains (such as chain
+            ``S`` in CACHE #7 structures) and ``HOH``-prefixed spans always
+            select waters automatically.
 
     Raises:
         SelectionError: If ``chain`` is not in the structure or ``numbering``
@@ -216,6 +228,9 @@ def select_residues(
             f"{', '.join(chains) or 'none'})."
         )
 
+    chain_atoms = [a for a in structure if chain_of(a) == chain]
+    water_only_chain = bool(chain_atoms) and all(a.entity_type == "water" for a in chain_atoms)
+
     global_filter = _atom_filter(atom_tokens(atom_names))
     span_filters = [_atom_filter(span.atoms) if span.atoms else None for span in spans]
     explicit = [
@@ -229,16 +244,21 @@ def select_residues(
     hit = [False] * len(spans)
     kept_residues: set[tuple[str, int, str]] = set()
 
-    for atom in structure:
-        if chain_of(atom) != chain or atom.entity_type == "water":
-            continue
+    for atom in chain_atoms:
+        is_water_atom = atom.entity_type == "water"
         number = atom.auth_seq if author else atom.label_seq
+        if number is None and atom.entity_type != "polymer":
+            number = atom.auth_seq
         if number is None:
             continue
         name = atom.name.upper()
         residue_matched = False
         keep = False
         for i, span in enumerate(spans):
+            if is_water_atom and not (include_waters or water_only_chain or span.water):
+                continue
+            if span.water and not is_water_atom:
+                continue
             if not span.contains(number, atom.ins_code if author else ""):
                 continue
             hit[i] = True

@@ -313,7 +313,7 @@ class TestPromptBlock:
             }
         )
 
-        assert "[EXCLUSIONS" in messages[0].content
+        assert "[EXCLUSIONS" in messages[-1].content
 
     def test_derivation_survives_malformed_rows(self):
         """A bad row must not cost the agent its whole exclusion block."""

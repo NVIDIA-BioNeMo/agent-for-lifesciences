@@ -24,6 +24,7 @@ import {
   DragEvent,
   ChangeEvent,
 } from "react";
+import { readFileAsBase64, readFileAsText } from "../lib/files";
 
 interface AddExtensionModalProps {
   isOpen: boolean;
@@ -231,27 +232,6 @@ const KeyIcon = () => (
 );
 
 // --- File helpers ----------------------------------------------------------
-
-const readFileAsText = (file: File): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve((reader.result as string) ?? "");
-    reader.onerror = () => reject(reader.error);
-    reader.readAsText(file);
-  });
-
-const readFileAsBase64 = (file: File): Promise<string> =>
-  new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = reader.result as string;
-      // result is a data URL: "data:...;base64,XXXX"
-      const comma = result.indexOf(",");
-      resolve(comma >= 0 ? result.slice(comma + 1) : result);
-    };
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
 
 // Recursively walk a dropped directory entry (webkitGetAsEntry API).
 const readDirectoryEntry = (

@@ -58,21 +58,26 @@ class InMemoryDataArtifactRepository(AbstractDataArtifactRepository):
         self,
         artifact_id: str,
         data_type: str,
-        content: bytes,
+        content: Optional[bytes],
         metadata: Optional[dict[str, Any]] = None,
         description: Optional[str] = None,
         expires_at: Optional[datetime] = None,
         session_id: Optional[str] = None,
+        storage_uri: Optional[str] = None,
+        size_bytes: Optional[int] = None,
+        created_at: Optional[datetime] = None,
     ) -> DataArtifact:
         envelope = extract_envelope_fields(metadata)
         artifact = DataArtifact(
             id=artifact_id,
             data_type=data_type,
             content=content,
+            storage_uri=storage_uri,
+            size_bytes=size_bytes if size_bytes is not None else (len(content) if content is not None else None),
             description=description,
             metadata_json=metadata or {},
             session_id=session_id,
-            created_at=datetime.utcnow(),
+            created_at=created_at or datetime.utcnow(),
             expires_at=expires_at,
             provenance_json=envelope.get("provenance"),
             units=envelope.get("units"),
@@ -171,7 +176,7 @@ class InMemoryDataArtifactRepository(AbstractDataArtifactRepository):
         self,
         query: str | None = None,
         data_type: str | None = None,
-        limit: int = 20,
+        limit: int | None = 20,
         session_id: str | None = None,
     ) -> list[DataArtifact]:
         now = datetime.utcnow()
@@ -197,6 +202,35 @@ class InMemoryDataArtifactRepository(AbstractDataArtifactRepository):
 
         active.sort(key=lambda a: a.created_at or now, reverse=True)
         return active[:limit]
+
+    async def total_bytes(self, session_id: str) -> int:
+        return sum(
+            a.size_bytes or 0
+            for a in self._artifacts.values()
+            if getattr(a, "session_id", None) == session_id
+        )
+
+    async def usage(self) -> tuple[int, int]:
+        artifacts = list(self._artifacts.values())
+        sessions = {getattr(a, "session_id", None) for a in artifacts} - {None}
+        return sum(a.size_bytes or 0 for a in artifacts), len(sessions)
+
+    async def list_expired(self) -> list[DataArtifact]:
+        now = datetime.utcnow()
+        return [a for a in self._artifacts.values() if a.expires_at is not None and a.expires_at < now]
+
+    async def delete_by_storage_uris(self, uris: list[str]) -> int:
+        doomed = [aid for aid, a in self._artifacts.items() if a.storage_uri in set(uris)]
+        for aid in doomed:
+            del self._artifacts[aid]
+        return len(doomed)
+
+    async def update_metadata(self, artifact_id: str, patch: dict[str, Any]) -> bool:
+        artifact = self._artifacts.get(artifact_id)
+        if artifact is None:
+            return False
+        artifact.metadata_json = {**(artifact.metadata_json or {}), **patch}
+        return True
 
     def clear(self) -> None:
         """Remove all artifacts. Useful for cleanup between episodes."""

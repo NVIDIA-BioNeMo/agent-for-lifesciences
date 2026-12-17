@@ -76,6 +76,7 @@ from typing import Any, Optional
 # exactly that second deployment: its own Phoenix, its own project named
 # aevom-smdd, on its own container.
 DEFAULT_PROJECT_NAME = "aevom"
+OPS_PROJECT_NAME = "aevom-ops"
 BENCH_PROJECT_NAME = "aevom-smdd"
 DEFAULT_PHOENIX_CONTAINER = "aevom-phoenix-1"
 BENCH_PHOENIX_CONTAINER = "aevom-smdd-phoenix-1"
@@ -329,7 +330,8 @@ def format_span(span: dict, show_reasoning: bool = False, show_full: bool = Fals
         max_len = 10000 if show_full else 200
     
     # Header with name, status, and timing
-    status_emoji = "✓" if span["statusCode"] == "OK" else "✗"
+    status_code = span.get("statusCode", "UNSET")
+    status_emoji = "✓" if status_code == "OK" else ("✗" if status_code == "ERROR" else "○")
     latency = span.get("latencyMs", 0)
     lines.append(f"{status_emoji} {span['name']} ({latency:.0f}ms)")
     
@@ -385,6 +387,8 @@ def format_span(span: dict, show_reasoning: bool = False, show_full: bool = Fals
         llm_attrs = attrs.get("llm", {})
         if llm_attrs.get("model"):
             lines.append(f"   Model: {llm_attrs['model']}")
+        if llm_attrs.get("finish_reason"):
+            lines.append(f"   Finish reason: {llm_attrs['finish_reason']}")
         if llm_attrs.get("tool_calls"):
             lines.append(f"   Tool calls: {llm_attrs['tool_calls']}")
         # Read reasoning from raw attributes (no duplicates)
@@ -486,7 +490,15 @@ def get_errors(limit: int = 10, hours_back: int = 24) -> list[dict]:
                     attrs = {}
             
             tool_attrs = attrs.get("tool", {})
-            error_msg = tool_attrs.get("error") or tool_attrs.get("result", {}).get("output") or "Unknown error"
+            error_msg = (
+                tool_attrs.get("error")
+                or tool_attrs.get("result", {}).get("output")
+                or attrs.get("llm", {}).get("error")
+                or attrs.get("context", {}).get("compaction", {}).get("error")
+                or attrs.get("error")
+                or span.get("statusMessage")
+                or "Unknown error"
+            )
             
             errors.append({
                 "name": span["name"],
@@ -540,6 +552,8 @@ def main():
                        help="Force local Docker Phoenix connection")
     parser.add_argument("--bench", action="store_true",
                        help="Read the SMDD-Bench stack's own Phoenix instead of the dev stack's")
+    parser.add_argument("--ops", action="store_true",
+                       help=f"Query the ops/background Phoenix project ({OPS_PROJECT_NAME})")
     parser.add_argument("--project",
                        help=f"Phoenix project name (default: {DEFAULT_PROJECT_NAME})")
     
@@ -583,6 +597,8 @@ def main():
     if getattr(args, "bench", False):
         os.environ.setdefault("PHOENIX_CONTAINER", BENCH_PHOENIX_CONTAINER)
         os.environ.setdefault("PHOENIX_PROJECT", BENCH_PROJECT_NAME)
+    if getattr(args, "ops", False):
+        os.environ["PHOENIX_PROJECT"] = OPS_PROJECT_NAME
     if getattr(args, "project", None):
         os.environ["PHOENIX_PROJECT"] = args.project
     
