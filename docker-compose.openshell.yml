@@ -42,11 +42,17 @@ services:
       - |
         set -e
         cd /jwt
-        if [ ! -s signing.pem ]; then
-          openssl genpkey -algorithm ed25519 -out signing.pem
-          openssl pkey -in signing.pem -pubout -out public.pem
+        # Require all three artifacts, not just signing.pem: a run interrupted
+        # after signing.pem was written but before public.pem/kid would otherwise
+        # leave the guard satisfied forever, and the gateway would start with a
+        # missing public key or kid. Write signing.pem atomically (tmp + mv) so an
+        # interrupted keygen never leaves a half-written key that looks complete.
+        if [ ! -s signing.pem ] || [ ! -s public.pem ] || [ ! -s kid ]; then
+          openssl genpkey -algorithm ed25519 -out signing.pem.tmp
+          openssl pkey -in signing.pem.tmp -pubout -out public.pem
           openssl rand -hex 16 > kid
-          chmod 600 signing.pem
+          chmod 600 signing.pem.tmp
+          mv signing.pem.tmp signing.pem
         fi
     volumes:
       - openshell_jwt:/jwt
