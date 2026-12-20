@@ -719,6 +719,7 @@ curl -X POST http://localhost:8080/api/training/queries \
 - [python_sandbox_integration.md](./docs/python_sandbox_integration.md) - Python sandbox for LLM-generated code
 - [view_injection_pattern.md](./docs/view_injection_pattern.md) - Viewer state injection pattern
 - [telemetry.md](./docs/telemetry.md) - Observability setup
+- [external_mcp_servers.md](./docs/external_mcp_servers.md) - Connecting remote MCP servers
 
 ## Tips
 
