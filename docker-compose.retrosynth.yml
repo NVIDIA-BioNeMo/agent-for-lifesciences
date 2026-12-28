@@ -1,0 +1,65 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Optional retrosynthetic route search (AiZynthFinder).
+#
+# An overlay rather than a base-compose service for the same reason the local
+# NIMs are one: the models are a separate ~1 GB download under their
+# publishers' own licences, and a stack that has not fetched them should not
+# carry the container or offer the tool.
+#
+#   make up RETROSYNTH=1        # or: -f docker-compose.retrosynth.yml
+#
+# Point AEVOM_RETROSYNTH_MODELS at a directory holding the output of
+# AiZynthFinder's `download_public_data`, which must contain a config.yml.
+# See docs/retrosynthesis.md.
+#
+# RETROSYNTH_SERVICE_URL is set ONLY here. Its absence is what keeps
+# plan_synthesis out of the tool catalog on a default stack, so do not move it
+# into docker-compose.yml.
+services:
+  backend:
+    environment:
+      - RETROSYNTH_SERVICE_URL=http://retrosynth:8000
+
+  retrosynth:
+    build:
+      context: ./services/retrosynth
+      dockerfile: Dockerfile
+    image: aevom-retrosynth:latest
+    environment:
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - AIZYNTH_CONFIG=${AIZYNTH_CONFIG:-/models/config.yml}
+      # Per-molecule search budget the service will not exceed.
+      - RETROSYNTH_MAX_BATCH=${RETROSYNTH_MAX_BATCH:-8}
+      # Load the policy network at boot rather than on the first search, so a
+      # bad models mount shows up in the container log instead of in whichever
+      # tool call happens to be first.
+      - RETROSYNTH_EAGER_LOAD=${RETROSYNTH_EAGER_LOAD:-true}
+    volumes:
+      # Read-only: the search never writes here, and the models are shared.
+      - ${AEVOM_RETROSYNTH_MODELS:-./data/retrosynth}:/models:ro
+    healthcheck:
+      # /ready, not /health: the process is up long before a search would run,
+      # and a stack whose models are missing should show this container as
+      # unhealthy rather than quietly accepting traffic it cannot serve.
+      test: ["CMD", "curl", "-f", "http://localhost:8000/ready"]
+      interval: 15s
+      timeout: 10s
+      retries: 3
+      # The expansion policy is a large ONNX graph; a cold first load on a
+      # busy host is the difference between a warning and a restart loop.
+      start_period: 180s
+    restart: unless-stopped

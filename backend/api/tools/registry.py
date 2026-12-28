@@ -1264,6 +1264,19 @@ def _register_default_tools(registry: ToolRegistry) -> None:
     except Exception as e:
         logger.warning(f"Failed to register ADMET prediction tool: {e}")
 
+    # Register retrosynthesis planning only where the models are installed.
+    # The expansion policy and stock files are about a gigabyte, published
+    # under their own licences and not vendored, so a deployment that skipped
+    # the download should behave as though the tool does not exist rather than
+    # offering a tool whose every call fails. Same shape as the MD tools below.
+    try:
+        from .retrosynthesis import PlanSynthesisTool, retrosynth_enabled
+
+        if retrosynth_enabled():
+            registry.register(PlanSynthesisTool())
+    except Exception as e:
+        logger.warning(f"Failed to register retrosynthesis tool: {e}")
+
     # Register interaction profiling tool (requires plip container service).
     # align_to_reference is the other half of the same question: plip says which
     # reference contacts are missing, align says how far each one was from
