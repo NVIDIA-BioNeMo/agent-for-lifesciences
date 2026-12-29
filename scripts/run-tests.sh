@@ -23,6 +23,8 @@
 #   vina     -> vina image     (services/vina/tests)
 #   pyexec   -> pyexec image   (services/pyexec/tests)
 #   admet    -> admet image    (services/admet/tests)
+#   retrosynth -> retrosynth image (services/retrosynth/tests; route interpretation,
+#                               no model download needed)
 #   plip     -> plip image     (services/plip/tests)
 #   md       -> md image       (services/md/tests, OpenMM on the CPU platform)
 #   md-gpu   -> md-gpu image   (services/md/tests/test_cupotential.py; needs a GPU,
@@ -87,14 +89,14 @@ for arg in "$@"; do
     case "$arg" in
         --pull) PULL_TRAINING=true ;;
         --no-build) NO_BUILD=true ;;
-        backend|rdkit|vina|pyexec|admet|plip|md|md-gpu|gnina|gnina-gpu|storage|training) SUITES+=("$arg") ;;
+        backend|rdkit|vina|pyexec|admet|retrosynth|plip|md|md-gpu|gnina|gnina-gpu|storage|training) SUITES+=("$arg") ;;
         -h|--help)
             sed -n '2,28p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
             echo -e "${RED}Unknown argument: $arg${NC}" >&2
-            echo "Valid suites: backend rdkit vina pyexec admet plip md md-gpu gnina gnina-gpu storage training (flags: --pull --no-build)" >&2
+            echo "Valid suites: backend rdkit vina pyexec admet retrosynth plip md md-gpu gnina gnina-gpu storage training (flags: --pull --no-build)" >&2
             exit 2
             ;;
     esac
@@ -102,7 +104,7 @@ done
 
 # Default: run every suite.
 if [ "${#SUITES[@]}" -eq 0 ]; then
-    SUITES=(backend rdkit vina pyexec admet plip md gnina storage training)
+    SUITES=(backend rdkit vina pyexec admet retrosynth plip md gnina storage training)
 fi
 
 want() {
@@ -149,6 +151,7 @@ if ! daemon_can_see "$HOST_PROJECT_PATH"; then
     want vina && STAGE_PATHS+=(services/vina)
     want pyexec && STAGE_PATHS+=(services/pyexec backend/api)
     want admet && STAGE_PATHS+=(services/admet)
+    want retrosynth && STAGE_PATHS+=(services/retrosynth)
     want plip && STAGE_PATHS+=(services/plip)
     (want md || want md-gpu) && STAGE_PATHS+=(services/md)
     (want gnina || want gnina-gpu) && STAGE_PATHS+=(services/gnina)
@@ -205,6 +208,7 @@ if [ "$NO_BUILD" = false ]; then
     want vina && BUILD_SERVICES+=("vina-tests")
     want pyexec && BUILD_SERVICES+=("pyexec-tests")
     want admet && BUILD_SERVICES+=("admet-tests")
+    want retrosynth && BUILD_SERVICES+=("retrosynth-tests")
     want plip && BUILD_SERVICES+=("plip-tests")
     want md && BUILD_SERVICES+=("md-tests")
     want md-gpu && BUILD_SERVICES+=("md-gpu-tests")
@@ -237,6 +241,7 @@ want rdkit && run_suite "rdkit" "rdkit-tests"
 want vina && run_suite "vina" "vina-tests"
 want pyexec && run_suite "pyexec" "pyexec-tests"
 want admet && run_suite "admet" "admet-tests"
+want retrosynth && run_suite "retrosynth" "retrosynth-tests"
 want plip && run_suite "plip" "plip-tests"
 want md && run_suite "md" "md-tests"
 want md-gpu && run_suite "md-gpu" "md-gpu-tests"

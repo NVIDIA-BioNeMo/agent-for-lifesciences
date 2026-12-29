@@ -13,6 +13,9 @@ See [docs/architecture/](./docs/architecture/1_system_overview.md) for the syste
 
 Local GPU deployments can optionally [launch and attach RFD4, Boltz-2 and OpenFold3 NIMs](docs/local-nims.md).
 
+Any deployment can optionally add [retrosynthetic route search](docs/retrosynthesis.md)
+with `make up RETROSYNTH=1`, once the AiZynthFinder models are downloaded.
+
 ## Quick Start
 
 ### Prerequisites
@@ -566,6 +569,7 @@ If the DevContainer fails with GPU-related errors:
 | `rdkit`    | RDKit cheminformatics microservice               |
 | `pyexec`   | Sandboxed Python execution (numpy, scipy, rdkit) |
 | `phoenix`  | OpenTelemetry trace collector and UI             |
+| `retrosynth` | Retrosynthetic route search (optional; `RETROSYNTH=1`) |
 
 ## Development
 
@@ -719,6 +723,7 @@ curl -X POST http://localhost:8080/api/training/queries \
 - [python_sandbox_integration.md](./docs/python_sandbox_integration.md) - Python sandbox for LLM-generated code
 - [view_injection_pattern.md](./docs/view_injection_pattern.md) - Viewer state injection pattern
 - [telemetry.md](./docs/telemetry.md) - Observability setup
+- [retrosynthesis.md](./docs/retrosynthesis.md) - Optional retrosynthetic route search
 
 ## Tips
 

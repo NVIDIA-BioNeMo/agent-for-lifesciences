@@ -16,7 +16,7 @@
 # Aevom Makefile
 # Orchestrates Docker builds and common development tasks
 
-.PHONY: help check require-gpu-docker submodules build build-dev build-gpu up up-gpu dev dev-gpu dev-quick dev-gpu-quick down logs clean rebuild version test test-fast test-backend test-rdkit test-vina verify-gpu-conformers test-pyexec test-admet test-plip test-md test-md-gpu test-gnina test-gnina-gpu test-storage test-training s3-ls check-eval eval eval-smoke eval-record eval-clean openshell-images up-openshell dev-openshell openshell-clean test-openshell demo-gif paralog-fetch paralog-pairs paralog-difficulty paralog-nulls paralog-dock paralog-curve
+.PHONY: help check require-gpu-docker submodules build build-dev build-gpu up up-gpu dev dev-gpu dev-quick dev-gpu-quick down logs clean rebuild version test test-fast test-backend test-rdkit test-vina verify-gpu-conformers test-pyexec test-admet test-retrosynth test-plip test-md test-md-gpu test-gnina test-gnina-gpu test-storage test-training s3-ls check-eval eval eval-smoke eval-record eval-clean openshell-images up-openshell dev-openshell openshell-clean test-openshell demo-gif paralog-fetch paralog-pairs paralog-difficulty paralog-nulls paralog-dock paralog-curve
 
 # Auto-detect Docker Compose command (plugin vs standalone)
 DOCKER_COMPOSE := $(shell docker compose version >/dev/null 2>&1 && echo "docker compose" || echo "docker-compose")
@@ -89,11 +89,17 @@ export RFD4 BOLTZ2 OPENFOLD3 MSA_SEARCH
 NIM_SELECTED = $(filter 1,$(RFD4) $(BOLTZ2) $(OPENFOLD3) $(MSA_SEARCH))
 NIM_OVERLAY = $(if $(NIM_SELECTED),-f docker-compose.nims.yml $(if $(filter 1,$(RFD4)),--profile rfd4) $(if $(filter 1,$(BOLTZ2)),--profile boltz2) $(if $(filter 1,$(OPENFOLD3)),--profile openfold3) $(if $(filter 1,$(MSA_SEARCH)),--profile msa-search))
 
+# Optional retrosynthesis service. Off unless asked for: the models are a
+# separate ~1 GB download, and RETROSYNTH_SERVICE_URL -- set only by this
+# overlay -- is what puts plan_synthesis in the tool catalog.
+RETROSYNTH ?= 0
+RETROSYNTH_OVERLAY = $(if $(filter 1,$(RETROSYNTH)),-f docker-compose.retrosynth.yml)
+
 # Compose command shortcuts
-PROD_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.yml $(OPENSHELL_OVERLAY) $(NIM_OVERLAY)
-PROD_GPU_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.yml -f docker-compose.gpu.yml $(OPENSHELL_OVERLAY) $(NIM_OVERLAY)
-DEV_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.dev.yml $(OPENSHELL_OVERLAY)
-DEV_GPU_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.dev.yml -f docker-compose.gpu.yml $(OPENSHELL_OVERLAY)
+PROD_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.yml $(OPENSHELL_OVERLAY) $(NIM_OVERLAY) $(RETROSYNTH_OVERLAY)
+PROD_GPU_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.yml -f docker-compose.gpu.yml $(OPENSHELL_OVERLAY) $(NIM_OVERLAY) $(RETROSYNTH_OVERLAY)
+DEV_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.dev.yml $(OPENSHELL_OVERLAY) $(RETROSYNTH_OVERLAY)
+DEV_GPU_COMPOSE = $(DOCKER_COMPOSE) -f docker-compose.dev.yml -f docker-compose.gpu.yml $(OPENSHELL_OVERLAY) $(RETROSYNTH_OVERLAY)
 
 # Wait for Docker containers to be healthy (120s timeout per service)
 # Usage: $(call wait-healthy,service1 service2 ...)
@@ -173,6 +179,7 @@ help:
 	@echo "  make test-vina     - Run only the vina suite"
 	@echo "  make test-pyexec   - Run only the pyexec suite"
 	@echo "  make test-admet    - Run only the admet suite (property catalog)"
+	@echo "  make test-retrosynth - Run only the retrosynth suite (route interpretation)"
 	@echo "  make test-plip     - Run only the plip suite (interaction profiling)"
 	@echo "  make test-md       - Run only the md suite (OpenMM, CPU platform)"
 	@echo "  make test-md-gpu   - Run cuPotential against stock OpenMM on a GPU (md-gpu image)"
@@ -269,6 +276,9 @@ test-pyexec:
 
 test-admet:
 	@./scripts/run-tests.sh admet
+
+test-retrosynth:
+	@./scripts/run-tests.sh retrosynth
 
 test-plip:
 	@./scripts/run-tests.sh plip

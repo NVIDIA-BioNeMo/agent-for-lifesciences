@@ -183,6 +183,24 @@ services:
     volumes:
       - ${HOST_PROJECT_PATH:-.}/services/admet:/app
 
+  # The route-interpretation tests need no models -- that is the point of
+  # keeping interpretation in app/routes.py -- but they do need aizynthfinder
+  # importable, so they run in the service image like every other suite.
+  retrosynth-tests:
+    build:
+      context: ./services/retrosynth
+      dockerfile: Dockerfile
+    image: ${AEVOM_RETROSYNTH_IMAGE:-aevom-retrosynth:latest}
+    profiles: ["test"]
+    working_dir: /app
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        pip install -q pytest httpx &&
+        python -m pytest tests -v --tb=short
+    volumes:
+      - ${HOST_PROJECT_PATH:-.}/services/retrosynth:/app
+
   # PLIP and OpenBabel are only in this image, and the fixture is a real
   # binding site, so the whole suite has to run here.
   plip-tests:
